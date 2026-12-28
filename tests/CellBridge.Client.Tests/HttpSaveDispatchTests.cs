@@ -55,7 +55,12 @@ public sealed class HttpSaveDispatchTests
         if (cancel)
             await Assert.ThrowsAnyAsync<OperationCanceledException>(SaveAsync);
         else if (lostResponse)
-            await Assert.ThrowsAsync<IOException>(SaveAsync);
+        {
+            var result = await SaveAsync();
+            Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
+            Assert.True(result.HasPendingCommit);
+            Assert.DoesNotContain("private token failure", result.Detail);
+        }
         else
             await Assert.ThrowsAsync<HttpRequestException>(SaveAsync);
         Assert.True(failed);
@@ -67,7 +72,7 @@ public sealed class HttpSaveDispatchTests
             if (!cancel)
             {
                 failed = false;
-                await Assert.ThrowsAsync<IOException>(SaveAsync);
+                Assert.True((await SaveAsync()).HasPendingCommit);
                 Assert.Single(handler.Uploads);
             }
             await Assert.ThrowsAsync<InvalidOperationException>(() => session.SyncRevisionAsync());
@@ -154,7 +159,14 @@ public sealed class HttpSaveDispatchTests
         var change = word.ListTrackedChanges()[0];
         Task<OfficeWriteResult> Review() => word.ReviewAsync(change.Source, change.Id, WordReviewDecision.Accept, word.Revision);
 
-        Assert.Equal(OfficeWriteStatus.OutcomeUnknown, (await Review()).Status);
+        var unknown = await Review();
+        Assert.Equal(OfficeWriteStatus.OutcomeUnknown, unknown.Status);
+        // The transport tries to parse XML on 408 and 429 before checking the HTTP status.
+        Assert.Contains(failure is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
+            ? "The response was malformed or incomplete."
+            : $"The Office service returned HTTP {(int)failure}.", unknown.Detail);
+        Assert.Contains("Use RetryPendingCommitAsync() to retry it.", unknown.Detail);
+        Assert.DoesNotContain("Sync and inspect", unknown.Detail);
         Assert.False(session.SupportsConditionalReview);
         await Assert.ThrowsAsync<InvalidOperationException>(Review);
         handler.Refresh();

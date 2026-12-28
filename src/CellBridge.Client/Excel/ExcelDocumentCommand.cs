@@ -52,6 +52,8 @@ public enum ExcelDocumentStatus
     RetryExhausted,
     OutcomeUnknown,
     InvalidCommand,
+    AcknowledgedButUnverified,
+    ContentMismatch,
 }
 
 /// <summary>The operation outcome and its provider-scoped workbook version, when available.</summary>

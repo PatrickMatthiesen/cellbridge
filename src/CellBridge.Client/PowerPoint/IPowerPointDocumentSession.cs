@@ -36,6 +36,10 @@ public enum PowerPointDocumentStatus
     RetryExhausted,
     OutcomeUnknown,
     InvalidCommand,
+    /// <summary>The provider acknowledged the save, but verification could not complete.</summary>
+    AcknowledgedButUnverified,
+    /// <summary>Verification found different content from the submitted presentation.</summary>
+    ContentMismatch,
 }
 
 /// <summary>The command result and, when available, the provider version of its presentation.</summary>

@@ -160,7 +160,8 @@ internal sealed class OfficeRevisionSession<T> where T : class
             var pending = _pending ?? throw new InvalidOperationException("There is no unresolved Office proposal.");
             if (pending.RequireExactRevision && !_document.CanRetryConditionalReview)
                 return new(OfficeWriteStatus.OutcomeUnknown, Current.Revision, [],
-                    Detail: "The provider no longer advertises conditional writes for this proposal.");
+                    Detail: "The original proposal is still pending. The provider no longer advertises conditional writes. " +
+                        "Use RetryPendingCommitAsync() when conditional writes are available again. A new edit could duplicate the change.");
             if (await SendAsync(pending, cancellationToken).ConfigureAwait(false) is { } outcome)
                 return outcome;
 
@@ -186,44 +187,39 @@ internal sealed class OfficeRevisionSession<T> where T : class
     private async Task<OfficeWriteResult?> SendAsync(Proposal proposal, CancellationToken cancellationToken)
     {
         CellBridgeCommitResult result;
+        OfficePackageRevision? committed;
         try
         {
-            result = await _document.CommitOfficeUpdateAsync(proposal.Revision, proposal.Package, cancellationToken).ConfigureAwait(false);
-        }
-        catch (IOException error) when (!cancellationToken.IsCancellationRequested)
-        {
-            if (!RememberPending(proposal))
-                throw;
-            return new(OfficeWriteStatus.OutcomeUnknown, Current.Revision, [], Detail: error.Message);
+            (result, committed) = await _document.CommitOfficeUpdateAsync(proposal.Revision, proposal.Package, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            RememberPending(proposal);
+            bool pending = _document.HasPendingOfficeUpdate(proposal.Revision, proposal.Package);
+            Volatile.Write(ref _pending, pending ? proposal : null);
+            if (!pending)
+                UpdateCacheBudget(0);
             throw;
         }
 
-        Volatile.Write(ref _pending, null);
-        if (result.Succeeded)
+        Volatile.Write(ref _pending, result.HasPendingCommit ? proposal : null);
+        if (committed is not null)
         {
-            Remember(_document.CommittedOfficeRevision(result.Revision, proposal.Package));
+            Remember(committed);
             return new(OfficeWriteStatus.Success, result.Revision, [], proposal.AddedSlideId);
         }
 
-        UpdateCacheBudget(0);
-        return result.Status == CellBridgeCommitStatus.OutcomeUnknown
-            ? new(OfficeWriteStatus.OutcomeUnknown, result.Revision, [],
-                Detail: (result.Detail ?? "The replay conflicted after a lost response.") +
-                    " Sync and inspect the document before editing.")
-            : null;
-    }
-
-    private bool RememberPending(Proposal proposal)
-    {
-        var pending = _document.HasPendingOfficeUpdate(proposal.Revision, proposal.Package);
-        Volatile.Write(ref _pending, pending ? proposal : null);
-        if (!pending)
+        if (!result.HasPendingCommit)
             UpdateCacheBudget(0);
-        return pending;
+        if (result.Status == CellBridgeCommitStatus.Conflict)
+            return null;
+        var status = result.Status switch
+        {
+            CellBridgeCommitStatus.OutcomeUnknown => OfficeWriteStatus.OutcomeUnknown,
+            CellBridgeCommitStatus.AcknowledgedButUnverified => OfficeWriteStatus.AcknowledgedButUnverified,
+            CellBridgeCommitStatus.ContentMismatch => OfficeWriteStatus.ContentMismatch,
+            _ => throw new InvalidOperationException("The document session did not return a committed package."),
+        };
+        return new(status, result.Revision, [], Detail: result.OfficeDetail);
     }
 
     private async Task SyncForEditAsync(CancellationToken cancellationToken, OfficePackageRevision? keep = null)

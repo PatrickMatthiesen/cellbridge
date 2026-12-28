@@ -146,8 +146,11 @@ A confirmed conflict has no effect. A retained pending proposal can retry only
 the original bytes and identity in the same session. If the response was lost
 and a retry fails with HTTP 401 or 403, restore access for the original user
 and retry the pending proposal. Loss of an acknowledgement
-without such a proposal is OutcomeUnknown. Stop automatic saves, keep drafts,
-reopen and reconcile. A request ID alone never proves a commit. Do not retry
+without such a proposal leaves the result `OutcomeUnknown`. An acknowledged
+Office upload can return `AcknowledgedButUnverified` if verification fails
+or `ContentMismatch` if a full readback finds different content. In all
+three cases, stop automatic saves, keep drafts, reopen and reconcile.
+A request ID alone never proves a commit. Do not retry
 unsafe HTTP requests. Cross-request replay remains unavailable until persistent
 receipts bind actor, resource, generation, operation and payload digest.
 

@@ -53,12 +53,40 @@ revision. Use `SyncRevisionAsync()` to pull changes and return the new revision
 without copying the package. `GetSnapshot()` and `SyncAsync()` return detached
 packages for callers that need the bytes.
 
-If a save response is lost, keep the same session and pending proposal.
-If a retry returns HTTP 401 or 403, restore the original user's access first.
-Use `RetryPendingOperationAsync()` for an Excel or PowerPoint operation or
-`RetryPendingCommitAsync()` for a pending package edit. A retry sends the
-original proposal. Submitting a new edit can duplicate a change that the
-server already accepted.
+Check the result before sending another edit. The raw session reports
+`Committed` and typed edits report `Success` when verification succeeds.
+A confirmed `Conflict` means the server rejected the proposal.
+
+If a response was lost and the original proposal is still pending,
+keep the same session and retry that proposal. The raw `TryCommitAsync()`
+returns `OutcomeUnknown` with `HasPendingCommit` set to true.
+Call it again with the original revision and package. For typed edits,
+use `RetryPendingCommitAsync()` for a pending
+package edit or `RetryPendingOperationAsync()` for an Excel or PowerPoint
+operation. If a retry reports HTTP 401 or 403, restore the original user's
+access first. Submitting a new edit can duplicate a change that the server
+already accepted.
+
+Three results require special care to avoid duplicate edits.
+
+- `OutcomeUnknown` means the original upload may have succeeded. Check for
+  a pending proposal. A retry can conflict after the first response was lost.
+- `AcknowledgedButUnverified` means the server acknowledged the upload but
+  the client could not verify persistence.
+- `ContentMismatch` means a full readback after acknowledgement returned
+  different content. Another writer may already have changed the file.
+
+If no proposal is pending, read `Detail`, call `SyncAsync()` and check
+whether the edit is already present before submitting it again.
+
+For Word, a full query can verify a change from ZIP writer version 2.0 to
+4.5 on `word/document.xml` when every other byte matches. After a successful
+save, `GetSnapshot()` returns the verified bytes.
+
+If a binary stream header fails to parse during a query, report
+`CellBridgeQueryException.Context`. It identifies the query stage, partition,
+page index, reader buffer length and position without including the file URL
+or contents. The inner exception retains the parser call stack.
 
 `ExcelWorkbookSession` reads and edits `.xlsx` cells
 and reports conflicts when edits overlap. Automatic refresh in desktop Excel

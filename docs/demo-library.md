@@ -268,9 +268,9 @@ jq -nc --arg version "$VERSION" --argjson sheetId "$SHEET_ID" \
 
 The exit code is 0 for success, 2 for invalid input, 130 for cancellation
 and 1 for other failures. Diagnostics go to standard error. Read the
-document again after `conflict`, `baseRevisionUnavailable` or
-`outcomeUnknown`. If the result was `outcomeUnknown`, check whether the
-write took effect before submitting a new command.
+document again after `conflict` or `baseRevisionUnavailable`. If the result
+was `outcomeUnknown`, `acknowledgedButUnverified` or `contentMismatch`,
+check whether the write took effect before submitting a new command.
 
 SDK callers can sign in once with `NativeDocumentClient.SignInAsync` and
 bind a document with `ForWordReview`, `ForWorkbook` or `ForPresentation`.
@@ -311,8 +311,9 @@ cellbridge --backend native word revisions accept "$DOCUMENT_ID" \
 For review commands, read the JSON result on standard output and diagnostics
 on standard error. Exit code 0 means success, 2 means invalid arguments and
 130 means cancellation. Other failures return 1. If the result reports
-`outcomeUnknown`, reopen the document and check whether the change is still
-pending before attempting a new decision.
+`outcomeUnknown`, `acknowledgedButUnverified` or `contentMismatch`, reopen
+the document and check whether the change is still pending before attempting
+a new decision.
 
 Each one-shot Office invocation opens a new protocol participant. For
 repeated edits alongside a long-running desktop session, use a persistent

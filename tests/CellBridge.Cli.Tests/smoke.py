@@ -48,7 +48,7 @@ def check_office_transport(cli, env):
 def check_office_review_cleanup(cli, dotnet, host, env, directory):
     cases = (
         ("accessDenied", "The server denied write access to the Word document.", ["PutChanges 403"], 0),
-        ("outcomeUnknown", "The review outcome is unknown. List revisions before attempting another review.",
+        ("outcomeUnknown", "The review outcome is unknown. Reopen the document and list revisions before attempting another review.",
          ["PutChanges lost 200", "PutChanges 403"], 1),
         ("success", None, ["PutChanges 200"], 1),
     )

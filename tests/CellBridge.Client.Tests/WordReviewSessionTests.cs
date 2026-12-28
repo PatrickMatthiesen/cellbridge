@@ -123,15 +123,26 @@ public sealed class WordReviewSessionTests
         Assert.Equal(head.ContentVersion + 1, (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
     }
 
-    [Fact]
-    public async Task LostReviewResponseRetainsAndReplaysTheExactProposal()
+    [Theory]
+    [InlineData("transport", "The HTTP request failed.")]
+    [InlineData("timeout", "The Office request timed out.")]
+    [InlineData("malformed", "The response was malformed or incomplete.")]
+    public async Task LostReviewResponseRetainsAndReplaysTheExactProposal(string failure, string expectedDetail)
     {
+        const string privateMessage = "Untrusted response detail.";
         await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(false, documentPath: DocumentPath);
         var head = await host.CreateAsync(CreatePackage());
         var transport = new ObserveSaves(host.Transport, async (attempt, send) =>
         {
             var response = await send();
-            return attempt <= 2 ? throw new HttpRequestException("The response was lost.") : response;
+            if (attempt <= 2)
+                throw failure switch
+                {
+                    "timeout" => new HttpRequestException(privateMessage, new TaskCanceledException(privateMessage)),
+                    "malformed" => new InvalidDataException(privateMessage),
+                    _ => new HttpRequestException(privateMessage),
+                };
+            return response;
         });
         await using var document = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Writer);
         var session = new WordDocumentSession(document);
@@ -141,6 +152,8 @@ public sealed class WordReviewSessionTests
         var unknown = await session.ReviewAsync(target.Source, target.Id, WordReviewDecision.Reject, baseRevision);
 
         Assert.Equal(OfficeWriteStatus.OutcomeUnknown, unknown.Status);
+        Assert.Equal($"The original upload may have been applied. {expectedDetail} The proposal is still pending. " +
+            "Use RetryPendingCommitAsync() to retry it. A new edit could duplicate the change.", unknown.Detail);
         Assert.True(session.HasPendingCommit);
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.ReviewAsync(target.Source, target.Id,
             WordReviewDecision.Reject, baseRevision));
@@ -195,6 +208,60 @@ public sealed class WordReviewSessionTests
         Assert.Equal(loseFirstResponse ? WordReviewStatus.OutcomeUnknown : WordReviewStatus.Success, refreshed.Status);
         Assert.Equal(list.Version, refreshed.Version);
         Assert.Equal(head.ContentVersion + (loseFirstResponse ? 1 : 0),
+            (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
+    }
+
+    [Theory]
+    [InlineData(WordReviewStatus.AcknowledgedButUnverified)]
+    [InlineData(WordReviewStatus.ContentMismatch)]
+    public async Task AcknowledgedDecisionRetainsItsVerificationOutcomeUntilRelisted(WordReviewStatus expected)
+    {
+        bool mismatch = expected == WordReviewStatus.ContentMismatch;
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(false, documentPath: DocumentPath);
+        var head = await host.CreateAsync(CreatePackage());
+        await host.SetPeerAccessAsync(head.ResourceId, DocumentAccess.Read | DocumentAccess.Write);
+        var transport = new ObserveSaves(host.Transport, async (_, send) =>
+        {
+            var response = await send();
+            if (mismatch)
+            {
+                await using var peerDocument = await CellBridgeDocumentSession.OpenAsync(host.PeerTransport,
+                    host.DocumentUrl, Writer);
+                var peer = new WordDocumentSession(peerDocument);
+                var deletion = Assert.Single(peer.ListTrackedChanges(), item => item.Kind == "delete");
+                var edit = await peer.ReviewAsync(deletion.Source, deletion.Id, WordReviewDecision.Accept, peer.Revision);
+                Assert.Equal(OfficeWriteStatus.Success, edit.Status);
+            }
+            Assert.Single(Assert.Single(response.Response.Responses).SubResponses)
+                .SubResponseDataAttributes["ContainsHotboxData"] = "True";
+            return response;
+        }) { PostUploadQueryContainsHotboxData = !mismatch };
+        await using var document = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Writer);
+        var review = new OfficeWordReviewSession(document);
+        var listed = await review.ListAsync();
+        var target = Assert.Single(listed.Revisions!, item => item.Kind == "insert");
+
+        var result = await review.DecideAsync(listed.Version!, target.Source, target.Id, WordReviewDecision.Accept);
+
+        Assert.Equal(expected, result.Status);
+        Assert.Contains("Sync and inspect", result.Message);
+        if (mismatch)
+            Assert.Matches(@"returned \d+ bytes|first differ at byte offset", result.Message!);
+        else
+            Assert.Contains("ContainsHotboxData", result.Message);
+        Assert.Equal(result, await review.DecideAsync(listed.Version!, target.Source, target.Id, WordReviewDecision.Accept));
+        Assert.Single(transport.Proposals);
+
+        var refreshed = await review.ListAsync();
+        Assert.Equal(WordReviewStatus.Success, refreshed.Status);
+        Assert.NotEqual(listed.Version, refreshed.Version);
+        Assert.DoesNotContain(refreshed.Revisions!, item => item.Kind == "insert");
+        if (mismatch)
+            Assert.Empty(refreshed.Revisions!);
+        Assert.Equal(WordReviewStatus.BaseRevisionUnavailable,
+            (await review.DecideAsync(listed.Version!, target.Source, target.Id, WordReviewDecision.Accept)).Status);
+        Assert.Single(transport.Proposals);
+        Assert.Equal(head.ContentVersion + (mismatch ? 2 : 1),
             (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
     }
 
@@ -261,8 +328,9 @@ public sealed class WordReviewSessionTests
     {
         public bool SupportsConditionalReview => inner.SupportsConditionalReview;
         public List<(Guid RequestId, byte[] Payload)> Proposals { get; } = [];
+        public bool? PostUploadQueryContainsHotboxData { get; init; }
 
-        public Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, CancellationToken cancellationToken = default)
+        public async Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, CancellationToken cancellationToken = default)
         {
             foreach (var subrequest in request.Requests.SelectMany(file => file.SubRequests))
             {
@@ -273,9 +341,16 @@ public sealed class WordReviewSessionTests
                     continue;
 
                 Proposals.Add((request.CorrelationId, payload));
-                return intercept(Proposals.Count, () => inner.ExecuteAsync(request, cancellationToken));
+                return await intercept(Proposals.Count, () => inner.ExecuteAsync(request, cancellationToken));
             }
-            return inner.ExecuteAsync(request, cancellationToken);
+            var execution = await inner.ExecuteAsync(request, cancellationToken);
+            if (Proposals.Count > 0 && PostUploadQueryContainsHotboxData is { } cached)
+            {
+                foreach (var response in Assert.Single(execution.Response.Responses).SubResponses
+                    .Where(item => item.Type == SubRequestType.Cell))
+                    response.SubResponseDataAttributes["ContainsHotboxData"] = cached ? "True" : "False";
+            }
+            return execution;
         }
 
         public Task<ICellBridgeRealTimeChannel?> TryConnectRealTimeAsync(RealTimeConnectionTarget target,

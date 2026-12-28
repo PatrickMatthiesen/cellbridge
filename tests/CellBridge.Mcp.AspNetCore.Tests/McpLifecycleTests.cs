@@ -99,7 +99,7 @@ public sealed class McpLifecycleTests
         };
         var outcome = await SetNumberAsync(mcp, workbookHandle, 1, "A1", "11", Revision(opened));
         Assert.Null(repository.OnNewPackage);
-        AssertWriteStatus(outcome, "OutcomeUnknown");
+        AssertWriteStatus(outcome, "AcknowledgedButUnverified");
         Assert.Equal(document.LatestRevisionNumber + 1, (await host.ReadControlAsync(id)).Head.LatestRevisionNumber);
         await ErrorAsync(mcp, "list_sheets", new { workbookHandle });
     }

@@ -11,6 +11,9 @@ using DocumentFormat.OpenXml.Packaging;
 
 static class DocumentCommands
 {
+    private const string LostOfficeResponse =
+        "The upload may have succeeded. Reopen the file and inspect it before submitting another edit.";
+
     private static readonly JsonSerializerOptions OperationsJson = new(JsonSerializerOptions.Web)
     {
         AllowDuplicateProperties = false,
@@ -39,6 +42,8 @@ static class DocumentCommands
                 var result = await ExecuteAsync<ExcelDocumentCommand, ExcelDocumentResult>(target, mount,
                     static (client, document) => client.ForWorkbook(document).ExecuteAsync,
                     static document => new ExcelWorkbookSession(document).ExecuteAsync, ct);
+                if (target.DocumentUrl is not null && result.Status == ExcelDocumentStatus.OutcomeUnknown)
+                    result = result with { Message = LostOfficeResponse };
                 return PrintResult(result, result.Status == ExcelDocumentStatus.Success,
                     result.Status == ExcelDocumentStatus.InvalidCommand, result.Message, ct);
             }
@@ -46,6 +51,8 @@ static class DocumentCommands
             var slides = await ExecuteAsync<PowerPointDocumentCommand, PowerPointDocumentResult>(target, mount,
                 static (client, document) => client.ForPresentation(document).ExecuteAsync,
                 CreateOfficePresentationSession, ct);
+            if (target.DocumentUrl is not null && slides.Status == PowerPointDocumentStatus.OutcomeUnknown)
+                slides = slides with { Message = LostOfficeResponse };
             return PrintResult(slides, slides.Status == PowerPointDocumentStatus.Success,
                 slides.Status == PowerPointDocumentStatus.InvalidCommand, slides.Message, ct);
         }
@@ -113,15 +120,7 @@ static class DocumentCommands
         {
             return await officeSession(document)(command, ct);
         }
-        finally
-        {
-            // A departure failure cannot change the operation's outcome.
-            try { await document.DisposeAsync(); }
-            catch (AggregateException)
-            {
-                Console.Error.WriteLine("Office session cleanup failed. Membership may remain until expiry.");
-            }
-        }
+        finally { await EmulatorCommands.LeaveSessionAsync(document); }
     }
 
     private static Func<PowerPointDocumentCommand, CancellationToken, Task<PowerPointDocumentResult>>

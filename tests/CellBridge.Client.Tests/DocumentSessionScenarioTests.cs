@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net;
 using System.Security.Claims;
@@ -5,6 +6,7 @@ using System.Text;
 using System.Xml.Linq;
 using CellBridge.AspNetCore;
 using CellBridge.Client.Excel;
+using CellBridge.Client.Word;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
@@ -569,7 +571,7 @@ public sealed class DocumentSessionScenarioTests
         await using (peer = await CellBridgeDocumentSession.OpenAsync(host.PeerTransport, host.DocumentUrl,
             new() { Mode = CellBridgeDocumentSessionMode.EagerWriter }))
         {
-            await Assert.ThrowsAsync<IOException>(() => first.TryCommitAsync(revision, secondEdit));
+            Assert.True((await first.TryCommitAsync(revision, secondEdit)).HasPendingCommit);
             Assert.Single((await host.ReadControlAsync(document.ResourceId)).Coordination.SchemaOwners);
             Assert.True((await first.TryCommitAsync(revision, secondEdit)).Succeeded);
         }
@@ -908,9 +910,9 @@ public sealed class DocumentSessionScenarioTests
 
     [Theory]
     [InlineData(0, null, 2, null)]
-    [InlineData(1, null, 2, "its data was persisted")]
-    [InlineData(2, null, 2, "its data was persisted")]
-    [InlineData(2, null, 2, "its data was persisted", true)]
+    [InlineData(1, null, 2, "Page 1 may contain cached changes")]
+    [InlineData(2, null, 2, "Page 2 may contain cached changes")]
+    [InlineData(2, null, 2, "Page 2 omitted ContainsHotboxData", true)]
     [InlineData(0, "-2147467259", 2, "CoalesceHResult -2147467259")]
     [InlineData(0, null, 1, "configured page limit")]
     public async Task CachedSaveRequiresPersistedVerificationOnEveryPage(int cachedPage, string? hresult, int maxPages,
@@ -972,8 +974,11 @@ public sealed class DocumentSessionScenarioTests
         }
         else
         {
-            Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
+            Assert.Equal(CellBridgeCommitStatus.AcknowledgedButUnverified, result.Status);
+            Assert.Contains("acknowledged the upload without confirming persistence", result.Detail);
+            Assert.Contains("Full readback could not verify the save", result.Detail);
             Assert.Contains(failure, result.Detail);
+            Assert.Contains("No proposal is pending. Sync and inspect", result.Detail);
             Assert.Equal(initial.Revision, result.Revision);
             Assert.Equal(original, session.GetSnapshot().Package);
             await Assert.ThrowsAsync<InvalidOperationException>(() => session.TryCommitAsync(initial.Revision, changed));
@@ -982,13 +987,13 @@ public sealed class DocumentSessionScenarioTests
     }
 
     [Theory]
-    [InlineData("-2147467259", null)]
-    [InlineData("-2147467259", "invalid base64!")]
-    [InlineData("-2147467259", "AAA=")]
-    [InlineData("-2147467259", "AAA=", "CellRequestFail")]
-    [InlineData("malformed", "invalid base64!")]
+    [InlineData("-2147467259", null, "CoalesceHResult -2147467259")]
+    [InlineData("-2147467259", "invalid base64!", "CoalesceHResult -2147467259")]
+    [InlineData("-2147467259", "AAA=", "CoalesceHResult -2147467259")]
+    [InlineData("-2147467259", "AAA=", "CoalesceHResult -2147467259", "CellRequestFail")]
+    [InlineData("private malformed value", "invalid base64!", "a malformed CoalesceHResult")]
     public async Task FailedUploadCoalescingIsReportedEvenWithAnUnreadableHttpReceipt(string hresult, string? payload,
-        string? errorCode = null)
+        string expectedDetail, string? errorCode = null)
     {
         const string message = "The underlying store rejected the upload.";
         var capture = new CaptureHttpCellRequests(data =>
@@ -1010,9 +1015,11 @@ public sealed class DocumentSessionScenarioTests
 
         var result = await session.TryCommitAsync(initial.Revision, changed);
 
-        Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
-        Assert.Contains($"CoalesceHResult {hresult}", result.Detail);
-        Assert.Contains(message, result.Detail);
+        Assert.Equal(CellBridgeCommitStatus.AcknowledgedButUnverified, result.Status);
+        Assert.Contains(expectedDetail, result.Detail);
+        Assert.DoesNotContain(message, result.Detail);
+        Assert.DoesNotContain("private malformed value", result.Detail);
+        Assert.Contains("No proposal is pending. Sync and inspect", result.Detail);
         Assert.Equal(initial.Revision, result.Revision);
         Assert.Equal(original, session.GetSnapshot().Package);
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.TryCommitAsync(initial.Revision, changed));
@@ -1048,6 +1055,110 @@ public sealed class DocumentSessionScenarioTests
 
         var error = Assert.Throws<InvalidDataException>(() => CellStorageResponseParser.Parse(response.ToSoapEnvelope(), request));
         Assert.Equal("Invalid Cell response base64.", error.Message);
+    }
+
+    [Theory]
+    [InlineData("writer version only", OfficeWriteStatus.Success)]
+    [InlineData("different text", OfficeWriteStatus.ContentMismatch)]
+    [InlineData("different host OS", OfficeWriteStatus.ContentMismatch)]
+    public async Task WordSaveVerifiesTheStoredPackageAfterAnAcknowledgedUpload(string change, OfficeWriteStatus expectedStatus)
+    {
+        await using var host = await ScenarioHost.StartAsync(overHttp: true, documentPath: "/shared/client-scenario.docx");
+        var original = OfficeDocumentTemplates.CreateWordDocument();
+        var document = await host.CreateAsync(original);
+        var proposed = EditWordParagraph(original, "Word save A");
+        var stored = ChangeWordDocumentZipVersionMadeBy(change == "different text"
+            ? EditWordParagraph(original, "Word save B")
+            : proposed, change == "different host OS");
+        Assert.False(proposed.AsSpan().SequenceEqual(stored));
+
+        int uploads = 0;
+        int verificationQueries = 0;
+        var transport = new InterceptRequests(host.Transport, async (request, send) =>
+        {
+            var operation = ReadFileOperation(request);
+            if (operation is PutChangesSubRequestData put)
+            {
+                uploads++;
+                var upload = Assert.Single(Assert.Single(request.Requests).SubRequests);
+                var submitted = Assert.IsType<byte[]>(upload.SubRequestDataBinary);
+                var binary = FsshttpbCellRequest.Deserialize(new BinaryReaderEx(submitted));
+                var expectedIndex = Assert.Single(binary.DataElementPackage!.DataElements,
+                    element => element.DataElementExtendedGuid.Equals(put.ExpectedStorageIndex));
+                var pages = new DocumentSessionGraph.QueryPages(null, long.MaxValue);
+                pages.Stage([expectedIndex]);
+                var graph = pages.Complete(put.ExpectedStorageIndex, ClientKnowledge.FromElements([expectedIndex]));
+                var cell = IndexedDocumentGraph.Restore(document.Package.Root.Cell);
+                // Send the server's version of the package through the real store in a single upload.
+                var (rewritten, _) = graph.CreateSave(cell, stored, long.MaxValue);
+                CellStorageExecution execution;
+                try
+                {
+                    upload.SubRequestDataBinary = rewritten.ToByteArray();
+                    execution = await send();
+                }
+                finally
+                {
+                    upload.SubRequestDataBinary = submitted;
+                }
+
+                var receipt = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+                Assert.Equal("Success", receipt.ErrorCode);
+                var response = Assert.IsType<FsshttpbResponse>(receipt.BinaryResponse);
+                var acknowledgement = Assert.Single(response.SubResponses);
+                Assert.False(acknowledgement.Status);
+                Assert.NotNull(Assert.IsType<PutChangesSubResponseData>(acknowledgement.Data).PutChangesResponse);
+                receipt.SubResponseDataAttributes["ContainsHotboxData"] = "True";
+                return execution;
+            }
+
+            var result = await send();
+            if (operation is QueryChangesSubRequestData query && uploads != 0)
+            {
+                verificationQueries++;
+                Assert.Null(query.Knowledge);
+                var receipt = Assert.Single(Assert.Single(result.Response.Responses).SubResponses);
+                receipt.SubResponseDataAttributes["ContainsHotboxData"] = "False";
+            }
+            return result;
+        });
+        await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.LazyWriter, EnableRealTime = false });
+        var initial = session.GetSnapshot();
+        var word = new OfficeRevisionSession<WordDocument>(session, OfficePackageLimits.DefaultSessionBytes,
+            WordDocument.OpenSnapshot, static (document, available) => document.TryCache(available));
+
+        var result = await word.ApplyAsync(initial.Revision, (_, _) => new(new OfficePackageUpdate(proposed), []), default);
+
+        Assert.Equal(1, uploads);
+        Assert.Equal(1, verificationQueries);
+        Assert.Equal(document.ContentVersion + 1, (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion);
+        await using var reopened = await CellBridgeDocumentSession.OpenAsync(host.Transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.Reader, EnableRealTime = false });
+        var persisted = reopened.GetSnapshot();
+        Assert.Equal(stored, persisted.Package);
+        Assert.Equal(expectedStatus, result.Status);
+        Assert.False(word.HasPendingCommit);
+        if (expectedStatus == OfficeWriteStatus.ContentMismatch)
+        {
+            Assert.Contains(proposed.Length == stored.Length
+                ? $"first differ at byte offset {proposed.AsSpan().CommonPrefixLength(stored)}."
+                : $"returned {stored.Length} bytes for a {proposed.Length}-byte proposal.", result.Detail);
+            Assert.Contains("Sync and inspect", result.Detail);
+            Assert.Equal(initial.Revision, result.Revision);
+            Assert.Equal(original, session.GetSnapshot().Package);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.TryCommitAsync(initial.Revision, proposed));
+            Assert.Equal(1, uploads);
+        }
+        else
+        {
+            Assert.NotEqual(initial.Revision, result.Revision);
+            Assert.Equal(persisted.Revision, result.Revision);
+            Assert.Equal(persisted.Revision, session.GetSnapshot().Revision);
+            Assert.Equal(stored, session.GetSnapshot().Package);
+            Assert.Equal(stored, word.Read(model => model.ToArray()));
+            Assert.Equal("Word save A", Assert.Single(new WordDocumentSession(reopened).ReadParagraphs()).Text);
+        }
     }
 
     [Theory]
@@ -1104,7 +1215,9 @@ public sealed class DocumentSessionScenarioTests
 
         var result = await session.TryCommitAsync(initial.Revision, changed);
 
-        Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
+        Assert.Equal(failure == "file changed again"
+            ? CellBridgeCommitStatus.ContentMismatch
+            : CellBridgeCommitStatus.AcknowledgedButUnverified, result.Status);
         Assert.Equal(initial.Revision, result.Revision);
         Assert.Equal(1, uploads);
         Assert.Equal(original, session.GetSnapshot().Package);
@@ -1112,14 +1225,20 @@ public sealed class DocumentSessionScenarioTests
         {
             Assert.Equal(0, fileQueries);
             Assert.Contains("CoalesceHResult -2147467259", result.Detail);
-            Assert.Contains("The underlying store rejected the save.", result.Detail);
+            Assert.DoesNotContain("The underlying store rejected the save.", result.Detail);
         }
         else
         {
             Assert.Equal(1, fileQueries);
-            Assert.Contains("its file could not be verified", result.Detail);
+            Assert.Contains("acknowledged the upload with an incomplete or inconsistent receipt", result.Detail);
+            Assert.Contains("Full readback could not verify the save", result.Detail);
+            Assert.Contains(failure == "file query failed" ? "The HTTP request failed."
+                : $"returned {original.Length} bytes for a {changed.Length}-byte proposal.", result.Detail);
+            Assert.DoesNotContain("The file query was interrupted.", result.Detail);
         }
 
+        Assert.Contains("No proposal is pending. Sync and inspect", result.Detail);
+        Assert.Contains("before resubmitting to avoid duplicate edits", result.Detail);
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.TryCommitAsync(initial.Revision, changed));
         var synced = await session.SyncAsync();
         Assert.NotEqual(initial.Revision, synced.Revision);
@@ -1179,7 +1298,8 @@ public sealed class DocumentSessionScenarioTests
         ExcelWriteResult result;
         if (lostReplies == 2)
         {
-            await Assert.ThrowsAsync<IOException>(EditAsync);
+            Assert.Equal(ExcelWriteStatus.OutcomeUnknown, (await EditAsync()).Status);
+            Assert.True(workbook.HasPendingCommit);
             result = await workbook.RetryPendingCommitAsync();
         }
         else
@@ -1187,6 +1307,7 @@ public sealed class DocumentSessionScenarioTests
             result = await EditAsync();
         }
         Assert.Equal(ExcelWriteStatus.OutcomeUnknown, result.Status);
+        Assert.False(workbook.HasPendingCommit);
         Assert.Equal(lostReplies + 1, transport.Payloads.Count);
         Assert.All(transport.Payloads, payload => Assert.Equal(transport.Payloads[0], payload));
         Assert.Equal(document.ContentVersion + 2, (await host.ReadControlAsync(document.ResourceId)).Head.ContentVersion);
@@ -1233,8 +1354,14 @@ public sealed class DocumentSessionScenarioTests
         await using var session = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
             new() { Mode = CellBridgeDocumentSessionMode.EagerWriter });
         var revision = session.GetSnapshot().Revision;
-        var error = await Assert.ThrowsAsync<IOException>(() => session.TryCommitAsync(revision, changed));
-        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, Assert.IsType<HttpRequestException>(error.InnerException).StatusCode);
+        var result = await session.TryCommitAsync(revision, changed);
+        Assert.Equal(CellBridgeCommitStatus.OutcomeUnknown, result.Status);
+        Assert.True(result.HasPendingCommit);
+        Assert.Equal(revision, result.Revision);
+        Assert.Contains("The original upload may have been applied. The Office service returned HTTP 413.", result.Detail);
+        Assert.Contains("Retry on this session with the original revision and package.", result.Detail);
+        Assert.Contains("Submitting a new edit could duplicate the change.", result.Detail);
+        Assert.DoesNotContain("Request rejected before execution.", result.Detail);
         await Assert.ThrowsAsync<InvalidOperationException>(() => session.SyncAsync());
         Assert.True((await session.TryCommitAsync(revision, changed)).Succeeded);
         Assert.Equal(3, transport.Payloads.Count);
@@ -1381,6 +1508,44 @@ public sealed class DocumentSessionScenarioTests
         using (var entry = zip.CreateEntry(name, CompressionLevel.NoCompression).Open())
             entry.Write(content);
         return stream.ToArray();
+    }
+
+    private static byte[] EditWordParagraph(byte[] package, string text)
+    {
+        var document = WordDocument.Open(package);
+        document.ApplyEdits([new WordReplaceParagraph(Assert.Single(document.ReadParagraphs()).Reference, text)]);
+        return document.ToArray();
+    }
+
+    private static byte[] ChangeWordDocumentZipVersionMadeBy(byte[] package, bool changeHost)
+    {
+        // The small fixture has an ordinary ZIP end record and no archive comment.
+        const int endRecordLength = 22;
+        const int centralHeaderLength = 46;
+        var endRecord = package.AsSpan(package.Length - endRecordLength);
+        Assert.Equal(0x06054b50u, BinaryPrimitives.ReadUInt32LittleEndian(endRecord));
+        int directoryOffset = BinaryPrimitives.ReadInt32LittleEndian(endRecord[16..]);
+        var header = package.AsSpan(directoryOffset);
+        int entryCount = BinaryPrimitives.ReadUInt16LittleEndian(endRecord[10..]);
+        for (int i = 0; i < entryCount; i++)
+        {
+            Assert.Equal(0x02014b50u, BinaryPrimitives.ReadUInt32LittleEndian(header));
+            int nameLength = BinaryPrimitives.ReadUInt16LittleEndian(header[28..]);
+            if (header.Slice(centralHeaderLength, nameLength).SequenceEqual("word/document.xml"u8))
+            {
+                Assert.Equal(20, header[4]);
+                byte[] rewritten = package.ToArray();
+                rewritten[directoryOffset + 4] = 45;
+                if (changeHost) rewritten[directoryOffset + 5] ^= 1;
+                return rewritten;
+            }
+            int extraLength = BinaryPrimitives.ReadUInt16LittleEndian(header[30..]);
+            int commentLength = BinaryPrimitives.ReadUInt16LittleEndian(header[32..]);
+            int entryLength = centralHeaderLength + nameLength + extraLength + commentLength;
+            directoryOffset += entryLength;
+            header = header[entryLength..];
+        }
+        throw new InvalidDataException("The ZIP fixture is missing the word/document.xml central directory header.");
     }
 
     private static ISubRequestData? ReadFileOperation(CellStorageRequest request)

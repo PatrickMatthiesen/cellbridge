@@ -144,11 +144,25 @@ public abstract class StreamObjectHeaderStart
 
     internal readonly record struct Fields(StreamObjectTypeHeaderStart Type, int Compound, int Length, int Size);
 
+    internal readonly record struct ReadFailure(int BufferLength, int Position);
+
+    internal static ReadFailure? GetReadFailure(Exception error) =>
+        error.Data[typeof(ReadFailure)] is ReadFailure failure ? failure : null;
+
     internal static Fields ReadFields(BinaryReaderEx reader, bool required = true)
     {
-        var fields = Decode(reader.RemainingSpan, required);
-        reader.Skip(fields.Size);
-        return fields;
+        try
+        {
+            var fields = Decode(reader.RemainingSpan, required);
+            reader.Skip(fields.Size);
+            return fields;
+        }
+        catch (Exception error) when (error is InvalidDataException or EndOfStreamException)
+        {
+            // This reader may be over a slice of a larger protocol stream.
+            error.Data[typeof(ReadFailure)] = new ReadFailure(reader.Length, reader.Position);
+            throw;
+        }
     }
 
     // Probe raw object chunks without allocating a reader or a header.

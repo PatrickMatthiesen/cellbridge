@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Text.Json;
 using CellBridge.AspNetCore;
@@ -16,6 +17,32 @@ public sealed class PowerPointDocumentSessionTests
         Mode = CellBridgeDocumentSessionMode.LazyWriter,
         EnableRealTime = false,
     };
+
+    [Fact]
+    public async Task SharePointReaderOpensOneSlideWhenAFileChunkLooksLikeAMalformedLeafNode()
+    {
+        using var buffer = new MemoryStream();
+        buffer.Write(OfficeDocumentTemplates.CreatePowerPointPresentation());
+        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            const string name = "ppt/media/image.bin";
+            using var image = zip.CreateEntry(name, CompressionLevel.NoCompression).Open();
+            // The stored ZIP record begins at a chunk boundary. After the local header
+            // and ASCII name, pad to the next chunk and mimic a leaf with a type 3 body.
+            image.Write(new byte[FsshttpdChunker.DefaultChunkSize - 30 - name.Length]);
+            image.Write([0xfc, 0x02, 0x03]);
+        }
+
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(true, documentPath: DocumentPath);
+        var package = buffer.ToArray();
+        await host.CreateAsync(package);
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+        var transport = HttpCellBridgeTransport.ForSharePoint(http, new Uri(host.DocumentUrl.GetLeftPart(UriPartial.Authority)));
+        await using var document = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl,
+            new() { Mode = CellBridgeDocumentSessionMode.Reader, EnableRealTime = false });
+        Assert.Equal(package, document.GetSnapshot().Package);
+        Assert.Single(new PowerPointPresentationSession(document).ListSlides());
+    }
 
     [Fact]
     public async Task CommandsAndLocalReadsShareOnlyTheCurrentPresentation()
@@ -238,7 +265,9 @@ public sealed class PowerPointDocumentSessionTests
         Assert.Equal(PowerPointDocumentStatus.OutcomeUnknown, retried.Status);
         Assert.False(session.HasPendingCommit);
         Assert.Null(retried.Version);
-        Assert.Equal(PowerPointDocumentStatus.OutcomeUnknown, (await session.ExecuteAsync(command)).Status);
+        Assert.Contains("The original upload may have been applied", retried.Message);
+        Assert.Equal(retried, await session.ExecuteAsync(command));
+        Assert.Equal(retried, await session.RetryPendingOperationAsync());
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             session.ApplyAsync(new PowerPointAddSlide(), originalRevision));
         Assert.Equal(originalRevision, session.Revision);
@@ -254,6 +283,68 @@ public sealed class PowerPointDocumentSessionTests
         var persisted = new PowerPointPresentationSession(reopened).ListSlides();
         Assert.Equal(2, persisted.Count);
         Assert.Equal("Peer notes", persisted[0].Notes);
+    }
+
+    [Theory]
+    [InlineData(PowerPointDocumentStatus.AcknowledgedButUnverified)]
+    [InlineData(PowerPointDocumentStatus.ContentMismatch)]
+    public async Task AcknowledgedCommandRetainsItsVerificationOutcomeUntilRefresh(PowerPointDocumentStatus expected)
+    {
+        bool mismatch = expected == PowerPointDocumentStatus.ContentMismatch;
+        const string peerNotes = "Notes from a second editor.";
+        await using var host = await DocumentSessionScenarioTests.ScenarioHost.StartAsync(false, documentPath: DocumentPath);
+        var head = await host.CreateAsync(OfficeDocumentTemplates.CreatePowerPointPresentation());
+        await host.SetPeerAccessAsync(head.ResourceId, DocumentAccess.Read | DocumentAccess.Write);
+        var transport = new CommandTransport(host.Transport)
+        {
+            PostUploadQueryContainsHotboxData = !mismatch,
+            InterceptSave = async (_, send) =>
+            {
+                var response = await send();
+                if (mismatch)
+                {
+                    await using var peerDocument = await CellBridgeDocumentSession.OpenAsync(host.PeerTransport,
+                        host.DocumentUrl, Writer);
+                    var peer = new PowerPointPresentationSession(peerDocument);
+                    var edit = await peer.ApplyAsync(new PowerPointSetSlideNotes(256, peerNotes), peer.Revision);
+                    Assert.Equal(OfficeWriteStatus.Success, edit.Status);
+                }
+                Assert.Single(Assert.Single(response.Response.Responses).SubResponses)
+                    .SubResponseDataAttributes["ContainsHotboxData"] = "True";
+                return response;
+            },
+        };
+        await using var document = await CellBridgeDocumentSession.OpenAsync(transport, host.DocumentUrl, Writer);
+        var session = new PowerPointPresentationSession(document);
+        var listed = await session.ExecuteAsync(new(PowerPointDocumentOperation.ListSlides));
+        var command = new PowerPointDocumentCommand(PowerPointDocumentOperation.AddSlide, listed.Version);
+
+        var result = await session.ExecuteAsync(command);
+
+        Assert.Equal(expected, result.Status);
+        Assert.Contains("Sync and inspect", result.Message);
+        if (mismatch)
+            Assert.Matches(@"returned \d+ bytes|first differ at byte offset", result.Message!);
+        else
+            Assert.Contains("ContainsHotboxData", result.Message);
+        Assert.Null(result.AddedSlideId);
+        Assert.False(session.HasPendingCommit);
+        Assert.Equal(result, await session.ExecuteAsync(command));
+        Assert.Equal(result, await session.RetryPendingOperationAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            session.ApplyAsync(new PowerPointAddSlide(), session.Revision));
+        Assert.Single(transport.Proposals);
+
+        var refreshed = await session.ExecuteAsync(new(PowerPointDocumentOperation.ListSlides));
+        Assert.Equal(PowerPointDocumentStatus.Success, refreshed.Status);
+        Assert.NotEqual(listed.Version, refreshed.Version);
+        Assert.Equal(2, refreshed.Slides!.Count);
+        if (mismatch)
+            Assert.Equal(peerNotes, refreshed.Slides[0].Notes);
+        Assert.Equal(PowerPointDocumentStatus.Conflict, (await session.ExecuteAsync(command)).Status);
+        Assert.Single(transport.Proposals);
+        Assert.Equal(head.ContentVersion + (mismatch ? 2 : 1),
+            (await host.ReadControlAsync(head.ResourceId)).Head.ContentVersion);
     }
 
     [Fact]
@@ -313,6 +404,7 @@ public sealed class PowerPointDocumentSessionTests
         public bool SupportsConditionalReview => ConditionalWrites && inner.SupportsConditionalReview;
         public string? ResourceIdOverride { get; init; }
         public Func<int, Func<Task<CellStorageExecution>>, Task<CellStorageExecution>>? InterceptSave { get; init; }
+        public bool? PostUploadQueryContainsHotboxData { get; init; }
         public List<(Guid CorrelationId, byte[] Payload)> Proposals { get; } = [];
 
         public async Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, CancellationToken cancellationToken = default)
@@ -340,6 +432,12 @@ public sealed class PowerPointDocumentSessionTests
             var execution = await inner.ExecuteAsync(request, cancellationToken);
             if (ResourceIdOverride is not null && file.SubRequests.Any(item => item.Type == SubRequestType.WhoAmI))
                 Assert.Single(execution.Response.Responses).ResourceId = ResourceIdOverride;
+            if (Proposals.Count > 0 && PostUploadQueryContainsHotboxData is { } cached)
+            {
+                foreach (var response in Assert.Single(execution.Response.Responses).SubResponses
+                    .Where(item => item.Type == SubRequestType.Cell))
+                    response.SubResponseDataAttributes["ContainsHotboxData"] = cached ? "True" : "False";
+            }
             return execution;
         }
 

@@ -301,7 +301,8 @@ internal sealed class McpWorkbookEntry(
     private McpWriteResult Present(ExcelWriteResult result) => new(result.Status.ToString(), TokenFor(result.Revision),
         result.Conflicts.Select(conflict => new McpCellConflict(conflict.Address,
             McpCellValue.From(conflict.Base), McpCellValue.From(conflict.Remote), McpCellValue.From(conflict.Local))).ToArray(),
-        result.Detail, result.AddedSheetId);
+        result.Status == ExcelWriteStatus.OutcomeUnknown && HasPendingCommit ? LostWriteMessage : result.Detail,
+        result.AddedSheetId);
 
     private sealed class SheetOperation(string name)
     {

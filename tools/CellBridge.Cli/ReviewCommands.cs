@@ -114,15 +114,7 @@ static class ReviewCommands
         {
             return await ExecuteAsync(new OfficeWordReviewSession(documentSession), command, ct);
         }
-        finally
-        {
-            // A failed departure must not replace the decision result or prompt a second upload.
-            try { await documentSession.DisposeAsync(); }
-            catch (AggregateException)
-            {
-                Console.Error.WriteLine("Warning: Office session cleanup failed. Membership may remain until expiry.");
-            }
-        }
+        finally { await EmulatorCommands.LeaveSessionAsync(documentSession); }
     }
 
     private static async Task<Result> ExecuteAsync(IWordReviewSession session, Command command, CancellationToken ct)

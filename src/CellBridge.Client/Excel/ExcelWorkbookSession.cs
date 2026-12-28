@@ -18,6 +18,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
     private readonly LinkedList<OfficePackageRevision> _history = [];
     private long _retainedBytes;
     private Proposal? _unresolved;
+    private CellBridgeCommitResult? _commitRequiringSync;
     private OfficePackageRevision? _syncBaseline;
 
     public ExcelWorkbookSession(CellBridgeDocumentSession documentSession, ExcelWorkbookLimits? limits = null)
@@ -56,6 +57,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         {
             ThrowIfUnresolved();
             var latest = Remember(await _document.SyncOfficeAsync(explicitSync: true, cancellationToken));
+            _commitRequiringSync = null;
             if (_syncBaseline is not null) _syncBaseline = latest;
             TrimHistory();
             return latest.Revision;
@@ -79,6 +81,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
             var (changes, truncated) = before.Revision == latest.Revision
                 ? (Array.Empty<ExcelWorkbookCellChange>(), false)
                 : ExcelWorkbook.DiffValues(before.Package, latest.Package, maxChanges, _limits, Budget(), cancellationToken);
+            _commitRequiringSync = null;
             _syncBaseline = latest;
             TrimHistory();
             return new(latest.Revision, changes, truncated);
@@ -130,10 +133,8 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
             var pending = _unresolved is { IsTyped: false } legacy ? legacy :
                 throw new InvalidOperationException("There is no unresolved proposal from the revision-based Excel methods.");
             var result = await SendProposalAsync(pending, cancellationToken);
-            if (result.Succeeded)
-                return new ExcelWriteResult(ExcelWriteStatus.Success, result.Revision, []) { AddedSheetId = pending.AddedSheetId };
-            if (result.Status == CellBridgeCommitStatus.OutcomeUnknown)
-                return UnknownOutcome(result);
+            if (result.Status != CellBridgeCommitStatus.Conflict)
+                return WriteResult(result, pending.AddedSheetId);
             var latest = Remember(await _document.SyncOfficeAsync(explicitSync: false, cancellationToken));
             return new ExcelWriteResult(ExcelWriteStatus.RetryExhausted, latest.Revision, [],
                 "The recovered proposal had a confirmed revision conflict. Resubmit the original edits to rebase.");
@@ -165,10 +166,8 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
 
                 var proposal = new Proposal(current.Revision, edit.Package, edit.AddedSheetId);
                 var result = await SendProposalAsync(proposal, cancellationToken);
-                if (result.Succeeded)
-                    return new ExcelWriteResult(ExcelWriteStatus.Success, result.Revision, []) { AddedSheetId = proposal.AddedSheetId };
-                if (result.Status == CellBridgeCommitStatus.OutcomeUnknown)
-                    return UnknownOutcome(result);
+                if (result.Status != CellBridgeCommitStatus.Conflict)
+                    return WriteResult(result, proposal.AddedSheetId);
                 if (attempt + 1 < _limits.MaxCommitAttempts)
                 {
                     var ceiling = 20 * (1 << Math.Min(attempt, 5));
@@ -192,9 +191,10 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
             Budget().Charge(proposal.Package.Length);
 
         CellBridgeCommitResult result;
+        OfficePackageRevision? committed;
         try
         {
-            result = await _document.CommitOfficeUpdateAsync(proposal.Revision, proposal.Package, cancellationToken);
+            (result, committed) = await _document.CommitOfficeUpdateAsync(proposal.Revision, proposal.Package, cancellationToken);
         }
         catch
         {
@@ -202,9 +202,13 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
             throw;
         }
 
-        _unresolved = null;
-        if (result.Succeeded)
-            Remember(_document.CommittedOfficeRevision(result.Revision, proposal.Package));
+        _unresolved = result.HasPendingCommit ? proposal : null;
+        if (result.HasPendingCommit)
+            return result;
+        _commitRequiringSync = result.Status is CellBridgeCommitStatus.Committed or CellBridgeCommitStatus.Conflict
+            ? null : result;
+        if (committed is not null)
+            Remember(committed);
         return result;
     }
 
@@ -257,9 +261,15 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
         edits.Values.Sum(value => 200L + (value.RawValue?.Length ?? 0) * 8L) +
         (expected?.Values.Sum(value => 200L + (value.RawValue?.Length ?? 0) * 8L) ?? 0L);
 
-    private static ExcelWriteResult UnknownOutcome(CellBridgeCommitResult result) =>
-        new(ExcelWriteStatus.OutcomeUnknown, result.Revision, [],
-            (result.Detail ?? "The replay conflicted after a lost response.") + " Sync and inspect the workbook before editing.");
+    private static ExcelWriteResult WriteResult(CellBridgeCommitResult result, uint? addedSheetId = null) => result.Status switch
+    {
+        CellBridgeCommitStatus.Committed => new(ExcelWriteStatus.Success, result.Revision, []) { AddedSheetId = addedSheetId },
+        CellBridgeCommitStatus.AcknowledgedButUnverified => new(ExcelWriteStatus.AcknowledgedButUnverified,
+            result.Revision, [], result.Detail),
+        CellBridgeCommitStatus.ContentMismatch => new(ExcelWriteStatus.ContentMismatch, result.Revision, [], result.Detail),
+        CellBridgeCommitStatus.OutcomeUnknown => new(ExcelWriteStatus.OutcomeUnknown, result.Revision, [], result.OfficeDetail),
+        _ => throw new InvalidOperationException("The Office provider returned an unexpected commit status."),
+    };
 
     private void ThrowIfUnresolved()
     {

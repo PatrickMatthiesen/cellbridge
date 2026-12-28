@@ -19,8 +19,8 @@ public sealed class ExcelWorkbookRetryTests
         var interceptor = new InterceptSaves(host.Transport, async (attempt, send) =>
         {
             var response = await send();
-            if (attempt <= 2)
-                throw new CellBridgeProtocolException("CellRequestFail");
+            if (attempt <= 4)
+                throw new CellBridgeProtocolException("CellRequestFail", "Private server detail");
             return response;
         });
         await using var document = await OpenAsync(interceptor, host.Uri);
@@ -32,15 +32,24 @@ public sealed class ExcelWorkbookRetryTests
         Assert.Equal(summary.Revision, before.Revision);
         var initial = await host.Storage.Documents.ReadControlAsync(Guid.Parse(document.ResourceId!));
 
-        var error = await Assert.ThrowsAsync<IOException>(() =>
-            workbook.SetCellsAsync(sheet, [new("A1", ExcelCellValue.Number(42))], before.Revision));
-        Assert.Equal("CellRequestFail", Assert.IsType<CellBridgeProtocolException>(error.InnerException).ErrorCode);
+        var lost = await workbook.SetCellsAsync(sheet, [new("A1", ExcelCellValue.Number(42))], before.Revision);
+        Assert.Equal(ExcelWriteStatus.OutcomeUnknown, lost.Status);
+        Assert.Equal(before.Revision, lost.Revision);
+        Assert.Contains("protocol error", lost.Detail);
+        Assert.Contains("RetryPendingCommitAsync()", lost.Detail);
+        Assert.DoesNotContain("Private server detail", lost.Detail);
+        Assert.True(workbook.HasPendingCommit);
         await Assert.ThrowsAsync<InvalidOperationException>(() => workbook.SyncAsync());
+        var lostRetry = await workbook.RetryPendingCommitAsync();
+        Assert.Equal(lost.Status, lostRetry.Status);
+        Assert.Equal(lost.Detail, lostRetry.Detail);
+        Assert.True(workbook.HasPendingCommit);
 
         var result = await workbook.RetryPendingCommitAsync();
         Assert.Equal(ExcelWriteStatus.Success, result.Status);
         Assert.Equal(result.Revision, workbook.GetWorkbookSummary().Revision);
-        Assert.Equal(3, interceptor.Payloads.Count);
+        Assert.False(workbook.HasPendingCommit);
+        Assert.Equal(5, interceptor.Payloads.Count);
         Assert.All(interceptor.Payloads, payload => Assert.Equal(interceptor.Payloads[0], payload));
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(workbook.ReadRange(sheet, "A1")).Value);
         var head = await host.Storage.Documents.ReadControlAsync(Guid.Parse(document.ResourceId!));
