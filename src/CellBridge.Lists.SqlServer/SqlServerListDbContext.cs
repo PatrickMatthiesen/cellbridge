@@ -26,6 +26,8 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
     internal DbSet<ListCounterRow> ListCounters => Set<ListCounterRow>();
     internal DbSet<ListGrantRow> ListGrants => Set<ListGrantRow>();
     internal DbSet<RecordRow> Records => Set<RecordRow>();
+    internal DbSet<RecordRevisionRow> RecordRevisions => Set<RecordRevisionRow>();
+    internal DbSet<DeletedRecordRow> DeletedRecords => Set<DeletedRecordRow>();
     internal DbSet<RecordTombstoneRow> RecordTombstones => Set<RecordTombstoneRow>();
     internal DbSet<CreateReceiptRow> CreateReceipts => Set<CreateReceiptRow>();
     internal DbSet<RecordReferenceRow> RecordReferences => Set<RecordReferenceRow>();
@@ -38,6 +40,8 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
     internal static DateTimeOffset ClockTimestamp() => throw new NotSupportedException("SQL mapping only.");
 
     internal static string? JsonValue(string json, string path) => throw new NotSupportedException("SQL mapping only.");
+    internal static string? JsonQuery(string json, string path) => throw new NotSupportedException("SQL mapping only.");
+    internal static int? CharIndex(string text, string? value) => throw new NotSupportedException("SQL mapping only.");
     internal static string? ScalarKey(string json, string field, int type) => throw new NotSupportedException("SQL mapping only.");
     internal static string UuidKey(Guid value) => throw new NotSupportedException("SQL mapping only.");
     internal static DateTimeOffset? TimestampValue(string? value) => throw new NotSupportedException("SQL mapping only.");
@@ -62,6 +66,10 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
             .HasName("scalar_key").HasSchema(Schema);
         modelBuilder.HasDbFunction(() => JsonValue(default!, default!))
             .HasName("JSON_VALUE").IsBuiltIn();
+        modelBuilder.HasDbFunction(() => JsonQuery(default!, default!))
+            .HasName("JSON_QUERY").IsBuiltIn();
+        modelBuilder.HasDbFunction(() => CharIndex(default!, default))
+            .HasName("CHARINDEX").IsBuiltIn();
         // List and view discovery also use canonical order. Record pages use the indexed key below.
         modelBuilder.HasDbFunction(() => UuidKey(default))
             .HasTranslation(args => new CollateExpression(new SqlFunctionExpression("CONVERT",
@@ -82,6 +90,8 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
         Configure(modelBuilder.Entity<ListCounterRow>(), "list_counters", [nameof(ListCounterRow.WorkspaceId), nameof(ListCounterRow.ListId)]);
         Configure(modelBuilder.Entity<ListGrantRow>(), "list_grants", [nameof(ListGrantRow.WorkspaceId), nameof(ListGrantRow.ListId), nameof(ListGrantRow.Subject)]);
         Configure(modelBuilder.Entity<RecordRow>(), "records", [nameof(RecordRow.WorkspaceId), nameof(RecordRow.ListId), nameof(RecordRow.RecordId)]);
+        ConfigureRecordHistory(modelBuilder);
+        RecordDiscussionModel.Configure(modelBuilder);
         Configure(modelBuilder.Entity<RecordTombstoneRow>(), "record_tombstones", [nameof(RecordTombstoneRow.WorkspaceId), nameof(RecordTombstoneRow.ListId), nameof(RecordTombstoneRow.RecordId)]);
         Configure(modelBuilder.Entity<CreateReceiptRow>(), "create_receipts", [nameof(CreateReceiptRow.WorkspaceId), nameof(CreateReceiptRow.ListId), nameof(CreateReceiptRow.RecordId)]);
         Configure(modelBuilder.Entity<RecordReferenceRow>(), "record_references", [nameof(RecordReferenceRow.WorkspaceId), nameof(RecordReferenceRow.SourceListId), nameof(RecordReferenceRow.SourceRecordId), nameof(RecordReferenceRow.FieldId)]);
@@ -113,9 +123,11 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
         modelBuilder.Entity<MembershipRow>().Property(x => x.CanCreateLists).HasDefaultValue(false);
         modelBuilder.Entity<MembershipRow>().Property(x => x.CanManageGrants).HasDefaultValue(false);
         modelBuilder.Entity<ListRow>().Property(x => x.NextNumber).HasDefaultValue(1L);
+        modelBuilder.Entity<ListRow>().Property(x => x.LifecycleVersion).HasDefaultValue(1L);
         modelBuilder.Entity<ListRow>().ToTable(table =>
         {
             table.HasCheckConstraint("lists_schema_version_check", "schema_version > 0");
+            table.HasCheckConstraint("lists_lifecycle_version_check", "lifecycle_version > 0");
             table.HasCheckConstraint("lists_next_number_check", "next_number > 0");
         });
         modelBuilder.Entity<ListSchemaRow>().ToTable(table => table.HasCheckConstraint(
@@ -237,6 +249,33 @@ public sealed class SqlServerListDbContext(DbContextOptions<SqlServerListDbConte
         entity.HasKey(key);
         // Replacing the convention key can make its former Subject member optional.
         entity.Property<string>("Subject").IsRequired();
+    }
+
+    private static void ConfigureRecordHistory(ModelBuilder modelBuilder)
+    {
+        var revisions = modelBuilder.Entity<RecordRevisionRow>();
+        Configure(revisions, "record_revisions", [nameof(RecordRevisionRow.WorkspaceId), nameof(RecordRevisionRow.ListId),
+            nameof(RecordRevisionRow.RecordId), nameof(RecordRevisionRow.Revision)]);
+        revisions.Property(x => x.ValuesJson).HasColumnType("nvarchar(max)");
+        revisions.ToTable(table => table.HasCheckConstraint("record_revisions_valid",
+            "revision > 0 AND number > 0 AND stored_bytes > 0 AND ISJSON(values_json) = 1"));
+        revisions.HasOne<RecordTombstoneRow>().WithMany()
+            .HasForeignKey(x => new { x.WorkspaceId, x.ListId, x.RecordId }).OnDelete(DeleteBehavior.NoAction)
+            .HasConstraintName("record_revisions_identity_fk");
+        revisions.HasOne<ListSchemaRow>().WithMany()
+            .HasForeignKey(x => new { x.WorkspaceId, x.ListId, x.SchemaVersion }).OnDelete(DeleteBehavior.NoAction)
+            .HasConstraintName("record_revisions_schema_fk");
+
+        var deleted = modelBuilder.Entity<DeletedRecordRow>();
+        Configure(deleted, "deleted_records", [nameof(DeletedRecordRow.WorkspaceId), nameof(DeletedRecordRow.ListId),
+            nameof(DeletedRecordRow.RecordId)]);
+        deleted.HasIndex(x => new { x.WorkspaceId, x.ListId, x.Number }).IsUnique()
+            .HasDatabaseName("deleted_records_by_number");
+        deleted.ToTable(table => table.HasCheckConstraint("deleted_records_valid",
+            "revision > 1 AND number > 0 AND stored_bytes > 0"));
+        deleted.HasOne<RecordTombstoneRow>().WithMany()
+            .HasForeignKey(x => new { x.WorkspaceId, x.ListId, x.RecordId }).OnDelete(DeleteBehavior.NoAction)
+            .HasConstraintName("deleted_records_identity_fk");
     }
 
     private static void Configure<TEntity>(EntityTypeBuilder<TEntity> entity, string table, string[] key)

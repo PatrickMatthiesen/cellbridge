@@ -42,25 +42,49 @@ internal static partial class ODataFeed
         {
             var property = Property(FieldName(field), EdmType(field.Type), !field.Required);
             if (field.Type == ListFieldType.Text) property.Add(new XAttribute("MaxLength", field.MaxLength));
-            if (field.Type == ListFieldType.Decimal)
+            if (field.Type is ListFieldType.Decimal or ListFieldType.Money or ListFieldType.Percentage)
             {
                 // A fixed Scale=12 would limit integral values to 16 digits.
                 // CSDL has no independent maximum-scale facet, so describe the
                 // decimal domain and declare the engine's extra constraint.
-                property.Add(new XAttribute("Precision", ListValidation.DecimalPrecision));
-                property.Add(new XAttribute("Scale", "variable"));
-                property.Add(new XElement(edm + "Annotation", new XAttribute("Term", "CellBridge.Lists.MaximumDecimalScale"), new XAttribute("Int", ListValidation.DecimalScale)));
+                AddDecimalFacets(property);
             }
+            if (field.Type == ListFieldType.Money)
+                property.Add(new XElement(edm + "Annotation", new XAttribute("Term", "CellBridge.Lists.CurrencyCode"),
+                    new XAttribute("String", field.CurrencyCode!)));
             if (field.Type == ListFieldType.Timestamp) property.Add(new XAttribute("Precision", "7"));
             property.Add(new XElement(edm + "Annotation", new XAttribute("Term", "Org.OData.Core.V1.Description"), new XAttribute("String", XmlDisplayText.Encode(field.Name))));
             entity.Add(property);
         }
-        var document = new XDocument(new XElement(edmx + "Edmx", new XAttribute("Version", "4.0"), new XElement(edmx + "DataServices",
-            new XElement(edm + "Schema", new XAttribute("Namespace", "CellBridge.Lists"),
-                new XElement(edm + "Term", new XAttribute("Name", "MaximumDecimalScale"), new XAttribute("Type", "Edm.Int32"), new XAttribute("AppliesTo", "Property")), entity,
-                new XElement(edm + "EntityContainer", new XAttribute("Name", "List"), new XElement(edm + "EntitySet", new XAttribute("Name", "Records"), new XAttribute("EntityType", "CellBridge.Lists.Record")))))));
+        var schema = new XElement(edm + "Schema", new XAttribute("Namespace", "CellBridge.Lists"),
+            Term("MaximumDecimalScale", "Edm.Int32"));
+        if (definition.Fields.Any(field => field.Type == ListFieldType.Money))
+            schema.Add(Term("CurrencyCode", "Edm.String"));
+        if (definition.Fields.Any(field => field.Type == ListFieldType.MultipleChoice))
+            schema.Add(new XElement(edm + "ComplexType", new XAttribute("Name", "MultipleChoiceValue"),
+                Property("ids", "Collection(Edm.String)", false)));
+        if (definition.Fields.Any(field => field.Type == ListFieldType.Location))
+        {
+            var latitude = Property("latitude", "Edm.Decimal", false);
+            var longitude = Property("longitude", "Edm.Decimal", false);
+            AddDecimalFacets(latitude);
+            AddDecimalFacets(longitude);
+            schema.Add(new XElement(edm + "ComplexType", new XAttribute("Name", "LocationValue"), latitude, longitude));
+        }
+        schema.Add(entity, new XElement(edm + "EntityContainer", new XAttribute("Name", "List"),
+            new XElement(edm + "EntitySet", new XAttribute("Name", "Records"), new XAttribute("EntityType", "CellBridge.Lists.Record"))));
+        var document = new XDocument(new XElement(edmx + "Edmx", new XAttribute("Version", "4.0"),
+            new XElement(edmx + "DataServices", schema)));
         return Results.Text(document.ToString(), "application/xml; charset=utf-8");
         XElement Property(string name, string type, bool nullable) => new(edm + "Property", new XAttribute("Name", name), new XAttribute("Type", type), new XAttribute("Nullable", nullable ? "true" : "false"));
+        XElement Term(string name, string type) => new(edm + "Term", new XAttribute("Name", name),
+            new XAttribute("Type", type), new XAttribute("AppliesTo", "Property"));
+        void AddDecimalFacets(XElement property)
+        {
+            property.Add(new XAttribute("Precision", ListValidation.DecimalPrecision), new XAttribute("Scale", "variable"),
+                new XElement(edm + "Annotation", new XAttribute("Term", "CellBridge.Lists.MaximumDecimalScale"),
+                    new XAttribute("Int", ListValidation.DecimalScale)));
+        }
     }
 
     internal static async Task<IResult> Records(HttpState s)
@@ -97,8 +121,7 @@ internal static partial class ODataFeed
             selectedNames is null || selectedNames.Contains("Id"),
             selectedNames is null || selectedNames.Contains("Number"),
             selectedNames is null || selectedNames.Contains("Revision"),
-            fields.Select(field => new Column(field.Id.ToString(), JsonEncodedText.Encode(FieldName(field), json.Encoder),
-                ieee754 && field.Type is ListFieldType.Integer or ListFieldType.Decimal)).ToArray());
+            fields.Select(field => new Column(field.Id.ToString(), JsonEncodedText.Encode(FieldName(field), json.Encoder), field.Type)).ToArray());
         var basePath = Base(s);
         var contextUrl = basePath + "/$metadata#Records" + (selectedNames is null ? "" : "(" + string.Join(',', selectedNames) + ")");
         string? nextLink = null;
@@ -114,7 +137,7 @@ internal static partial class ODataFeed
             "application/json;IEEE754Compatible=" + (ieee754 ? "true" : "false"));
     }
 
-    private readonly record struct Column(string Key, JsonEncodedText Name, bool WriteAsString);
+    private readonly record struct Column(string Key, JsonEncodedText Name, ListFieldType Type);
     private readonly record struct RecordProjection(bool Id, bool Number, bool Revision, Column[] Columns);
 
     private static async Task WriteRecords(Stream stream, IReadOnlyList<ListRecord> records, RecordProjection projection,
@@ -146,7 +169,25 @@ internal static partial class ODataFeed
                 var value = record.Values[column.Key];
                 writer.WritePropertyName(column.Name);
                 if (value is null) writer.WriteNullValue();
-                else if (column.WriteAsString) writer.WriteStringValue(ListExtract.Text(value));
+                else if (column.Type == ListFieldType.MultipleChoice)
+                {
+                    // A nullable complex value preserves the distinction between no
+                    // selection value and an empty collection in OData 4.0.
+                    writer.WriteStartObject();
+                    writer.WritePropertyName("ids");
+                    value.WriteTo(writer, json);
+                    writer.WriteEndObject();
+                }
+                else if (ieee754 && column.Type == ListFieldType.Location)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("latitude", ListExtract.Text(value["latitude"]));
+                    writer.WriteString("longitude", ListExtract.Text(value["longitude"]));
+                    writer.WriteEndObject();
+                }
+                else if (ieee754 && column.Type is ListFieldType.Integer or ListFieldType.Decimal or
+                         ListFieldType.Money or ListFieldType.Percentage or ListFieldType.Duration)
+                    writer.WriteStringValue(ListExtract.Text(value));
                 else value.WriteTo(writer, json);
             }
             writer.WriteEndObject();
@@ -217,7 +258,7 @@ internal static partial class ODataFeed
             JsonNode? value;
             if (literal == "null") value = null;
             else if (literal.StartsWith('\'')) value = JsonValue.Create(literal[1..^1].Replace("''", "'"));
-            else if (field.Type == ListFieldType.Reference)
+            else if (field.Type is ListFieldType.Reference or ListFieldType.Document or ListFieldType.Note)
             {
                 if (!Guid.TryParseExact(literal, "D", out var reference)) throw HttpState.Invalid();
                 value = JsonValue.Create(reference.ToString("D"));
@@ -243,7 +284,10 @@ internal static partial class ODataFeed
     }
     private static string EdmType(ListFieldType type) => type switch
     {
-        ListFieldType.Boolean => "Edm.Boolean", ListFieldType.Integer => "Edm.Int64", ListFieldType.Decimal => "Edm.Decimal",
-        ListFieldType.Date => "Edm.Date", ListFieldType.Timestamp => "Edm.DateTimeOffset", ListFieldType.Reference => "Edm.Guid", _ => "Edm.String"
+        ListFieldType.Boolean => "Edm.Boolean", ListFieldType.Integer or ListFieldType.Duration => "Edm.Int64",
+        ListFieldType.Decimal or ListFieldType.Money or ListFieldType.Percentage => "Edm.Decimal",
+        ListFieldType.MultipleChoice => "CellBridge.Lists.MultipleChoiceValue", ListFieldType.Location => "CellBridge.Lists.LocationValue",
+        ListFieldType.Date => "Edm.Date", ListFieldType.Timestamp => "Edm.DateTimeOffset",
+        ListFieldType.Reference or ListFieldType.Document or ListFieldType.Note => "Edm.Guid", _ => "Edm.String"
     };
 }

@@ -49,6 +49,7 @@ internal sealed partial class EfListEngine
         var entities = receipt is null ? new object[] { record } : [record, receipt];
         await ReloadPublicationAsync(db, ct, entities);
         ValidateMetadata();
+        var publishedValues = expected.Values;
         var changed = !StringComparer.Ordinal.Equals(record.ValuesJson, ListJson.RecordValues(expected.Values));
         if (changed || db.Entry(audit).State == EntityState.Detached)
         {
@@ -96,8 +97,10 @@ internal sealed partial class EfListEngine
             await ReloadPublicationAsync(db, ct, entities);
             ValidateMetadata();
             if (!StringComparer.Ordinal.Equals(record.ValuesJson, publishedJson)) throw InvalidPublication();
+            publishedValues = values;
         }
         RequireWorkspaceQuota(workspace);
+        await ReconcileUniqueValuesAsync(db, definition, record.RecordId, previousValues, publishedValues, ct);
 
         void ValidateMetadata()
         {
@@ -118,13 +121,4 @@ internal sealed partial class EfListEngine
     private static IEnumerable<Guid> ChangedFields(JsonObject previous, JsonObject current) => previous.Select(pair => pair.Key)
         .Concat(current.Select(pair => pair.Key)).Distinct().Where(key => previous.ContainsKey(key) != current.ContainsKey(key) ||
             !JsonNode.DeepEquals(previous[key], current[key])).Select(Guid.Parse);
-
-    private void ValidateView(ListDefinition definition, SavedListView view)
-    {
-        ListValidation.ValidateQuery(definition, view.Query, _limits);
-        if (view.Id == Guid.Empty || view.ListId != definition.Id || string.IsNullOrWhiteSpace(view.Name) ||
-            view.Name.Length > 200 || !ListValidation.IsWellFormedText(view.Name)) throw Validation("A view ID and valid name are required.");
-        if (view.VisibleFields is null || view.VisibleFields.Distinct().Count() != view.VisibleFields.Count ||
-            view.VisibleFields.Any(id => definition.Fields.All(field => field.Id != id))) throw Validation("A view contains an unknown or duplicate field.");
-    }
 }

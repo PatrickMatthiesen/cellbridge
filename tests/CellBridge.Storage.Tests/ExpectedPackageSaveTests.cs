@@ -3,6 +3,7 @@ using System.Text;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttp;
 using CellBridge.FssHttpB;
+using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using CellBridge.TestFixtures;
 using CellBridge.Tests;
@@ -11,6 +12,40 @@ namespace CellBridge.Storage.Tests;
 
 public sealed class ExpectedPackageSaveTests
 {
+    [Theory]
+    [InlineData(DocumentPartitionKind.Metadata, false)]
+    [InlineData(DocumentPartitionKind.FileContents, false)]
+    [InlineData(DocumentPartitionKind.Metadata, true)]
+    [InlineData(DocumentPartitionKind.FileContents, true)]
+    public async Task OneNoteSchemaIsRejectedWithoutPublishing(DocumentPartitionKind partition, bool toc)
+    {
+        var provider = StorageTestDocuments.Memory();
+        var service = new CellBridgeDocumentService(provider);
+        var initial = await CreateAsync(service);
+        var fixture = new GraphFixture(MinimalDocx.Create("replacement"), blob: true);
+        // Even data otherwise valid for this existing profile cannot be published under a OneNote schema.
+        var manifest = fixture.Elements.Single(e => e.DataElementExtendedGuid.Equals(fixture.Manifest));
+        var schema = new BinaryReaderEx(manifest.Data!);
+        Assert.Equal(StreamObjectTypeHeaderStart.StorageManifestSchemaGUID, StreamObjectHeaderStart.Parse(schema).Type);
+        var oneNoteSchema = toc ? OneNoteOnlineStore.TableOfContentsSchema : OneNoteOnlineStore.SectionSchema;
+        Assert.True(oneNoteSchema.TryWriteBytes(manifest.Data!.AsSpan(schema.Position, 16)));
+        var request = StorageTestDocuments.MetadataRequest(fixture);
+        if (partition == DocumentPartitionKind.FileContents)
+        {
+            Assert.IsType<PutChangesSubRequestData>(request.SubRequests[0].Data).Flags = 1;
+            StorageTests.Rebase(request, await StorageTestDocuments.GraphAsync(service, initial));
+        }
+
+        var result = await service.ExecuteAsync(initial.ResourceId, partition, request, new Dictionary<string, string>(), TestActor.Value);
+
+        var operation = Assert.Single(result.Response.SubResponses);
+        Assert.True(operation.Status);
+        Assert.Equal((ulong)CellErrorCode.RequestNotSupported, operation.Error!.ErrorCode);
+        Assert.Empty(result.AcceptedSaves);
+        Assert.Empty((await provider.Documents.ExportDocumentAsync(initial.ResourceId))!.Receipts);
+        Assert.Equal(initial, await provider.Documents.FindAsync(new DocumentIdentity.Resource(initial.ResourceId)));
+    }
+
     [Theory]
     [InlineData("resource")]
     [InlineData("lifecycle")]

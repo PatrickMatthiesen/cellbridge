@@ -3,8 +3,8 @@
 This ledger records requirements for the advertised profiles, their applicability,
 permitted fallbacks, implementation evidence and remaining acceptance criteria.
 An unresolved applicability question or missing acceptance case remains open.
-It does not establish exhaustive conformance, desktop OneNote support or two-desktop
-coauthoring. See [issue #18](https://github.com/PatrickMatthiesen/cellbridge/issues/18)
+See [client coverage](interoperability.md#client-coverage) for the tested
+desktop workflows and [issue #18](https://github.com/PatrickMatthiesen/cellbridge/issues/18)
 for the broader protocol qualification work.
 
 Each row separates the wire requirement from CellBridge's implementation status.
@@ -286,8 +286,8 @@ file. The file adapter still validates its schema/root and reconstructed package
 | G04 | File reconstruction | `PartitionGraphSnapshot` adapts resolved partition-1 objects through `IndexedPartitionSavePreparer` with ZIP/content validation and graph identity. Metadata partitions cannot satisfy file references; never largest-BLOB recovery. File/replay tests. | Supported file adapter integration #20; no OneNote adapter implied. |
 | G05 | Hash-prefixed/excluded-data object groups | Standalone query-only projection and typed hash/excluded records; `ObjectGroupWireHash`, `ProtocolHashingTests`. Materializable graph readers still reject these forms. | Implemented response subset #26, hash/excluded uploads/cache injection unsupported. |
 | G06 | Application metadata | Complete opaque graph publication and full/scoped queries with coherency, knowledge and retry fencing. Uninitialized metadata retains an index-only response with either provider. `MetadataPublicationTests`, `GraphUploadInteropTests`. | Implemented subset; application reference/client qualification remains #28. |
-| G07 | Native OneNote synchronization | No qualified discovery/open/edit/sync workflow or server adapter. Synthetic generic graph tests establish no client compatibility. | Missing target #19/#31, depends on graph, query and staging work. |
-| G08 | Physical .one/.onetoc2 import/export or semantic preview | Separate file codecs/application features. | Outside the chosen desktop synchronization milestone. |
+| G07 | Native OneNote synchronization | [OneNote online graphs](onenote-online.md) support scoped queries, staged updates and standalone conversion. Windows desktop OneNote saved and reopened a page with a picture and attached file after server restarts. | Experimental #19/#31. See [tested scope](onenote-online.md#tested-scope) for outstanding client scenarios. |
+| G08 | Physical .one/.onetoc2 import/export or semantic preview | [Standalone import and export](onenote-online.md#standalone-import-and-export) handle supported unencrypted files and rooted attachments. | Conversion selects the current contents. Use standalone storage to retain original bytes. Semantic web preview remains outside this adapter. |
 
 ## Acceptance still required before completing #18
 

@@ -19,7 +19,7 @@ using Microsoft.Extensions.Options;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class StandaloneEditorTests
+public sealed partial class StandaloneEditorTests
 {
     private const string EditorMount = "/editors";
     private const string EditorRoot = "/portal" + EditorMount;
@@ -253,7 +253,7 @@ public sealed class StandaloneEditorTests
     }
 
     private static async Task<WebApplication> StartAsync(string? onlyEditor = null,
-        Action<JsonSerializerOptions>? configureJson = null)
+        Action<JsonSerializerOptions>? configureJson = null, Action<WebApplicationBuilder>? configureHost = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -268,6 +268,7 @@ public sealed class StandaloneEditorTests
         builder.Services.AddCellBridgeEditors();
         if (configureJson is not null)
             builder.Services.ConfigureHttpJsonOptions(options => configureJson(options.SerializerOptions));
+        configureHost?.Invoke(builder);
 
         var app = builder.Build();
         app.UsePathBase("/portal");
@@ -360,6 +361,7 @@ public sealed class StandaloneEditorTests
                 return Task.FromResult(AuthenticateResult.NoResult());
 
             var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, "test-editor-account")], Scheme.Name);
+            identity.AddClaim(new Claim(ClaimTypes.NameIdentifier, subject.ToString()));
             identity.AddClaim(new Claim(CellBridgeActor.SubjectClaim, subject.ToString(), ClaimValueTypes.String,
                 ClaimsIdentity.DefaultIssuer));
             return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name)));

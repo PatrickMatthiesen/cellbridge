@@ -193,7 +193,7 @@ public sealed class GraphFixture
             Record(w, StreamObjectTypeHeaderStart.RevisionManifestRootDeclare, b => { root.Serialize(b); obj.Serialize(b); });
             Record(w, StreamObjectTypeHeaderStart.RevisionManifestObjectGroupReferences, group.Serialize);
         });
-    private static DataElement Group(ExGuid element, params Item[] items) => Element(DataElementType.ObjectGroupDataElementData, element, w =>
+    internal static DataElement Group(ExGuid element, params Item[] items) => Element(DataElementType.ObjectGroupDataElementData, element, w =>
     {
         new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.ObjectGroupDeclarations, 0).Serialize(w);
         foreach (var item in items)
@@ -218,6 +218,6 @@ public sealed class GraphFixture
             });
         new StreamObjectHeaderEnd8Bit(StreamObjectTypeHeaderEnd.ObjectGroupData).Serialize(w);
     });
-    private sealed record Item(ExGuid Object, ulong Partition, byte[] Bytes, ExGuid[]? Objects = null, ExGuid? Blob = null,
+    internal sealed record Item(ExGuid Object, ulong Partition, byte[] Bytes, ExGuid[]? Objects = null, ExGuid? Blob = null,
         CellId[]? Cells = null);
 }

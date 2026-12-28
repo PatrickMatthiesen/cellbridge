@@ -10,7 +10,7 @@ namespace CellBridge.SqlServer.Tests;
 public sealed partial class SqlServerListEngineTests
 {
     [Fact]
-    public async Task HostDiscoveryAndConcurrentCreatesDoNotWaitForWorkspaceRegistrationLock()
+    public async Task HostReadsBypassWorkspaceRegistrationLockAndConcurrentCreatesReplay()
     {
         var env = await SetupAsync();
         var workspace = Guid.NewGuid();
@@ -23,11 +23,14 @@ public sealed partial class SqlServerListEngineTests
         var first = new CreateRecordRequest(Guid.NewGuid(), 1, new());
         var second = first with { Id = Guid.NewGuid() };
 
-        await using var registration = await SqlServerListWorkspaceTransaction.OpenAsync(env.AdminOptions, workspace);
-        await SqlServerListDatabase.LockAsync(registration.Context, SqlServerListDatabase.WorkspaceLock(workspace), true,
-            new ListLimits(), default);
+        await using (var registration = await SqlServerListWorkspaceTransaction.OpenAsync(env.AdminOptions, workspace))
+        {
+            await SqlServerListDatabase.LockAsync(registration.Context, SqlServerListDatabase.WorkspaceLock(workspace), true,
+                new ListLimits(), default);
+            Assert.Equal(list.Id, Assert.Single((await engine.GetListsPageAsync(actor, workspace)).Lists).Id);
+            Assert.Equal(list.Id, (await engine.GetListAsync(actor, workspace, list.Id)).Id);
+        }
 
-        Assert.Equal(list.Id, Assert.Single((await engine.GetListsPageAsync(actor, workspace)).Lists).Id);
         // Give each concurrent operation its own policy observer.
         var writes = await Task.WhenAll(new[] { first, first, second }.Select(request =>
             new SqlServerListEngine(env.RuntimeOptions, null, new HostPolicy(policy.PolicyDomain))
@@ -262,8 +265,11 @@ public sealed partial class SqlServerListEngineTests
             new(2, 1, [new(list.Fields[0].Id, JsonValue.Create("caller"))]));
         Assert.Equal("\u00e9 persisted \U0001F680", updated.Values[list.Fields[0].Id.ToString("D")]!.GetValue<string>());
         var after = await env.SnapshotAsync(list.Id);
-        var expectedDelta = Encoding.UTF8.GetByteCount(updated.Values.ToJsonString()) - Encoding.UTF8.GetByteCount(current.Values.ToJsonString()) +
-            96 + Encoding.UTF8.GetByteCount(Admin.Subject) + Encoding.UTF8.GetByteCount("record.update") + 16;
+        var previousBytes = Encoding.UTF8.GetByteCount(current.Values.ToJsonString());
+        var historyBytes = previousBytes + 128 + Encoding.UTF8.GetByteCount(current.CreatedBy) +
+            Encoding.UTF8.GetByteCount(current.ModifiedBy);
+        var auditBytes = 96 + Encoding.UTF8.GetByteCount(Admin.Subject) + Encoding.UTF8.GetByteCount("record.update") + 16;
+        var expectedDelta = Encoding.UTF8.GetByteCount(updated.Values.ToJsonString()) - previousBytes + historyBytes + auditBytes;
         Assert.Equal(expectedDelta, after.Bytes - before.Bytes);
         var quota = new SqlServerListEngine(env.RuntimeOptions, new ListLimits { MaxAuditEvents = after.Audits });
         await Failure(ListFailure.Limit, () => quota.UpdateRecordAsync(Admin, env.Workspace, list.Id, request.Id, new(3, 1, [])));

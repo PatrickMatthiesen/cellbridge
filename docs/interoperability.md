@@ -72,8 +72,9 @@ SOAP dependencies determine which subsequent operations execute.
 - The generic graph resolver has capture/restore codecs. File saves can
   resolve inherited objects and declared BLOBs by identity, keeping object
   partitions and cells separate. Complete application metadata graphs are persisted
-  atomically. OneNote adapters and notebook/page synchronization remain unimplemented. Reference captures for
-  the new graph shapes and scoped queries remain required.
+  atomically. The [OneNote adapter](onenote-online.md) supports notebook
+  discovery, scoped reads and staged page synchronization. Native coverage is
+  limited to the cases below.
 - Automatic graph pruning is disabled. The host retains graph and save identities
   and rejects growth at its [storage limits](storage-providers.md#limits-and-qualification).
 
@@ -117,7 +118,10 @@ when client knowledge is complete. Reducing those reads is performance work #33.
 | Word permissions | Manual sign-in, writer saves, reader read-only open and Write revocation while editing tested. |
 | Excel save and reopen | Authenticated desktop saves and reopen tested on the current PostgreSQL host. Captured saves also run in automated replay. |
 | PowerPoint save and reopen | Manually tested, including complex Copilot-generated slides. |
-| Microsoft Entra authentication | Browser sign-in and native Excel open, edit and save. Native Word, PowerPoint and multi-client Entra editing lack complete desktop coverage. |
+| OneNote | Desktop OneNote created sections and pages, synced an offline edit, a picture and an attached file, then reopened saved content after web restarts. Separate WebDemo runs verified Office forms sign-in and native Microsoft Entra sign-in. Two Windows computers on one account exchanged saved pages and a fresh client session read them after restart. See [tested scope](onenote-online.md#tested-scope). |
+| Macro-enabled containers | Word, Excel and PowerPoint saved and reopened DOCM, XLSM and PPTM without VBA projects. With embedded VBA, [some desktop saves failed](macro-enabled-office.md) even though Office reported success. |
+| Desktop and browser editor API | DOCX, XLSX, PPTX and XLSM retained edits from both writers on fresh desktop open. The test exercised the editor HTTP API and a loopback host with separate test identities. |
+| Microsoft Entra authentication | Browser sign-in, native Excel open, edit and save, and native OneNote open, save and reopen. Native Word, PowerPoint and multi-client Entra editing lack complete desktop coverage. |
 | Native Version History | Word, Excel and PowerPoint 16.0.20527 listed persisted revisions, opened older content and restored it as a new revision. Fresh processes repeated listing and historical open after server restart. |
 | Blank Office file creation | Automated package checks. |
 | Two service instances | Automated identity, shared lease and protocol routing checks against one database. |
@@ -125,6 +129,18 @@ when client knowledge is complete. Reducing those reads is performance work #33.
 | Two PowerPoint desktop clients | Distinct accounts preserved slide 1 and added slide 2; the first client received the new slide while idle. |
 | Two Excel desktop clients | Distinct accounts edited concurrently with AutoSave and exchanged cell values and remote selections. Participant names remained unresolved. |
 | Large files and production concurrency | Not qualified. Synthetic benchmarks measure provider behavior. |
+
+### Mixed-client saves
+
+On a PostgreSQL-backed HTTPS host, the native app saved first. While the
+file was still open a second writer edited a separate paragraph, cell or
+shape using the browser editor API. After a server restart, fresh native
+processes and independent downloads showed both edits. Word displayed an
+incoming edit while open. Excel replaced its open workbook object and the
+new object showed the incoming value. PowerPoint showed the change after a
+manual save. The exercise did not verify idle refresh in PowerPoint, two
+overlapping writes to the same location, browser UI behavior or sign-in.
+See [browser presence](mixed-presence.md) for participant visibility.
 
 ### Tested scope
 

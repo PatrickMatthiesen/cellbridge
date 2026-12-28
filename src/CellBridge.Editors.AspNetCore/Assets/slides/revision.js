@@ -30,6 +30,7 @@ export function createRevisionInstaller({
             ? { digest: data.imageDigest, urls: data.deck.images } : undefined;
         model.mergeScope = data.mergeScope;
         model.presenceScope = data.presenceScope;
+        model.draftScope = data.draftScope;
         model.canWrite = data.canWrite;
         model.canEdit = data.canEdit && data.canWrite !== false && !data.deck.readOnly;
         if (model.deck !== data.deck) {

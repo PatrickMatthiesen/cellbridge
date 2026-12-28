@@ -35,8 +35,8 @@ internal static class OfficePackagePrefetch
                 parts.FindMetadata(ExcelWorkbookPart.ContentTypes) is not { } types ||
                 !await WarmIndexedPartsAsync(view, plan, zip, [root, types], ct, requireAll: true).ConfigureAwait(false))
                 return;
-            string workbook = ExcelWorkbookPart.Find(path => parts.OpenXml(
-                path == ExcelWorkbookPart.RootRelationships ? root : types), ct);
+            var workbook = ExcelWorkbookPart.Find(path => parts.OpenXml(
+                path == ExcelWorkbookPart.RootRelationships ? root : types), ct).Path;
             var main = parts.IncludeMetadata(plan, workbook);
             var rels = parts.IncludeMetadata(plan, RelationshipsPath(workbook));
             await plan.WarmAsync(ct).ConfigureAwait(false);

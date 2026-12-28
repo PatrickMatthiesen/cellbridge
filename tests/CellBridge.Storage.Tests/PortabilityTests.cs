@@ -31,6 +31,7 @@ public sealed class PortabilityTests
             CurrentBindings = Ordered(snapshot.CurrentBindings), BindingDeltas = Ordered(snapshot.BindingDeltas), Checkpoints = Ordered(snapshot.Checkpoints),
             ApplicationRevisions = Ordered(snapshot.ApplicationRevisions), Receipts = Ordered(snapshot.Receipts), Deliveries = Ordered(snapshot.Deliveries),
             PathClaims = Ordered(snapshot.PathClaims), ContentReferences = Ordered(snapshot.ContentReferences),
+            Blobs = Ordered(snapshot.Blobs), PackageIndexes = Ordered(snapshot.PackageIndexes),
         }).OrderBy(snapshot => snapshot.Current.Head.ResourceId));
     }
 

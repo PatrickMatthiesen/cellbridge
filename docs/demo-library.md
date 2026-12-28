@@ -23,6 +23,63 @@ Each page continues after the last file shown. Restart the search to see new
 files that sort earlier. Page links are specific to your account and search
 and expire after one hour.
 
+For Markdown and plain-text notes, [Find notes](find-notes.md) also searches
+the saved text, filters by tag and lists backlinks.
+
+## Recover a saved file
+
+Choose **Saved history** on a file to see up to 25 retained revisions per page.
+Use **Older revisions** for the next page. If the file changes while paging,
+return to the first page. Download an older revision to inspect it separately.
+Opening the history page leaves the live file unchanged.
+
+For OneNote, open the history of the section's `.one` file. **Check download**
+tests whether CellBridge can export that revision. If a save was still arriving
+or the export is unsupported, check the next older revision. Open a complete
+copy separately in OneNote. The `.onetoc2` file contains the index. OneNote's
+own **Page Versions** command depends on version links within a section.
+When a section contains linked prior pages, the online section can still
+sync while the standalone download returns 422. For a copy of the current
+section, use [**File** > **Export** in OneNote for Windows](https://support.microsoft.com/en-us/onenote/send-onenote-notes-in-email).
+See the
+[section history limits](onenote-online.md#section-history-and-page-versions).
+
+## Follow saved activity
+
+On an enabled host, choose **Follow activity** on a file and then **Follow**.
+Open **Following** from the library to see your followed files and how many have
+unread saves. Each file shows how many revisions were saved after your last read
+position, including your own saves. Following starts at the current saved
+revision. **Mark as read** advances through the revision shown on that page.
+A save that arrives after the page read remains unread. **Unfollow** removes
+the file and read position from your list.
+
+The page supports Markdown and plain-text notes, Office files recognized by the
+library, and OneNote `.one` sections. Follow each OneNote section you want to
+track. The notebook index does not aggregate section activity. Reading or opening
+a file leaves its read position alone. The page shows committed saved revisions,
+including restores, and refreshes on request. Drafts, live edits and push
+notifications are outside this feature.
+
+To opt in on a single WebDemo instance, set these values in the WebDemo
+configuration:
+
+- `DocumentFollows:Enabled` to `true`.
+- `DocumentFollows:Root` to a persistent local directory outside the web root.
+  Give only the service account access. On Windows, configure the directory ACL
+  for that account.
+- `DocumentFollows:Scope` to a stable identifier unique to this deployment and
+  document store. Use a new scope when replacing the document store.
+
+Preserve the directory and the host's [Data Protection keys](authentication.md#protect-authentication-keys)
+across restarts. An in-memory document store still loses its files when the host
+restarts. The follow directory contains protected per-account files with up to 32
+resource IDs, lifecycle generations and read positions each. Names and activity
+are looked up on the Following page under current read permissions. Deleted,
+replaced and inaccessible resources are omitted from the page and its counts.
+The host can reclaim their slots when adding a follow at the limit. The setting
+is off by default and the file store supports a single WebDemo instance.
+
 ## Create and edit a document
 
 Choose **New document**, select Word, Excel or PowerPoint and enter a filename.
@@ -48,6 +105,46 @@ Office must be installed on the client computer and trust the server's HTTPS
 endpoint. Word may require approval of its forms-sign-in host; see
 [Office sign-in](authentication.md#desktop-validation).
 [Client coverage](interoperability.md#client-coverage) lists tested scenarios.
+
+## Create and open a OneNote notebook
+
+OneNote notebook creation and launch are experimental and disabled by default.
+For the development AppHost, set `Parameters__EnableOneNoteDiscovery=true`
+in the environment before starting Aspire. For a directly configured WebDemo
+host, set `Protocol:EnableOneNoteDiscovery` to `true`. The launch link uses the
+configured `Authentication:PublicOrigin` and the application's path base. The
+Aspire AppHost uses its allocated HTTPS endpoint unless you set
+`Parameters__PublicOrigin` to an HTTPS origin reachable by desktop OneNote.
+
+Sign in with an account that can create documents. Choose **New OneNote
+notebook**, enter a new notebook folder name and a first section name without
+`.one`, then choose **Create notebook**. The library shows the new notebook.
+Choose **Open in OneNote** and sign in to the host from desktop OneNote if
+prompted. For a browser note, choose **New document** and select Markdown or
+plain text.
+
+The demo creates `Open Notebook.onetoc2` and the named `.one` section under
+`/shared/<notebook name>/`. Each file starts with the creator as owner and has
+separate access permissions. Grant access to both files to share the notebook.
+A notebook folder name already in use is rejected. If creation stops after the
+index is committed, refresh the library to see what was stored. An index with
+no readable synchronized section has no launch button. The owner can remove
+an incomplete index using the file's **Delete** action. Standalone uploads
+keep their ordinary download links. For a synchronized section, the file
+card shows the stored size and links to **Saved history** to check available
+downloads.
+
+The index owner can add more sections in desktop OneNote when the host uses
+stored grants and the account can create documents. Grant access to each new
+section separately. In OneNote, choose **File** > **Info** > **View Sync Status**
+to check that the notebook is up to date. If an initial sync fails, keep the
+notebook open and preserve a local copy of any unsynced edits before retrying.
+If you paste the HTTPS notebook folder into the desktop **Open Notebook**
+dialog, choose **Open Notebook.onetoc2** when OneNote lists the folder contents.
+Use the [Microsoft Entra setup](authentication.md#microsoft-entra-sign-in)
+for native OAuth. Keep the public host and port stable between runs so OneNote
+can reopen the same location.
+See [native notebook support](onenote-online.md#tested-scope).
 
 ## Build and install the document CLI
 

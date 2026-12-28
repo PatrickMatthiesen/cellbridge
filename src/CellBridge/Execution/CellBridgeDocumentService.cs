@@ -222,7 +222,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                     bool retainQueryPayloads = false;
                     try
                     {
-                        var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor,
+                        var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor, state,
                             selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken, querySpool);
                         state = query.State;
                         retainQueryPayloads = queries.Append(query.Response, operation.Data as QueryChangesSubRequestData, cancellationToken);

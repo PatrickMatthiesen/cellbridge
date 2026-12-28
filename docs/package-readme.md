@@ -88,9 +88,22 @@ If a binary stream header fails to parse during a query, report
 page index, reader buffer length and position without including the file URL
 or contents. The inner exception retains the parser call stack.
 
-`ExcelWorkbookSession` reads and edits `.xlsx` cells
-and reports conflicts when edits overlap. Automatic refresh in desktop Excel
-after a client save still needs desktop interoperability testing.
+`ExcelWorkbookSession` reads and edits supported `.xlsx` and `.xlsm` cells
+and reports conflicts when edits overlap. The server also stores existing
+`.docm` and `.pptm` files. Desktop saves can fail if Office rewrites VBA
+metadata. See the [macro restrictions](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/macro-enabled-office.md)
+before accepting uploads.
+
+Hosts can enable [browser notes](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/browser-notes.md)
+for UTF-8 Markdown and plain text. The editor uses conditional saves and
+supports history, conflict resolution and refresh through a
+[document change feed](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/document-changes.md).
+
+Desktop [OneNote notebooks](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/onenote-online.md)
+use a separate experimental protocol implementation. Enable notebook
+discovery and provision the index and sections with the online APIs. Storing
+an uploaded `.one` file as an ordinary file preserves its bytes but does
+not make it a synchronized section.
 
 `WordDocumentSession` reads and edits direct main-body paragraphs and adds
 paragraph comments in `.docx` files. `PowerPointPresentationSession` reads

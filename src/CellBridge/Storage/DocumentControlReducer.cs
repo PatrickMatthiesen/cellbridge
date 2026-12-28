@@ -118,7 +118,8 @@ public static class DocumentControlReducer
         return true;
     }
 
-    public static string? ValidateWholeFile(DocumentControlRead current, DocumentActorAdmission admission, string? token)
+    public static string? ValidateWholeFile(DocumentControlRead current, DocumentActorAdmission admission, string? token,
+        ulong? expectedRevision = null)
     {
         if (!Access(current, admission).HasFlag(DocumentAccess.Write)) return "FileUnauthorizedAccess";
         var coordination = current.Coordination;
@@ -127,8 +128,15 @@ public static class DocumentControlReducer
         if (token is not null)
             return coordination.HostLock is { } host && host.ExpiresUtc > current.UtcNow &&
                 host.Token == token && host.OwnerSubject == admission.Actor.Subject ? null : "InvalidCoauthSession";
-        return current.Head.Package.Length == 0 && !(coordination.HostLock is { } active && active.ExpiresUtc > current.UtcNow)
-            ? null : "FileAlreadyLockedOnServer";
+        if (coordination.HostLock is { } active && active.ExpiresUtc > current.UtcNow) return "FileAlreadyLockedOnServer";
+        // Text autosaves and validated OneNote cell merges use revision-based
+        // concurrency. CheckFence verifies the lifecycle and exact revision after
+        // the lock checks above, at publication.
+        var package = current.Head.Package;
+        // Text files created before typed notes were stored as opaque content.
+        var extension = package.IsOpaqueHostContent ? HostFileValidation.ExtensionForPath(current.Head.Path) : package.HostFileExtension;
+        if (expectedRevision.HasValue && (extension is ".md" or ".txt" || package.IsOneNoteOnline)) return null;
+        return current.Head.Package.Length == 0 ? null : "FileAlreadyLockedOnServer";
     }
 
     public static ControlResult Apply(DocumentControlRead current, DocumentControlCommand command, StorageLimits limits)

@@ -1,0 +1,64 @@
+@page "/library/following"
+@model FollowingModel
+@{
+    ViewData["Title"] = "Following";
+}
+
+<main class="shell">
+    <header class="masthead">
+        <a class="brand" asp-page="/Index"><img src="~/images/cellbridge-logo.png" asp-append-version="true" alt="CellBridge" width="420" height="112" /></a>
+        <h1>Following</h1>
+        <p><a class="text-link" asp-page="/Index">Back to the library</a></p>
+    </header>
+
+    @if (Model.Error is not null)
+    {
+        <p role="alert">@Model.Error</p>
+        <p><a class="text-link" asp-page="/Following">Back to followed documents</a></p>
+    }
+    else
+    {
+        @if (Model.Candidate is { } candidate)
+        {
+            <section class="toolbar" aria-label="Follow document">
+                <p>Follow saved changes to <strong>@candidate.Name</strong>.</p>
+                <form method="post" asp-page="/Following" asp-page-handler="Follow">
+                    <input type="hidden" name="token" value="@candidate.Token" />
+                    <button class="button button-primary" type="submit">Follow</button>
+                </form>
+            </section>
+        }
+        <p>@Model.UnreadDocuments document@(Model.UnreadDocuments == 1 ? "" : "s") with unread saves</p>
+        @if (Model.Rows.Length == 0)
+        {
+            <p>You have no followed documents here. Choose <strong>Follow activity</strong> on a file in the library.</p>
+        }
+        else
+        {
+            <section class="file-grid" aria-label="Followed documents">
+                @foreach (var row in Model.Rows)
+                {
+                    <article class="file-card">
+                        <div class="file-card-body">
+                            <h2><a class="text-link" asp-page="/Index" asp-route-document="@row.ResourceId">@row.Name</a></h2>
+                            <p>@(row.Unread == 0 ? "Up to date" : $"{row.Unread} unread saved revision{(row.Unread == 1 ? "" : "s")}")</p>
+                        </div>
+                        <div class="file-actions">
+                            @if (row.MarkToken is { } mark)
+                            {
+                                <form method="post" asp-page="/Following" asp-page-handler="MarkRead">
+                                    <input type="hidden" name="token" value="@mark" />
+                                    <button class="button button-primary" type="submit">Mark as read</button>
+                                </form>
+                            }
+                            <form method="post" asp-page="/Following" asp-page-handler="Unfollow">
+                                <input type="hidden" name="token" value="@row.RemoveToken" />
+                                <button class="button button-quiet" type="submit">Unfollow</button>
+                            </form>
+                        </div>
+                    </article>
+                }
+            </section>
+        }
+    }
+</main>

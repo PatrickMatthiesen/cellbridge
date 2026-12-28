@@ -31,4 +31,5 @@ public sealed record DocumentListing(string Path, string Name, string ContentTyp
 {
     public Guid ResourceId { get; init; }
     public bool CanDelete { get; init; }
+    public bool IsOneNoteOnline { get; init; }
 }

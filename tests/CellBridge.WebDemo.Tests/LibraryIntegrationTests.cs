@@ -4,6 +4,7 @@ using System.Security.Claims;
 using System.Text.RegularExpressions;
 using CellBridge.AspNetCore;
 using CellBridge.Authentication;
+using CellBridge.Storage;
 using CellBridge.Storage.InMemory;
 using CellBridge.Storage.Tests;
 using CellBridge.Storage.Abstractions;
@@ -18,7 +19,7 @@ using Microsoft.Extensions.Logging;
 
 namespace CellBridge.WebDemo.Tests;
 
-public sealed class LibraryIntegrationTests
+public sealed partial class LibraryIntegrationTests
 {
     [Fact]
     public async Task AnonymousLibraryRequiresSignInAndApiReturnsUnauthorized()
@@ -399,25 +400,29 @@ public sealed class LibraryIntegrationTests
             client.BaseAddress = new Uri("https://localhost");
             return client;
         }
-        public async Task SignIn(HttpClient client, string subject, bool canCreate = true)
+        public async Task SignIn(HttpClient client, string subject, bool canCreate = true, string mount = "")
         {
-            using var response = await client.GetAsync($"/test-sign-in/{subject}?create={canCreate.ToString().ToLowerInvariant()}");
+            using var response = await client.GetAsync($"{mount}/test-sign-in/{subject}?create={canCreate.ToString().ToLowerInvariant()}");
             response.EnsureSuccessStatusCode();
         }
-        public async Task<string> PageToken(HttpClient client)
+        public async Task<string> PageToken(HttpClient client, string mount = "")
         {
-            var html = await client.GetStringAsync("/library");
+            var html = await client.GetStringAsync(mount + "/library");
             return WebUtility.HtmlDecode(Regex.Match(html,
                 "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"").Groups[1].Value);
         }
-        public static async Task<Fixture> Start()
+        public static async Task<Fixture> Start(bool notebooks = false, string mount = "",
+            Func<IDocumentRepository, IDocumentRepository>? decorate = null,
+            Action<WebApplicationBuilder>? configure = null, StorageProvider? storage = null, bool mapProtocol = false)
         {
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions
             { ApplicationName = typeof(WebDemoEndpoints).Assembly.GetName().Name, EnvironmentName = "Development" });
             builder.WebHost.UseTestServer().UseStaticWebAssets();
             builder.Logging.ClearProviders();
-            var content = new InMemoryContentStore();
-            builder.Services.AddCellBridge(new(new CountingRepository(new InMemoryDocumentRepository(content)), content), requireDurability: false);
+            var content = storage?.Content ?? new InMemoryContentStore();
+            var repository = storage?.Documents ?? new InMemoryDocumentRepository(content);
+            builder.Services.AddCellBridge(new(new CountingRepository(decorate?.Invoke(repository) ?? repository), content, storage?.Limits),
+                requireDurability: false, configure: options => options.EnableOneNoteDiscovery = notebooks);
             builder.Services.AddSingleton(new AuthenticationOrigin("https://office.example"));
             builder.Services.AddAuthentication("test-cookie").AddCookie("test-cookie", options =>
             {
@@ -434,7 +439,9 @@ public sealed class LibraryIntegrationTests
             builder.Services.AddAuthorization();
             builder.Services.AddAntiforgery(options => options.HeaderName = AuthenticationServices.AntiforgeryHeader);
             builder.Services.AddWebDemo();
+            configure?.Invoke(builder);
             var app = builder.Build();
+            if (mount.Length != 0) app.UsePathBase(mount);
             app.UseWebDemoAssetCompression();
             app.UseStaticFiles();
             app.UseRouting();
@@ -442,6 +449,7 @@ public sealed class LibraryIntegrationTests
             app.UseAuthorization();
             app.UseAntiforgery();
             app.MapWebDemo();
+            if (notebooks || mapProtocol) app.MapCellBridge();
             app.MapGet("/test-sign-in/{subject}", async (HttpContext context, string subject, bool create) =>
             {
                 var claims = new List<Claim> { new(CellBridgeActor.SubjectClaim, subject), new(ClaimTypes.Name, subject) };

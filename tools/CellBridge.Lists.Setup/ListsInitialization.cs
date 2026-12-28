@@ -77,8 +77,13 @@ internal static class ListsInitialization
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.list_grants TO {{identifier}};
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.records TO {{identifier}};
             GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.record_references TO {{identifier}};
-            GRANT SELECT,INSERT,UPDATE ON cellbridge_lists.saved_views TO {{identifier}};
+            GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_lists.saved_views TO {{identifier}};
             GRANT SELECT,INSERT ON cellbridge_lists.record_tombstones TO {{identifier}};
+            GRANT SELECT,INSERT,DELETE ON cellbridge_lists.record_revisions TO {{identifier}};
+            GRANT SELECT,INSERT,DELETE ON cellbridge_lists.deleted_records TO {{identifier}};
+            GRANT SELECT,INSERT,DELETE ON cellbridge_lists.record_unique_values TO {{identifier}};
+            GRANT SELECT,INSERT,UPDATE ON cellbridge_lists.record_discussions TO {{identifier}};
+            GRANT SELECT,INSERT ON cellbridge_lists.record_discussion_messages TO {{identifier}};
             GRANT SELECT,INSERT,DELETE ON cellbridge_lists.create_receipts TO {{identifier}};
             GRANT SELECT,INSERT ON cellbridge_lists.audit_events TO {{identifier}};
             GRANT EXECUTE ON cellbridge_lists.scalar_key TO {{identifier}};

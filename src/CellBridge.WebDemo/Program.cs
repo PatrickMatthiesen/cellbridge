@@ -72,6 +72,7 @@ builder.Services.AddCellBridge(provider, requireDurability: !storageKind.Equals(
     multipleInstances: builder.Configuration.GetValue("Storage:MultipleInstances", false), configure: options =>
     {
         options.EnableOfficeRealTime = builder.Configuration.GetValue("Protocol:EnableOfficeRealTime", true);
+        options.EnableOneNoteDiscovery = builder.Configuration.GetValue("Protocol:EnableOneNoteDiscovery", false);
         options.OfficeRealTimeRedisConnectionString = builder.Configuration["Protocol:OfficeRealTimeRedisConnectionString"];
         options.OfficeRealTimeRedisNamespace = builder.Configuration["Protocol:OfficeRealTimeRedisNamespace"];
         options.MaxRequestBytes = builder.Configuration.GetValue("Protocol:MaxRequestBytes", options.MaxRequestBytes);
@@ -92,6 +93,8 @@ builder.Services.AddCellBridge(provider, requireDurability: !storageKind.Equals(
 builder.Services.AddCellBridgeAuthentication(builder.Configuration);
 var mcpConfigurationError = builder.Services.AddWebDemoMcp(builder.Configuration);
 builder.Services.AddWebDemoSharingRecipients();
+builder.AddWebDemoDiscussions();
+builder.AddWebDemoDocumentFollows();
 var listsConnection = builder.Configuration.GetConnectionString("lists");
 Func<IServiceProvider, Task>? checkListsHealth = null;
 if (!string.IsNullOrWhiteSpace(listsConnection))
@@ -113,8 +116,7 @@ if (!string.IsNullOrWhiteSpace(listsConnection))
         checkListsHealth = services => services.GetRequiredService<SqlServerListEngine>().CheckHealthAsync();
     }
     else throw new InvalidOperationException("Unknown Lists storage provider.");
-    builder.Services.AddCellBridgeLists(options => options.ActorResolver = context =>
-        CellBridgeActor.FromPrincipal(context.User) is { } actor ? new ListActor(actor.Identity.Subject) : null);
+    builder.Services.AddWebDemoLists(builder.Configuration);
 }
 builder.Services.AddWebDemo();
 var app = builder.Build();

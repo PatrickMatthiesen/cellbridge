@@ -356,7 +356,7 @@ public sealed class AuthenticationKeyProtectionTests
         }
     }
 
-    private sealed class MemoryKeyRepository : IXmlRepository
+    internal sealed class MemoryKeyRepository : IXmlRepository
     {
         public List<XElement> Elements { get; } = [];
 

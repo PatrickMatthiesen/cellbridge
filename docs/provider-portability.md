@@ -171,7 +171,9 @@ Office ZIP without reusing the supplied entry evidence. The regenerated index
 must match the checksum in the revision descriptor. Opaque metadata graphs
 use generic graph validation. The existing self-contained legacy file allowance
 for unused missing ancestors remains; recovery does not claim that every such
-graph supports historical rebase. DOCX, XLSX and PPTX packages are supported.
+graph supports historical rebase. Portable archives support DOCX, XLSX and
+PPTX as well as validated [macro-enabled packages](macro-enabled-office.md)
+with DOCM, XLSM and PPTM extensions.
 
 Import completes validation in temporary local files before writing destination
 content. Only after every required immutable object is stored and verified does

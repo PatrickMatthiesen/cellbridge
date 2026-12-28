@@ -27,7 +27,7 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
             connector: app.Services.GetRequiredService<CellBridgeInProcessHost>().CreateRealTimeConnector(actor));
 
     public static async Task<BrowserEditorFixture> StartAsync(Action<IServiceCollection>? configureServices = null,
-        bool enableOfficeRealTime = true)
+        bool enableOfficeRealTime = true, Action<WebApplication>? configureEndpoints = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -52,6 +52,7 @@ internal sealed class BrowserEditorFixture(WebApplication app) : IAsyncDisposabl
         app.UseAntiforgery();
         app.MapCellBridge();
         app.MapWebDemo();
+        configureEndpoints?.Invoke(app);
         app.MapGet("/test-sign-in/{subject}", async (HttpContext context, string subject, bool canCreate, string? displayName,
             long? expiresAtUnixSeconds) =>
         {

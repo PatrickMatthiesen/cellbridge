@@ -5,6 +5,20 @@ namespace CellBridge.Lists.AspNetCore;
 
 internal static class XmlDisplayText
 {
+    internal static void AppendDecoded(StringBuilder output, string text)
+    {
+        for (var index = 0; index < text.Length; index++)
+        {
+            if (text[index] == '_' && index + 6 < text.Length && text[index + 1] == 'x' && text[index + 6] == '_' &&
+                ushort.TryParse(text.AsSpan(index + 2, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var unit))
+            {
+                output.Append((char)unit);
+                index += 6;
+            }
+            else output.Append(text[index]);
+        }
+    }
+
     // Escape XML-invalid UTF-16 units and literal escape sequences without
     // changing canonical schema names or record text. SpreadsheetML readers
     // decode this form; OData metadata consumers see its literal display text.

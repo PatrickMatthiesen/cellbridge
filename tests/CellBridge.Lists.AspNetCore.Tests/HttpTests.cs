@@ -398,12 +398,12 @@ public sealed partial class HttpTests
         public string Path => pathBase + $"/api/workspaces/{Engine.Workspace}/lists/{Engine.Definition.Id}";
         public Task<HttpResponseMessage> Post(string path, string body) => Client.PostAsync(Path + path, new StringContent(body, Encoding.UTF8, "application/json"));
         public static async Task<Host> Create(Action<CellBridgeListsOptions>? configure = null, Action<HttpContext>? requestSetup = null,
-            Action<IServiceCollection>? configureServices = null, string pathBase = "")
+            Action<IServiceCollection>? configureServices = null, string pathBase = "", FakeEngine? engine = null)
         {
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
             builder.Logging.ClearProviders();
-            var engine = new FakeEngine();
+            engine ??= new FakeEngine();
             builder.Services.AddSingleton<IListEngine>(engine);
             builder.Services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, IntegrationHandler>("integration", _ => { });
             builder.Services.AddAntiforgery(o => o.HeaderName = "X-CSRF-TOKEN");
@@ -446,7 +446,7 @@ public sealed partial class HttpTests
             : AuthenticateResult.Fail("Invalid token"));
     }
 
-    private sealed class FakeEngine : IListEngine, IPagedListEngine
+    private sealed partial class FakeEngine : IListEngine, IPagedListEngine, IListWriteDefinitionReader, IListExportVersionProvider
     {
         public Guid Workspace { get; } = Guid.NewGuid();
         public Guid Text { get; } = Guid.NewGuid();
@@ -465,6 +465,8 @@ public sealed partial class HttpTests
         public Func<CancellationToken, Task>? QueryWait { get; set; }
         public Func<ListActor, Guid, CancellationToken, Task>? ListsWait { get; set; }
         public (int PageSize, string? Continuation)? LastListPage { get; private set; }
+        public (Guid Id, long Version, ListViewScope Scope)? LastViewDelete { get; private set; }
+        public IReadOnlyList<ReferenceLookup>? LastReferenceLookups { get; private set; }
         public FakeEngine()
         {
             Definition = new ListDefinition(Guid.NewGuid(), Workspace, "Test", 1,
@@ -475,7 +477,13 @@ public sealed partial class HttpTests
         public Task<ListDefinition> GetListAsync(ListActor actor, Guid workspaceId, Guid listId, CancellationToken ct = default)
         {
             Calls++;
+            if (workspaceId == Workspace && RollupParent is { } parent && listId == parent.Id)
+            {
+                if (!CanReadRollupParent) throw new ListException(ListFailure.Forbidden, "private parent");
+                return Task.FromResult(parent);
+            }
             if (workspaceId != Workspace || listId != Definition.Id) throw new ListException(ListFailure.Forbidden, "secret workspace details");
+            if (ArchiveSummary is not null) throw new ListException(ListFailure.NotFound, "The list is archived.");
             return Task.FromResult(Definition);
         }
         public async Task<RecordPage> QueryAsync(ListActor actor, Guid workspaceId, Guid listId, ListQuery query, CancellationToken ct = default)
@@ -484,9 +492,10 @@ public sealed partial class HttpTests
             Queries++;
             LastQuery = query;
             if (QueryWait is { } wait) await wait(ct);
-            return Candidates is null
+            var page = Candidates is null
                 ? new RecordPage([Record], query.AfterRecordId is null ? Record.Id : null, Definition.SchemaVersion)
                 : ListQueryEvaluator.Query(Definition, Candidates, query, new ListLimits());
+            return page with { LifecycleVersion = Definition.LifecycleVersion };
         }
         public async Task<IReadOnlyList<ListDefinition>> GetListsAsync(ListActor actor, Guid workspaceId, CancellationToken ct = default)
         { Calls++; if (ListsWait is { } wait) await wait(actor, workspaceId, ct); return [Definition]; }
@@ -500,14 +509,26 @@ public sealed partial class HttpTests
         }
         public Task<ListDefinition> CreateListAsync(ListActor actor, Guid workspaceId, CreateListRequest request, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<ListDefinition> PublishSchemaAsync(ListActor actor, Guid workspaceId, Guid listId, PublishSchemaRequest request, CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<CreateRecordResult> CreateRecordAsync(ListActor actor, Guid workspaceId, Guid listId, CreateRecordRequest request, CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<ListRecord> GetRecordAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<ListRecord> UpdateRecordAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, UpdateRecordRequest request, CancellationToken ct = default) => throw new NotImplementedException();
         public Task DeleteRecordAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, long expectedRevision, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<MergePreview> PreviewMergeAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, MergeRequest request, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId, Guid listId, CancellationToken ct = default) => throw new NotImplementedException();
-        public Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId, SaveViewRequest request, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId, SaveViewRequest request, CancellationToken ct = default) =>
+            Task.FromResult(new SavedListView(request.Id, listId, request.Name, request.Query, request.VisibleFields,
+                request.ExpectedVersion + 1, request.Scope, request.Presentation));
+        public Task DeleteViewAsync(ListActor actor, Guid workspaceId, Guid listId, Guid viewId, long expectedVersion,
+            ListViewScope scope = ListViewScope.Shared, CancellationToken ct = default)
+        {
+            LastViewDelete = (viewId, expectedVersion, scope);
+            return Task.CompletedTask;
+        }
         public Task<ReferenceLabel> ResolveReferenceAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, Guid fieldId, CancellationToken ct = default) => throw new NotImplementedException();
+        public Task<IReadOnlyList<ReferenceResolution>> ResolveReferencesAsync(ListActor actor, Guid workspaceId, Guid listId,
+            IReadOnlyList<ReferenceLookup> lookups, CancellationToken ct = default)
+        {
+            LastReferenceLookups = lookups;
+            return Task.FromResult<IReadOnlyList<ReferenceResolution>>(lookups.Select(lookup =>
+                new ReferenceResolution(lookup.RecordId, lookup.FieldId, null, null)).ToArray());
+        }
         public Task SetMembershipAsync(ListActor actor, Guid workspaceId, string subject, bool member, bool canCreateLists, bool canManageGrants, CancellationToken ct = default) => throw new NotImplementedException();
         public Task SetListGrantAsync(ListActor actor, Guid workspaceId, Guid listId, string subject, ListAccess access, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<IReadOnlyList<AuditEvent>> GetAuditAsync(ListActor actor, Guid workspaceId, int limit = 100, CancellationToken ct = default) => throw new NotImplementedException();

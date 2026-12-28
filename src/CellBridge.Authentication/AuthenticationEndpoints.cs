@@ -20,10 +20,13 @@ public static class AuthenticationEndpoints
     public static IEndpointRouteBuilder MapCellBridgeAuthentication(this IEndpointRouteBuilder app,
         Func<LoginPageContext, string>? renderLoginPage = null)
     {
+        var settings = app.ServiceProvider.GetRequiredService<IOptions<AuthenticationPageOptions>>().Value;
         app.MapGet("/auth/login", (HttpContext context, IAntiforgery antiforgery, IOptions<AuthenticationPageOptions> options) =>
         {
             context.Response.Headers.CacheControl = "no-store";
             var returnUrl = LocalReturnUrl(context.Request.Query["returnUrl"]);
+            if (!settings.EnablePasswordLogin)
+                return Results.LocalRedirect(context.Request.PathBase + "/auth/entra?returnUrl=" + Uri.EscapeDataString(returnUrl));
             var tokens = antiforgery.GetAndStoreTokens(context);
             var page = new LoginPageContext(options.Value.ApplicationName, tokens, returnUrl,
                 context.Request.Query.ContainsKey("failed"));
@@ -32,7 +35,7 @@ public static class AuthenticationEndpoints
                 : LoginPage.Render(page, options.Value.EntraLoginEnabled);
             return Results.Content(html, "text/html");
         }).AllowAnonymous();
-        if (app.ServiceProvider.GetRequiredService<IOptions<AuthenticationPageOptions>>().Value.EntraLoginEnabled)
+        if (settings.EntraLoginEnabled)
         {
             app.MapGet("/auth/entra/status", async (HttpContext context, ICellBridgeEntraAudienceProvider audience) =>
             {
@@ -63,36 +66,10 @@ public static class AuthenticationEndpoints
                 return Results.Challenge(properties, [BrowserEntraAuthentication.OidcScheme]);
             }).AllowAnonymous();
         }
-        app.MapPost("/auth/login", async (HttpContext context, IAntiforgery antiforgery, SignInManager<CellBridgeUser> signIn) =>
-        {
-            context.Response.Headers.CacheControl = "no-store";
-            if (!context.Request.HasFormContentType ||
-                context.Request.ContentType?.StartsWith("application/x-www-form-urlencoded",
-                    StringComparison.OrdinalIgnoreCase) is not true ||
-                context.Request.ContentLength > 16 * 1024)
-                return Results.BadRequest();
-            IFormCollection form;
-            try
-            {
-                form = await context.Request.ReadFormAsync(new FormOptions
-                {
-                    ValueCountLimit = 16,
-                    KeyLengthLimit = 256,
-                    ValueLengthLimit = 4096,
-                }, context.RequestAborted);
-                await antiforgery.ValidateRequestAsync(context);
-            }
-            catch (AntiforgeryValidationException) { return Results.BadRequest(); }
-            catch (InvalidDataException) { return Results.BadRequest(); }
-            var returnUrl = LocalReturnUrl(form["returnUrl"]);
-            var login = form["login"].ToString();
-            var password = form["password"].ToString();
-            if (login.Length > 256 || password.Length > 1024) return Results.BadRequest();
-            var result = await signIn.PasswordSignInAsync(login, password, isPersistent: false, lockoutOnFailure: true);
-            return result.Succeeded ? Results.LocalRedirect(returnUrl)
-                : Results.LocalRedirect("/auth/login?failed=1&returnUrl=" + Uri.EscapeDataString(returnUrl));
-        }).AllowAnonymous().RequireRateLimiting(AuthenticationServices.LoginRateLimitPolicy)
-            .WithRequestTimeout(TimeSpan.FromSeconds(30));
+        if (settings.EnablePasswordLogin)
+            app.MapPost("/auth/login", PasswordLoginAsync).AllowAnonymous()
+                .RequireRateLimiting(AuthenticationServices.LoginRateLimitPolicy)
+                .WithRequestTimeout(TimeSpan.FromSeconds(30));
         app.MapGet("/auth/complete", (HttpContext context, IOptions<AuthenticationPageOptions> options) =>
         {
             context.Response.Headers.CacheControl = "no-store";
@@ -105,9 +82,46 @@ public static class AuthenticationEndpoints
             try { await antiforgery.ValidateRequestAsync(context); }
             catch (AntiforgeryValidationException) { return Results.BadRequest(); }
             await signIn.SignOutAsync();
+            if (!settings.EnablePasswordLogin)
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                var href = HtmlEncoder.Default.Encode(context.Request.PathBase + "/auth/login?returnUrl=%2Flibrary");
+                return Results.Content($"<!doctype html><title>Signed out</title><p>Signed out of CellBridge.</p><a href=\"{href}\">Sign in again</a>", "text/html");
+            }
             return Results.LocalRedirect("/auth/login?returnUrl=%2Flibrary");
         }).RequireAuthorization();
         return app;
+    }
+
+    private static async Task<IResult> PasswordLoginAsync(HttpContext context, IAntiforgery antiforgery,
+        SignInManager<CellBridgeUser> signIn)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        if (!context.Request.HasFormContentType ||
+            context.Request.ContentType?.StartsWith("application/x-www-form-urlencoded",
+                StringComparison.OrdinalIgnoreCase) is not true ||
+            context.Request.ContentLength > 16 * 1024)
+            return Results.BadRequest();
+        IFormCollection form;
+        try
+        {
+            form = await context.Request.ReadFormAsync(new FormOptions
+            {
+                ValueCountLimit = 16,
+                KeyLengthLimit = 256,
+                ValueLengthLimit = 4096,
+            }, context.RequestAborted);
+            await antiforgery.ValidateRequestAsync(context);
+        }
+        catch (AntiforgeryValidationException) { return Results.BadRequest(); }
+        catch (InvalidDataException) { return Results.BadRequest(); }
+        var returnUrl = LocalReturnUrl(form["returnUrl"]);
+        var login = form["login"].ToString();
+        var password = form["password"].ToString();
+        if (login.Length > 256 || password.Length > 1024) return Results.BadRequest();
+        var result = await signIn.PasswordSignInAsync(login, password, isPersistent: false, lockoutOnFailure: true);
+        return result.Succeeded ? Results.LocalRedirect(returnUrl)
+            : Results.LocalRedirect("/auth/login?failed=1&returnUrl=" + Uri.EscapeDataString(returnUrl));
     }
 
     public static string LocalReturnUrl(string? value) => !string.IsNullOrWhiteSpace(value) &&

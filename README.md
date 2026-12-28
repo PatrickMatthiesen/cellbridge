@@ -31,9 +31,11 @@ CellBridge is experimental. The APIs may change, and CellBridge has not been
 tested at production scale.
 
 Optional [customer workspace list libraries](docs/lists.md) provide typed schemas,
-company templates, custom fields, record merge previews, references and authorized
-extracts. They use independent PostgreSQL or SQL Server storage and a native HTTP API. Hosts
-provide their own customer lifecycle and user interface.
+company templates, [versioned records](docs/lists-history.md), [saved views](docs/list-views-and-queries.md),
+[linked documents and notes](docs/list-document-links.md), [summaries](docs/list-summaries.md)
+and [spreadsheet imports and exports](docs/list-spreadsheet-exchange.md).
+They use independent PostgreSQL or SQL Server storage and a native HTTP API.
+Hosts provide their own customer lifecycle and user interface.
 
 ## Features
 
@@ -42,6 +44,11 @@ provide their own customer lifecycle and user interface.
 | Word editing | Open, edit, save and reopen tested while signed in. |
 | Excel editing | Open, edit, save and reopen tested while signed in on the PostgreSQL-backed host. |
 | PowerPoint editing | Save and reopen presentations, including complex Copilot-generated slides. |
+| Macro-enabled files | Store and download validated `.xlsm`, `.docm` and `.pptm` files. The browser and .NET client can edit supported XLSM cells. [Desktop saves can fail with existing VBA](docs/macro-enabled-office.md). |
+| OneNote | [Experimental desktop notebooks](docs/onenote-online.md) synchronize sections and the notebook index over HTTPS. Opt in to folder discovery. The [standalone file API](docs/notes-storage.md) preserves original file bytes. |
+| Browser Notes | Edit [Markdown and plain text](docs/browser-notes.md) with autosave, checklists, saved revisions and merge review. [Find notes](docs/find-notes.md) by text, tag or backlink. |
+| Review and discussion | [Discuss saved content](docs/editor-discussions.md), mention people, assign follow-ups and check the inbox. [Office editor review](docs/review-decisions.md) supports suggestions and revision-specific decisions. |
+| Change feeds | Opt in to [document changes](docs/document-changes.md) or [Lists changes](docs/list-changes.md). Both check current access on every read. |
 | Document library | Create blank Office files, import existing documents and download saved files. |
 | Accounts and permissions | Local and optional [Microsoft Entra sign-in](docs/authentication.md), document ownership, read-only/editing access and revocation. |
 | Persistent storage | PostgreSQL with database or filesystem content, or SQL Server with database content. |
@@ -49,7 +56,7 @@ provide their own customer lifecycle and user interface.
 | Incremental transfers | Reuse stored file parts and send parts the client does not already have. |
 | Coauthoring | Two Windows desktops exchanged saved Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See [client coverage](docs/interoperability.md#client-coverage). |
 | Real-time collaboration | RTC is enabled by default. Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. Tests observed remote Excel selections and Word cursor indicators on a single host. Desktop trials have not reproduced [live typing before a save](docs/capture-kit.md#compare-typing-before-commit). Reliable startup across all three apps remains unverified. OCS is unimplemented. |
-| Programmatic Office editing | The .NET client, CellBridge CLI and opt-in MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md), [MCP Office tools](docs/mcp-workbooks.md) and [migration plan](docs/document-client-migration.md). |
+| Programmatic Office editing | The .NET client, CellBridge CLI and opt-in MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md), [MCP Office tools](docs/mcp-workbooks.md) and [migration plan](docs/document-client-migration.md). The [macro-enabled Office guide](docs/macro-enabled-office.md) covers XLSM cell edits and file support. |
 
 Direct personal Microsoft accounts are currently unsupported in CellBridge's
 native Office integration. Got a personal account through the maze? Send us a
@@ -102,6 +109,9 @@ changes on the page and **Back** stays in the editor. A compatible coauthor
 can stay connected. If another application holds an incompatible lock, wait
 for it to release the lock and retry.
 
+Use **Draft recovery** to opt into encrypted browser checkpoints for supported
+unsaved edits. See [browser editor draft recovery](docs/editor-draft-recovery.md).
+
 Use **Home** for formatting and **Insert** to add content. Select a table,
 chart, picture or shape to show its tools. Undo, Redo, search and Save
 stay at the top when you change tabs. The zoom slider and **Fit** sit
@@ -122,6 +132,10 @@ download an exact copy. Choose **Back to current** to return. Writers can
 choose **Restore this version** and confirm to make that copy current as a
 new revision. This keeps the intervening versions and checks for newer
 saves before restoring.
+
+Choose **Discuss** to review a saved paragraph, worksheet range, slide or
+object in WebDemo. See the [browser discussion guide](docs/editor-discussions.md)
+for mentions, assignments and reviewer access.
 
 Press Alt+Q, Alt+/ or Ctrl+Shift+P to open **Search tools**. Search for
 a command or jump to a heading, worksheet, named range or slide. Use the
@@ -189,9 +203,10 @@ your draft with the original saved state or the latest saved state available
 from the conflict check. **Copy local edits** and **Download local edits**
 export a text summary. On narrow phones the buttons read **Copy** and
 **Download**. Keep the original picture file so you can select it again.
-The editor keeps no persistent backup of the draft. Copy or download
-the summary before reopening. If the browser loses the save response, check
-the reopened file before reapplying edits.
+Unless you enabled [draft recovery](docs/editor-draft-recovery.md) for this
+tab, unsaved edits live only in the open editor. Copy or download the summary
+before reopening, especially for changes outside recovery coverage. If the
+browser loses the save response, check the reopened file before reapplying edits.
 
 * **Word.** Create a `.docx`, type a heading and choose **Heading 1**.
   Scroll the style previews or choose **Expand paragraph styles** to see

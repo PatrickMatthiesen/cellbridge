@@ -75,6 +75,40 @@ public class ValidationTests
         Reject(() => ListValidation.ValidateValues(Definition(required: true), Values("null"), new ListLimits()));
     }
 
+    [Theory]
+    [InlineData(ListFieldType.Reference)]
+    [InlineData(ListFieldType.Document)]
+    [InlineData(ListFieldType.Note)]
+    [InlineData(ListFieldType.Person)]
+    [InlineData(ListFieldType.Group)]
+    public void Identity_fields_cannot_declare_defaults(ListFieldType type)
+    {
+        var definition = Definition(type);
+        var field = definition.Fields[0] with { ReferenceListId = type == ListFieldType.Reference ? List : null };
+        ListValidation.ValidateDefinition(definition with { Fields = [field] }, new ListLimits());
+        var value = JsonValue.Create(Guid.NewGuid().ToString("D"));
+        ListValidation.ValidateValue(field, value);
+        Reject(() => ListValidation.ValidateDefinition(definition with { Fields = [field with { DefaultValue = value }] },
+            new ListLimits()));
+    }
+
+    [Fact]
+    public void Defaults_and_unique_values_follow_declared_field_bounds()
+    {
+        var definition = Definition();
+        var field = definition.Fields[0] with { Unique = true };
+        void Validate(ListField candidate) =>
+            ListValidation.ValidateDefinition(definition with { Fields = [candidate] }, new ListLimits());
+        Reject(() => Validate(field));
+        field = field with { MaxLength = 12 };
+        Validate(field with { DefaultValue = "sku" });
+        Reject(() => Validate(field with { Type = ListFieldType.Integer }));
+        Reject(() => Validate(field with { DefaultValue = 15 }));
+        Reject(() => Validate(field with { DefaultValue = "too-long-identifier" }));
+        Reject(() => Validate(field with { DefaultValue = " " }));
+        Reject(() => Validate(field with { DefaultValue = "sku\u2028next" }));
+    }
+
     [Fact]
     public void Unknown_noncanonical_and_duplicate_changes_fail_explicitly()
     {
@@ -120,6 +154,8 @@ public class ValidationTests
         Check(nameof(ListLimits.MaxWorkspaceBytes), new() { MaxWorkspaceBytes = -1 });
         Check(nameof(ListLimits.MaxPageSize), new() { MaxPageSize = 0 });
         Check(nameof(ListLimits.MaxFilters), new() { MaxFilters = 0 });
+        Check(nameof(ListLimits.MaxSortFields), new() { MaxSortFields = 0 });
+        Check(nameof(ListLimits.MaxReferenceResolutions), new() { MaxReferenceResolutions = 0 });
         Check(nameof(ListLimits.MaxViewsPerList), new() { MaxViewsPerList = 0 });
         Check(nameof(ListLimits.MaxSchemaVersions), new() { MaxSchemaVersions = 0 });
         Check(nameof(ListLimits.MaxAuditEvents), new() { MaxAuditEvents = 0 });

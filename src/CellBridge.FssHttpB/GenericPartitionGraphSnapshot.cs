@@ -22,6 +22,7 @@ public sealed class GenericPartitionGraphSnapshot
     private readonly Dictionary<ExGuid, byte[]> _blobs = new();
     private readonly HashSet<ExGuid> _required = new();
     private readonly List<StorageRootReference> _roots = new();
+    private readonly HashSet<CellId> _pendingCells = [];
     private readonly ExGuid _storageIndex;
     private ExGuid _storageManifest = ExGuid.Null;
     private readonly GenericGraphLimits _limits;
@@ -29,7 +30,8 @@ public sealed class GenericPartitionGraphSnapshot
     private int _objectVisits;
     private int _referenceVisits;
 
-    private GenericPartitionGraphSnapshot(IEnumerable<DataElement> elements, ExGuid storageIndex, GenericGraphLimits limits)
+    private GenericPartitionGraphSnapshot(IEnumerable<DataElement> elements, ExGuid storageIndex, GenericGraphLimits limits,
+        CellId? onlyRoot = null, bool online = false)
     {
         if (limits.MaxElements <= 0 || limits.MaxPayloadBytes < 0 || limits.MaxRevisionDepth <= 0 ||
             limits.MaxObjectVisits <= 0 || limits.MaxReferenceVisits <= 0)
@@ -57,13 +59,18 @@ public sealed class GenericPartitionGraphSnapshot
             var current = IndexedGraphRecords.ReadCellRevision(Require(elementId, DataElementType.CellManifestDataElementData));
             _cells.Add(cell, ResolveCell(current));
         }
-        foreach (var root in _roots)
-            if (!_cells.ContainsKey(root.Cell)) throw new InvalidDataException("Unresolved storage root cell.");
+        if (onlyRoot is null)
+        {
+            foreach (var root in _roots)
+                if (!_cells.ContainsKey(root.Cell)) throw new InvalidDataException("Unresolved storage root cell.");
+        }
+        else if (_cells.Count != 1 || !_cells.ContainsKey(onlyRoot) || !_roots.Any(r => r.Cell.Equals(onlyRoot)))
+            throw new InvalidDataException("Expected a query scoped to one storage root cell.");
         // Protect every mapping in this selected index, including historical
         // revisions. Objects are interpreted only in their selected cell scope.
         foreach (var revision in _revisionMappings.Keys) ReadRevision(revision);
         ValidateRevisionChains();
-        ValidateReferences();
+        ValidateReferences(online);
     }
 
     public static GenericPartitionGraphSnapshot Create(IEnumerable<DataElement> elements, ExGuid storageIndex,
@@ -73,6 +80,18 @@ public sealed class GenericPartitionGraphSnapshot
         ArgumentNullException.ThrowIfNull(storageIndex);
         return new(elements, storageIndex, limits ?? new());
     }
+
+    // Desktop OneNote writes the parent section before the new page cell.
+    // Both storage roots, every mapped cell, revision and object must resolve.
+    internal static GenericPartitionGraphSnapshot CreateOnline(IEnumerable<DataElement> elements, ExGuid storageIndex,
+        GenericGraphLimits? limits = null) => new(elements, storageIndex, limits ?? new(), online: true);
+
+    internal bool IsPending(CellId cell) => _pendingCells.Contains(cell);
+    internal IReadOnlyList<CellId> PendingCells => _pendingCells.Select(Copy).ToArray();
+
+    // Never return a partial graph to callers as a complete storage snapshot.
+    internal static GenericPartitionGraphSnapshot ReadSingleRoot(IEnumerable<DataElement> elements, ExGuid storageIndex,
+        CellId onlyRoot, GenericGraphLimits? limits) => new(elements, storageIndex, limits ?? new(), onlyRoot);
 
     public Guid SchemaGuid { get; private set; }
     public ExGuid StorageIndex => Copy(_storageIndex);
@@ -132,7 +151,11 @@ public sealed class GenericPartitionGraphSnapshot
             foreach (var obj in info.Objects.Values)
             {
                 Visit();
-                foreach (var reference in obj.CellReferences) { Visit(); pending.Enqueue(reference); }
+                foreach (var reference in obj.CellReferences)
+                {
+                    Visit();
+                    if (!IsNullCellSlot(reference) && !IsPending(reference)) pending.Enqueue(reference);
+                }
             }
         }
         return required.Select(Copy).ToArray();
@@ -156,6 +179,20 @@ public sealed class GenericPartitionGraphSnapshot
     public IReadOnlyCollection<ObjectGroupObject> GetObjectPartitions(CellId cell, ExGuid objectId) =>
         Cell(cell).Objects.Where(p => p.Key.Value == objectId.Value && p.Key.Guid == objectId.Guid)
             .Select(p => Detach(p.Value)).ToArray();
+
+    // Schema adapters may validate the graph-owned values, but must detach anything they expose.
+    internal GenericGraphLimits Limits => _limits;
+    internal IEnumerable<ObjectGroupObject> ReadCurrentObjects(CellId cell) => Cell(cell).Objects.Values;
+    internal ReadOnlyMemory<byte> ReadBlobContent(ExGuid id) => _blobs[id];
+    internal ProtocolRevisionRecord ReadRevisionMetadata(ExGuid revision)
+    {
+        var info = _revisions[revision];
+        return new(info.Revision, info.BaseRevision, info.Roots, info.Groups);
+    }
+    internal IReadOnlyList<ObjectGroupObject> ReadObjectGroup(ExGuid group) => _groups[group];
+
+    private bool IsNullCellSlot(CellId cell) => cell.LongId.IsNull && cell.ShortId.IsNull &&
+        OneNoteOnlineStore.IsOneNoteSchema(SchemaGuid);
 
     private CellInfo Cell(CellId cell) => _cells.TryGetValue(cell, out var result) ? result
         : throw new InvalidDataException("Cell is not mapped by the selected storage index.");
@@ -290,7 +327,7 @@ public sealed class GenericPartitionGraphSnapshot
         }
     }
 
-    private void ValidateReferences()
+    private void ValidateReferences(bool online)
     {
         foreach (var (cell, info) in _cells)
         {
@@ -305,13 +342,18 @@ public sealed class GenericPartitionGraphSnapshot
                 foreach (var reference in obj.ObjectReferences)
                 {
                     VisitReference();
-                    if (!ids.Contains((reference.Value, reference.Guid)))
+                    if (!ids.Contains((reference.Value, reference.Guid)) &&
+                        !(reference.IsNull && OneNoteOnlineStore.IsOneNoteSchema(SchemaGuid)))
                         throw new InvalidDataException("Unresolved object reference in its cell/revision scope.");
                 }
                 foreach (var reference in obj.CellReferences)
                 {
                     VisitReference();
-                    if (!_cells.ContainsKey(reference)) throw new InvalidDataException("Unresolved object cell reference.");
+                    if (_cells.ContainsKey(reference) || IsNullCellSlot(reference)) continue;
+                    if (!online || SchemaGuid != OneNoteOnlineStore.SectionSchema ||
+                        !OneNoteOnlineStore.CanDeferChild(cell, reference))
+                        throw new InvalidDataException("Unresolved object cell reference.");
+                    _pendingCells.Add(reference);
                 }
             }
             // Opaque object/cell cycles are permitted. Validation visits each

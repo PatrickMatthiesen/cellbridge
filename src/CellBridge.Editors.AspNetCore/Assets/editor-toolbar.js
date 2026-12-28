@@ -601,8 +601,10 @@
             details.append(element('dt', '', label), data);
         }
         if (item.id === 'document-info') {
-            row('Name', masthead.querySelector('h1')?.textContent);
-            row('Type', { word: 'Word document (.docx)', workbook: 'Workbook (.xlsx)', slides: 'Presentation (.pptx)' }[app]);
+            const filename = masthead.querySelector('h1')?.textContent;
+            row('Name', filename);
+            row('Type', { word: 'Word document (.docx)', workbook: /\.xlsm$/i.test(filename)
+                ? 'Macro-enabled workbook (.xlsm)' : 'Workbook (.xlsx)', slides: 'Presentation (.pptx)' }[app]);
             row('Status', (masthead.querySelector('.preview-version-label') ?? masthead.querySelector('.save-status'))?.textContent);
             row('Version', document.body.dataset.previewRevision);
             row('Document ID', document.body.dataset.documentId);

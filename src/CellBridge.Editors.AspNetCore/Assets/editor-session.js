@@ -1,4 +1,5 @@
 import { createPresence } from './editor-presence.js';
+import { startDraftRecovery } from './editor-drafts.js';
 
 (() => {
     'use strict';
@@ -673,6 +674,8 @@ import { createPresence } from './editor-presence.js';
         let saveHold = { required: false };
         let syncMessage = '';
         let collaboration;
+        let storedDrafts;
+        let restoringDraft = false;
         let recoveryNeeded = false;
         const status = document.querySelector('.editor-sync-status');
         const showRecovery = recoveryView(status, recovery);
@@ -711,6 +714,7 @@ import { createPresence } from './editor-presence.js';
         }
 
         function saveUnavailable(intent, writing = true) {
+            if (restoringDraft) return 'Draft recovery is saving.';
             if (recoveryMessage) return recoveryMessage;
             const block = writing && saveBlock();
             if (block) return block;
@@ -797,6 +801,7 @@ import { createPresence } from './editor-presence.js';
 
         function changed() {
             revision++;
+            storedDrafts?.checkpoint();
             collaboration?.changed();
             const hasChanges = dirty();
             watchUnload(hasChanges);
@@ -857,6 +862,7 @@ import { createPresence } from './editor-presence.js';
                     // A void save can leave the editor dirty when a newer edit arrived during the request.
                     const completed = succeeded && (!hasChanges || revision !== savingRevision);
                     watchUnload(hasChanges);
+                    storedDrafts?.checkpoint(true);
                     if (!hasChanges) {
                         if (succeeded) collaboration?.saved(knownVersion);
                         automaticReady = undefined;
@@ -943,10 +949,54 @@ import { createPresence } from './editor-presence.js';
 
         function collaborate(options) {
             if (collaboration) return;
+            const draftUrl = sameOriginUrl(document.body.dataset.apiUrl && document.body.dataset.apiUrl.replace(/\/+$/, '') + '/draft-key');
+            const draft = options.draft;
+            if (draft && draftUrl && !storedDrafts && !document.body.dataset.previewRevision) {
+                const initialScope = options.snapshot()?.draftScope;
+                const clean = () => !draftDirty && !dirty() && !inFlight && !flushing && !composing && !options.busy();
+                const ready = version => {
+                    const data = options.snapshot();
+                    return data?.draftScope === initialScope && data?.version === version && data.canEdit && data.canWrite &&
+                        !saveBlock() && !recoveryMessage && clean() && (!draft.canRestore || draft.canRestore());
+                };
+                storedDrafts = startDraftRecovery({
+                    endpoint: draftUrl.href, status, snapshot: options.snapshot,
+                    capture: draft.capture, describe: draft.describe, busy: () => Boolean(inFlight || composing),
+                    canRestore: version => !restoringDraft && ready(version),
+                    async restore(changes, version, stillOpen) {
+                        if (!ready(version) || restoringDraft || !stillOpen()) throw new SaveUnavailableError('The editor changed. Review the draft again.');
+                        restoringDraft = true;
+                        cancelAutomatic();
+                        try {
+                            const saved = await draft.replay(changes, {
+                                post(send) {
+                                    if (!ready(version) || !stillOpen()) throw new SaveUnavailableError('The editor changed. Review the draft again.');
+                                    return sendSave(send);
+                                },
+                            });
+                            if (ready(version) && saved.draftScope === initialScope) {
+                                try {
+                                    options.install(saved);
+                                    clearManualSaveRequirement();
+                                    collaboration?.saved();
+                                    return 'Draft recovered and saved.';
+                                } catch {
+                                    // The save response already confirmed the write.
+                                }
+                            }
+                            return 'Draft saved. Reopen the file to see the saved version.';
+                        } finally {
+                            restoringDraft = false;
+                            scheduleAutomatic(dirty());
+                        }
+                    },
+                });
+            }
             collaboration = startCollaboration(options,
-                () => ({ revision, safe: !draftDirty && !dirty() && !inFlight && !flushing && !composing && !recoveryMessage }),
+                () => ({ revision, safe: !draftDirty && !dirty() && !inFlight && !flushing && !composing && !recoveryMessage && !restoringDraft }),
                 (message, { resumeAutomatic = false, requireManualSave = false } = {}) => {
                     writeBlock = message;
+                    storedDrafts?.setAccessBlocked(Boolean(message && message !== reconnectingMessage));
                     if (requireManualSave) saveHold = { required: true };
                     if (message || saveHold.required) cancelAutomatic();
                     else if (resumeAutomatic) scheduleAutomatic(dirty());
@@ -973,6 +1023,7 @@ import { createPresence } from './editor-presence.js';
         }, true);
         document.addEventListener('compositionend', () => {
             composing = false;
+            storedDrafts?.checkpoint();
             scheduleAutomatic(dirty());
         }, true);
         document.addEventListener('visibilitychange', () => {
@@ -991,6 +1042,7 @@ import { createPresence } from './editor-presence.js';
         }
         return {
             changed, flush, post, collaborate, setRecoveryNeeded, setDraftDirty, resumeAutomatic, reportFileAction,
+            checkpointDraft: () => storedDrafts?.checkpoint(),
             get draftDirty() { return draftDirty; },
             isSaveUnavailable: error => error instanceof SaveUnavailableError,
             get saveBlock() { return saveBlock(); },

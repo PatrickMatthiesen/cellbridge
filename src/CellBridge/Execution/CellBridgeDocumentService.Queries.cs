@@ -8,7 +8,7 @@ namespace CellBridge.AspNetCore;
 public sealed partial class CellBridgeDocumentService
 {
     private async ValueTask<CellExecution> QueryPartitionAsync(Guid id, DocumentPartitionKind kind,
-        FsshttpbCellSubRequest operation, CellBridgeActor actor, DocumentPackage? expectedPackage,
+        FsshttpbCellSubRequest operation, CellBridgeActor actor, DocumentHead state, DocumentPackage? expectedPackage,
         CancellationToken cancellationToken, QueryResponseSpool? querySpool)
     {
         var request = operation.Data as QueryChangesSubRequestData;
@@ -23,6 +23,12 @@ public sealed partial class CellBridgeDocumentService
                 revisionNumber = major;
         }
         var unsupportedControls = !FileQueryResponseBuilder.SupportsControls(request);
+        if (kind == DocumentPartitionKind.FileContents && state.Package.IsOneNoteOnline)
+        {
+            if (unsupportedControls) return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), state);
+            try { return await QueryOneNoteAsync(id, operation, actor, expectedPackage, revisionNumber, cancellationToken); }
+            catch (KeyNotFoundException) when (revisionNumber.HasValue) { return await MissingRevisionAsync(); }
+        }
         if (kind == DocumentPartitionKind.EditorsTable)
         {
             if (revisionNumber is { } number)

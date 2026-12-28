@@ -20,7 +20,7 @@ public static class ListTemplates
         return definition;
     }
 
-    private static ListField Copy(ListField field) => field with
+    private static ListField Copy(ListField field) => ListValidation.CopyWithCanonicalDefault(field) with
     {
         Choices = field.Choices?.ToArray(),
         Display = field.Display is null ? null : field.Display with { Tags = field.Display.Tags?.ToArray() }

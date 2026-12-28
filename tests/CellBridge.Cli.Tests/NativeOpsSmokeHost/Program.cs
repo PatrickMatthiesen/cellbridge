@@ -135,10 +135,12 @@ static byte[] CreateMalformedPresentation()
     stream.Write(OfficeDocumentTemplates.CreatePowerPointPresentation());
     using (var zip = new ZipArchive(stream, ZipArchiveMode.Update, leaveOpen: true))
     {
-        const string part = "ppt/presentation.xml";
+        // Keep the main part valid at upload. Both CLI backends must read
+        // the presentation relationships when they enumerate the slides.
+        const string part = "ppt/_rels/presentation.xml.rels";
         zip.GetEntry(part)!.Delete();
         using var output = zip.CreateEntry(part).Open();
-        output.Write("<presentation"u8);
+        output.Write("<Relationships"u8);
     }
     return stream.ToArray();
 }

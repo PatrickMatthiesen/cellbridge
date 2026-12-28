@@ -419,6 +419,8 @@ for (const [name, firstAction] of [['Word', '.review-tools'], ['Workbook', '#cel
         await page.advance(1);
         assert.deepEqual(page.posts[1].body, request.body);
         assert.equal(details.hidden, true);
+        assert.equal(details.querySelectorAll('li').length, 0);
+        assertNoNode(page.document.querySelector('.editor-peer-layer'));
         assert.equal(page.message, '');
         assert.deepEqual(page.loads, []);
         assert.deepEqual(page.saves, []);

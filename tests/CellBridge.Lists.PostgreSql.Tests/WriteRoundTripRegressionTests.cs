@@ -132,11 +132,10 @@ public sealed class WriteRoundTripRegressionTests(ListDatabaseFixture database)
         var request = new CreateRecordRequest(Guid.NewGuid(), 1, Values(title, "x"));
         await database.Engine.CreateRecordAsync(database.AdminActor, workspace, list.Id, request);
         var before = await ReadStateAsync(workspace, list.Id);
-        var oldBytes = await database.GetCanonicalJsonBytesAsync(request.Values.ToJsonString());
         var newBytes = await database.GetCanonicalJsonBytesAsync(Values(title, "updated").ToJsonString());
         var delta = delete
-            ? AuditBytes("record.delete", 0) - oldBytes
-            : AuditBytes("record.update", 1) + newBytes - oldBytes;
+            ? AuditBytes("record.delete", 0) + ArchiveMetadataBytes() + DeletionMetadataBytes()
+            : AuditBytes("record.update", 1) + newBytes + ArchiveMetadataBytes();
         Assert.True(delta > 0);
         var engine = new PostgreSqlListEngine(database.RuntimeSource!, new ListLimits
         {
@@ -334,8 +333,8 @@ public sealed class WriteRoundTripRegressionTests(ListDatabaseFixture database)
         var persisted = await database.Engine.GetRecordAsync(database.AdminActor, workspace, list.Id, first.Id);
         Assert.Equal(2, persisted.Revision);
         Assert.Equal("updated first", persisted.Values[title.Id.ToString("D")]!.GetValue<string>());
-        var updateDelta = await database.GetCanonicalJsonBytesAsync(persisted.Values.ToJsonString())
-            - await database.GetCanonicalJsonBytesAsync(first.Values.ToJsonString()) + AuditBytes("record.update", 1);
+        var updateDelta = await database.GetCanonicalJsonBytesAsync(persisted.Values.ToJsonString()) +
+            AuditBytes("record.update", 1) + ArchiveMetadataBytes();
         var afterUpdate = afterCreates with
         {
             Bytes = afterCreates.Bytes + updateDelta,
@@ -350,8 +349,7 @@ public sealed class WriteRoundTripRegressionTests(ListDatabaseFixture database)
         Assert.Equal(ListFailure.NotFound, missing.Failure);
         var afterDelete = afterUpdate with
         {
-            Bytes = afterUpdate.Bytes - await database.GetCanonicalJsonBytesAsync(second.Values.ToJsonString())
-                + AuditBytes("record.delete", 0),
+            Bytes = afterUpdate.Bytes + AuditBytes("record.delete", 0) + ArchiveMetadataBytes() + DeletionMetadataBytes(),
             Audits = afterUpdate.Audits + 1,
             AuditRows = afterUpdate.AuditRows + 1,
             Records = 1
@@ -432,6 +430,9 @@ public sealed class WriteRoundTripRegressionTests(ListDatabaseFixture database)
         try { await operation.WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (Exception) { /* Preserve the test failure after releasing its database lock. */ }
     }
+
+    private long ArchiveMetadataBytes() => 128 + 2L * Encoding.UTF8.GetByteCount(database.AdminActor.Subject);
+    private long DeletionMetadataBytes() => 96 + Encoding.UTF8.GetByteCount(database.AdminActor.Subject);
 
     private long AuditBytes(string action, int fieldCount) =>
         96L + Encoding.UTF8.GetByteCount(database.AdminActor.Subject) + Encoding.UTF8.GetByteCount(action) + fieldCount * 16L;

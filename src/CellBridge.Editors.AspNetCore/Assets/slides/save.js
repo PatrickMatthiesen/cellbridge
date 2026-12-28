@@ -1,3 +1,4 @@
+import { mountDiscussions } from '../discussions.js';
 import { chartEdits } from './chart-data.js';
 import { byId, notesField } from './dom.js';
 import { cellDraftDirty } from './drafts.js';
@@ -24,14 +25,40 @@ export function createSaveController({
         setStatus('loading', 'Loading…');
         try {
             revisions.install(await request());
+            const presence = createSlidePresence(selectSlide);
+            mountDiscussions({
+                snapshot: () => model,
+                readSelection() {
+                    if (dirty() || busy()) return null;
+                    const target = presence.read();
+                    if (!target) return null;
+                    const { slide, shape } = target;
+                    const object = model.deck.slides[slide].shapes[shape];
+                    return object?.id > 0
+                        ? { location: { slide, shape }, label: `Slide ${slide + 1}, object ${shape + 1}` }
+                        : { location: { slide }, label: `Slide ${slide + 1}` };
+                },
+                jumpTo: anchor => presence.jump({ slide: anchor.slide, shape: anchor.shape ?? undefined }),
+            });
             if (document.body.dataset.previewRevision) document.dispatchEvent(new Event('editor-version-ready'));
             if (model.presenceScope) session.collaborate({
                 snapshot: () => ({
                     version: model.version, presenceScope: model.presenceScope, csrfToken: model.csrfToken,
-                    canWrite: model.canWrite, canEdit: model.canEdit,
+                    canWrite: model.canWrite, canEdit: model.canEdit, draftScope: model.draftScope,
                 }),
+                draft: {
+                    capture() {
+                        if (!textDirty()) return null;
+                        const changes = textChanges.pendingChanges().filter(change => !change.initial);
+                        return changes.length ? changes : null;
+                    },
+                    describe: changes => changes.map(({ slide, shape, paragraph, text }) =>
+                        `Slide ${slide + 1}, shape ${shape}, paragraph ${paragraph + 1}\n${text || '(empty)'}`).join('\n\n'),
+                    replay: (changes, attempt) => postRevision(attempt,
+                        JSON.stringify({ version: model.version, changes, history: model.historyToken })),
+                },
                 busy,
-                presence: createSlidePresence(selectSlide),
+                presence,
                 load: signal => request({ signal }),
                 install: revisions.install,
                 onPeerChange: pending => {

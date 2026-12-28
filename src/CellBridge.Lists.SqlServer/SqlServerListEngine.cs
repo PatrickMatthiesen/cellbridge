@@ -10,7 +10,8 @@ namespace CellBridge.Lists.SqlServer;
 /// then construct this engine with restricted runtime credentials.
 /// A supplied external connection must be reserved for one operation at a time.
 /// </remarks>
-public sealed class SqlServerListEngine : IListEngine, IPagedListEngine
+public sealed partial class SqlServerListEngine : IListEngine, IPagedListEngine, IListWriteDefinitionReader, IListExportVersionProvider,
+    IListRollupParentReader
 {
     private readonly EfListEngine _engine;
     public SqlServerListEngine(DbContextOptions<SqlServerListDbContext> options, ListLimits? limits = null, byte[]? continuationKey = null)
@@ -33,12 +34,22 @@ public sealed class SqlServerListEngine : IListEngine, IPagedListEngine
         CreateListRequest request, CancellationToken ct = default) => _engine.CreateListAsync(actor, workspaceId, request, ct);
     public Task<ListDefinition> GetListAsync(ListActor actor, Guid workspaceId, Guid listId,
         CancellationToken ct = default) => _engine.GetListAsync(actor, workspaceId, listId, ct);
+    public Task<ListDefinition> GetWriteDefinitionAsync(ListActor actor, Guid workspaceId, Guid listId,
+        CancellationToken ct = default) => _engine.GetWriteDefinitionAsync(actor, workspaceId, listId, ct);
+    public Task<string> GetExportVersionAsync(ListActor actor, Guid workspaceId, Guid listId,
+        CancellationToken ct = default) => _engine.GetExportVersionAsync(actor, workspaceId, listId, ct);
+    Task IListRollupParentReader.VerifyRollupParentsAsync(ListActor actor, Guid workspaceId, Guid listId, long schemaVersion,
+        IReadOnlyList<Guid> recordIds, CancellationToken ct) =>
+        _engine.VerifyRollupParentsAsync(actor, workspaceId, listId, schemaVersion, recordIds, ct);
     public Task<ListDefinition> PublishSchemaAsync(ListActor actor, Guid workspaceId, Guid listId,
         PublishSchemaRequest request, CancellationToken ct = default) => _engine.PublishSchemaAsync(actor, workspaceId, listId, request, ct);
     public Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId,
         Guid listId, CancellationToken ct = default) => _engine.GetViewsAsync(actor, workspaceId, listId, ct);
     public Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId,
         SaveViewRequest request, CancellationToken ct = default) => _engine.SaveViewAsync(actor, workspaceId, listId, request, ct);
+    public Task DeleteViewAsync(ListActor actor, Guid workspaceId, Guid listId, Guid viewId, long expectedVersion,
+        ListViewScope scope = ListViewScope.Shared, CancellationToken ct = default) =>
+        _engine.DeleteViewAsync(actor, workspaceId, listId, viewId, expectedVersion, scope, ct);
     public Task<CreateRecordResult> CreateRecordAsync(ListActor actor, Guid workspaceId, Guid listId,
         CreateRecordRequest request, CancellationToken ct = default) => _engine.CreateRecordAsync(actor, workspaceId, listId, request, ct);
     public Task<ListRecord> GetRecordAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId,
@@ -51,6 +62,9 @@ public sealed class SqlServerListEngine : IListEngine, IPagedListEngine
         MergeRequest request, CancellationToken ct = default) => _engine.PreviewMergeAsync(actor, workspaceId, listId, recordId, request, ct);
     public Task<ReferenceLabel> ResolveReferenceAsync(ListActor actor, Guid workspaceId, Guid listId,
         Guid recordId, Guid fieldId, CancellationToken ct = default) => _engine.ResolveReferenceAsync(actor, workspaceId, listId, recordId, fieldId, ct);
+    public Task<IReadOnlyList<ReferenceResolution>> ResolveReferencesAsync(ListActor actor, Guid workspaceId, Guid listId,
+        IReadOnlyList<ReferenceLookup> lookups, CancellationToken ct = default) =>
+        _engine.ResolveReferencesAsync(actor, workspaceId, listId, lookups, ct);
     public Task<RecordPage> QueryAsync(ListActor actor, Guid workspaceId, Guid listId, ListQuery query,
         CancellationToken ct = default) => _engine.QueryAsync(actor, workspaceId, listId, query, ct);
     public Task SetMembershipAsync(ListActor actor, Guid workspaceId, string subject, bool member,

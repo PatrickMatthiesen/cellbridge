@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Text.Json;
+using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 
 namespace CellBridge.Storage.Abstractions;
@@ -94,6 +95,8 @@ public static class DocumentPublicationRules
         var file = create.InitialRevision.Partitions.SingleOrDefault(p => p.Kind == 0)
             ?? throw new InvalidDataException("Missing initial file partition.");
         package.ValidateStoredDescriptor(maxDocumentBytes, file.PublicationSequence);
+        if (package.HostFileExtension is { } extension && extension != HostFileValidation.ExtensionForPath(create.Head.Path))
+            throw new InvalidDataException("A standalone host file must match its path extension.");
         if (package.ZipIndexSha256 is not null && create.ZipIndex is null)
             throw new InvalidDataException("Missing initial ZIP validation index.");
         create.ZipIndex?.ValidateFor(package, maxDocumentBytes);
@@ -143,7 +146,7 @@ public static class DocumentPublicationRules
             package.RevisionNumber != value.Receipt.RevisionNumber || package.Length < 0 ||
             !package.HasValidDigests() || (package.IsOpaqueHostContent
                 ? value.Partitions.Any(p => p.After.Kind == 0 && p.After.StorageIndex != p.Before.StorageIndex)
-                : package.ZipIndexSha256 is null) ||
+                : package.ZipIndexSha256 is null && package.HostFileExtension is null) ||
             package.ReconstructionVersion != DocumentPackage.CurrentReconstructionVersion))
             throw new InvalidDataException("Invalid package identity.");
         if (value.ZipIndex is { } index)
@@ -192,10 +195,16 @@ public static class DocumentPublicationRules
         var fence = publication.Fence;
         if (CheckAuthority(current, publication) is { } denied) return denied;
         var lockError = publication.Receipt.Operation.Family == SaveOperationFamily.WholeFile
-            ? DocumentControlReducer.ValidateWholeFile(current, publication.Admission, publication.HostLockToken)
+            ? DocumentControlReducer.ValidateWholeFile(current, publication.Admission, publication.HostLockToken,
+                fence.ExpectedRevisionNumber)
             : DocumentControlReducer.ValidateWrite(current, publication.Admission, publication.LockAttributes);
         if (lockError is not null)
             return Error(head, lockError, "Current lock validation failed.");
+        if (publication.Partitions.Any(p => p.After.Kind == 0) &&
+            (publication.Package?.HostFileExtension != HostFileValidation.ExtensionForPath(head.Path) ||
+             (publication.Package?.IsOneNoteOnline ?? false) != head.Package.IsOneNoteOnline ||
+             publication.Package?.HostFileExtension is not null && publication.Receipt.Operation.Family == SaveOperationFamily.Protocol))
+            return Error(head, "InvalidRequest", "Standalone host file changes require a whole-file save or restore with a matching extension.");
         if (fence.PreparedCoordination is { } preparedCoordination)
         {
             var normalized = DocumentControlReducer.ExpireForPublication(current).Current.Coordination;

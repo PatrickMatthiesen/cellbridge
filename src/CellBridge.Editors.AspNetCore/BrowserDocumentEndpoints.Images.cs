@@ -114,7 +114,8 @@ internal static partial class BrowserDocumentEndpoints
             view.CanWrite, canEdit, canReview, view.CanWrite && document.CanEditPageSetup, document.Paragraphs,
             imagesReused || images.Length == 0 ? document.Layout : WithImageUrls(document.Layout, view.ApiPath), document.Revisions, document.Comments,
             document.TrackChanges, view.CsrfToken, imageDigest, imagesReused,
-            images.Length == 0 ? null : RevisionText(view.Package.RevisionNumber), history.Token, history.Reset), JsonSerializerOptions.Web);
+            images.Length == 0 ? null : RevisionText(view.Package.RevisionNumber), history.Token, history.Reset,
+            canEdit ? view.DraftScope : null), JsonSerializerOptions.Web);
     }
 
     private static IResult SlidesResponse(DocumentView view, BrowserDeck deck, string? clientDigest,
@@ -127,7 +128,8 @@ internal static partial class BrowserDocumentEndpoints
         return Results.Json(new SlidesDocumentResponse(view.Name, view.Version, view.MergeScope, view.PresenceScope,
             view.CanWrite, view.CanWrite && !deck.ReadOnly, imagesReused || images.Length == 0 ? deck :
                 deck with { Images = Array.ConvertAll(images, image => ImageUrl(view.ApiPath, image)) },
-            view.CsrfToken, imageDigest, imagesReused, history.Token, history.Reset), JsonSerializerOptions.Web);
+            view.CsrfToken, imageDigest, imagesReused, history.Token, history.Reset,
+            deck.ReadOnly ? null : view.DraftScope), JsonSerializerOptions.Web);
     }
 
     private sealed record WordDocumentResponse(string Name, string Version, string? MergeScope, string? PresenceScope,
@@ -135,12 +137,14 @@ internal static partial class BrowserDocumentEndpoints
         BrowserRevision[] Revisions, BrowserComment[] Comments, bool TrackChanges, string CsrfToken, string? ImageDigest, bool ImagesReused,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ImageRevision,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? History,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool HistoryReset);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool HistoryReset,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DraftScope);
 
     private sealed record SlidesDocumentResponse(string Name, string Version, string? MergeScope, string? PresenceScope,
         bool CanWrite, bool CanEdit, BrowserDeck Deck, string CsrfToken, string? ImageDigest, bool ImagesReused,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? History,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool HistoryReset);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool HistoryReset,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DraftScope);
 
     private static string ImageUrl(string path, BrowserImage image) => $"{path}/images/{image.Digest}";
 

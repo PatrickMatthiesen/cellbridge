@@ -21,10 +21,10 @@ internal sealed partial class EfListEngine
         var scalar = JsonScalar(field, row);
         return field.Type switch
         {
-            ListFieldType.Integer => Substitute<Func<string?, long?>>(value => (long?)Convert.ToInt64(value), scalar),
-            ListFieldType.Decimal => Substitute<Func<string?, decimal?>>(value => (decimal?)Convert.ToDecimal(value), scalar),
+            _ when ListValidation.IsInteger(field.Type) => Substitute<Func<string?, long?>>(value => (long?)Convert.ToInt64(value), scalar),
+            _ when ListValidation.IsDecimal(field.Type) => Substitute<Func<string?, decimal?>>(value => (decimal?)Convert.ToDecimal(value), scalar),
             ListFieldType.Boolean => Substitute<Func<string?, bool?>>(value => (bool?)Convert.ToBoolean(value), scalar),
-            ListFieldType.Text or ListFieldType.Choice => Substitute<Func<string?, byte[]?>>(value => PostgreSqlListDbContext.Utf16Key(value), scalar),
+            _ when ListValidation.IsOrdinalText(field.Type) => Substitute<Func<string?, byte[]?>>(value => PostgreSqlListDbContext.Utf16Key(value), scalar),
             ListFieldType.Timestamp => Substitute<Func<string?, string?>>(value => EF.Functions.Collate(PostgreSqlListDbContext.TimestampKey(value)!, "C"), scalar),
             _ => Substitute<Func<string?, string?>>(value => EF.Functions.Collate(value!, "C"), scalar)
         };
@@ -33,13 +33,20 @@ internal sealed partial class EfListEngine
     private static Expression SortComparison(ListField field, Expression left, Expression right) =>
         CompareScalars(field, JsonScalar(field, left), JsonScalar(field, right));
 
+    private static Expression FilterTextSearch(ListField field, Expression row, string text, bool startsWith)
+    {
+        var position = Substitute<Func<string?, int>>(value => EF.Functions.Collate(value!, "C").IndexOf(text), JsonScalar(field, row));
+        return startsWith ? Expression.Equal(position, Expression.Constant(0))
+            : Expression.GreaterThanOrEqual(position, Expression.Constant(0));
+    }
+
     private static Expression CompareScalars(ListField field, Expression left, Expression right) => field.Type switch
     {
-        ListFieldType.Integer => NumericComparison(Substitute<Func<string?, long?>>(value => (long?)Convert.ToInt64(value), left),
+        _ when ListValidation.IsInteger(field.Type) => NumericComparison(Substitute<Func<string?, long?>>(value => (long?)Convert.ToInt64(value), left),
             Substitute<Func<string?, long?>>(value => (long?)Convert.ToInt64(value), right)),
-        ListFieldType.Decimal => NumericComparison(Substitute<Func<string?, decimal?>>(value => (decimal?)Convert.ToDecimal(value), left),
+        _ when ListValidation.IsDecimal(field.Type) => NumericComparison(Substitute<Func<string?, decimal?>>(value => (decimal?)Convert.ToDecimal(value), left),
             Substitute<Func<string?, decimal?>>(value => (decimal?)Convert.ToDecimal(value), right)),
-        ListFieldType.Text or ListFieldType.Choice => Substitute<Func<string?, string?, int>>((a,b) => PostgreSqlListDbContext.Utf16Compare(a,b), left, right),
+        _ when ListValidation.IsOrdinalText(field.Type) => Substitute<Func<string?, string?, int>>((a,b) => PostgreSqlListDbContext.Utf16Compare(a,b), left, right),
         ListFieldType.Timestamp => Substitute<Func<string?, string?, int>>((a,b) => PostgreSqlListDbContext.TimestampCompare(a,b), left, right),
         _ => Substitute<Func<string?, string?, int>>((a,b) => PostgreSqlListDbContext.CCompare(a,b), left, right)
     };
@@ -70,13 +77,13 @@ internal sealed partial class EfListEngine
     {
         var scalar = JsonScalar(field, row);
         var value = ListValidation.Scalar(field, filter.Value);
-        if (field.Type == ListFieldType.Integer)
+        if (ListValidation.IsInteger(field.Type))
         {
             var number = (long)value!;
             return NumericComparison(Substitute<Func<string?,long?>>(text => (long?)Convert.ToInt64(text), scalar),
                 Substitute<Func<long?>>(() => number));
         }
-        if (field.Type == ListFieldType.Decimal)
+        if (ListValidation.IsDecimal(field.Type))
         {
             var number = (decimal)value!;
             return NumericComparison(Substitute<Func<string?,decimal?>>(text => (decimal?)Convert.ToDecimal(text), scalar),

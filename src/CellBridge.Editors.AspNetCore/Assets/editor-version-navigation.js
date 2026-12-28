@@ -42,5 +42,8 @@ document.addEventListener('editorsession', ({ detail: { loadedVersion, beforeOpe
         }, { once: true });
     }
 
-    bindVersions({ button, apiUrl: api.href, revision, beforeOpen, loadedVersion: () => ready && loadedVersion() });
+    bindVersions({
+        button, apiUrl: api.href, revision, beforeOpen, loadedVersion: () => ready && loadedVersion(),
+        editor: document.body.dataset.editorApp
+    });
 }, { once: true });

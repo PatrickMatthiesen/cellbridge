@@ -83,8 +83,9 @@ public sealed partial class SqlServerListEngineTests
                 await AssertQueryPagesAsync(env, list, records, new(SortFieldId: sort, Descending: descending, Limit: 2));
         foreach (var operation in Enum.GetValues<FilterOperator>())
         {
-            await AssertQueryPagesAsync(env, list, records, new([new(number.Id, operation, JsonNode.Parse("1e-12"))], number.Id, Limit: 2));
             await AssertQueryPagesAsync(env, list, records, new([new(text.Id, operation, JsonValue.Create("a "))], text.Id, Limit: 2));
+            if (operation is FilterOperator.Contains or FilterOperator.StartsWith) continue;
+            await AssertQueryPagesAsync(env, list, records, new([new(number.Id, operation, JsonNode.Parse("1e-12"))], number.Id, Limit: 2));
             await AssertQueryPagesAsync(env, list, records, new([new(timestamp.Id, operation, JsonValue.Create(times[1]))], timestamp.Id, Limit: 2));
         }
         await AssertQueryPagesAsync(env, list, records, new([new(number.Id, FilterOperator.Equal, null)], number.Id, Limit: 1));
@@ -149,6 +150,7 @@ public sealed partial class SqlServerListEngineTests
             await AssertQueryPagesAsync(env, list, records, new(SortFieldId: field.Id, Descending: descending, Limit: 2));
         foreach (var operation in Enum.GetValues<FilterOperator>())
         {
+            if (type != ListFieldType.Text && operation is FilterOperator.Contains or FilterOperator.StartsWith) continue;
             if (type is ListFieldType.Boolean or ListFieldType.Choice or ListFieldType.Reference && operation is not FilterOperator.Equal and not FilterOperator.NotEqual) continue;
             await AssertQueryPagesAsync(env, list, records, new([new(field.Id, operation, values[Math.Min(2, values.Length - 1)]?.DeepClone())], field.Id, Limit: 2));
         }

@@ -120,7 +120,7 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
     }
 
     [PostgreSqlFact]
-    public async Task SqlSortAndPaginationMatchCoreForEveryTypeNullAndUnicode()
+    public async Task SqlSortAndPaginationMatchCoreForOriginalScalarTypes()
     {
         var (definition, records) = await TypedRecordsAsync();
         foreach (var field in definition.Fields)
@@ -144,6 +144,7 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
             foreach (var op in operators)
             foreach (var descending in new[] { false, true })
             {
+                if (field.Type != ListFieldType.Text && op is FilterOperator.Contains or FilterOperator.StartsWith) continue;
                 var literal = records[3].Values[field.Id.ToString("D")]!.DeepClone();
                 await AssertPagesAsync(definition, records, new(Filters: [new(field.Id, op, literal)], SortFieldId: field.Id, Descending: descending, Limit: 2));
             }
@@ -251,6 +252,34 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
         Assert.Contains(42L, second.ParameterValues);
         Assert.DoesNotContain(" >= 41", first.Text, StringComparison.Ordinal);
         Assert.DoesNotContain(" >= 42", second.Text, StringComparison.Ordinal);
+    }
+
+    [PostgreSqlFact]
+    public async Task OrFiltersAndMixedSortsUseBoundTermsOnFirstAndContinuationPages()
+    {
+        var (definition, records) = await TypedRecordsAsync();
+        var text = definition.Fields.Single(field => field.Type == ListFieldType.Text);
+        var flag = definition.Fields.Single(field => field.Type == ListFieldType.Boolean);
+        var observer = new QueryCommandInterceptor();
+        var engine = new PostgreSqlListEngine(new DbContextOptionsBuilder<PostgreSqlListDbContext>()
+            .UseNpgsql(database.RuntimeSource!).AddInterceptors(observer).Options);
+        const string literal = "x' OR true --";
+        var query = new ListQuery(
+            [new(text.Id, FilterOperator.Contains, JsonValue.Create(literal)),
+             new(text.Id, FilterOperator.StartsWith, JsonValue.Create("a😀")),
+             new(text.Id, FilterOperator.Equal, null)], Limit: 1, FilterMode: ListFilterMode.Any,
+            SortFields: [new(flag.Id, true), new(text.Id)]);
+        await AssertPagesAsync(definition, records, query, engine);
+        var commands = observer.Commands.Where(command => Table(command, "records")).ToArray();
+        Assert.True(commands.Length > 1);
+        Assert.All(commands, command =>
+        {
+            Assert.Contains("strpos", command.Text);
+            Assert.Contains(literal, command.ParameterValues);
+            Assert.Contains("a😀", command.ParameterValues);
+            Assert.DoesNotContain(literal, command.Text);
+        });
+        await RejectCursorAsync(definition, query with { AfterRecordId = records[4].Id });
     }
 
     [PostgreSqlFact]
@@ -419,7 +448,9 @@ public sealed class PostgreSqlListQueryTests(ListDatabaseFixture database)
             await database.Engine.CreateRecordAsync(database.AdminActor, workspace, target.Id, new(id, 1, new()));
             targetIds.Add(id);
         }
-        var fields = Enum.GetValues<ListFieldType>().Select(type => new ListField(Guid.NewGuid(), type.ToString(), type,
+        ListFieldType[] scalarTypes = [ListFieldType.Text, ListFieldType.Boolean, ListFieldType.Integer, ListFieldType.Decimal,
+            ListFieldType.Date, ListFieldType.Timestamp, ListFieldType.Choice, ListFieldType.Reference];
+        var fields = scalarTypes.Select(type => new ListField(Guid.NewGuid(), type.ToString(), type,
             Choices: type == ListFieldType.Choice ? [new("a😀", "First"), new("a\uE000", "Last")] : null,
             ReferenceListId: type == ListFieldType.Reference ? target.Id : null)).ToArray();
         var definition = await database.Engine.CreateListAsync(database.AdminActor, workspace, new(Guid.NewGuid(), "Types", fields));

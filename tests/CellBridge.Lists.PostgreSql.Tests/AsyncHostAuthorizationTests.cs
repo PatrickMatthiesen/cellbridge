@@ -10,6 +10,62 @@ namespace CellBridge.Lists.PostgreSql.Tests;
 public sealed class AsyncHostAuthorizationTests(ListDatabaseFixture database)
 {
     [PostgreSqlFact]
+    public async Task ArchiveRecoveryChecksDesignEvenWhenHostReadDiscoveryAllowsAll()
+    {
+        var host = await CreateHostAsync();
+        var engine = host.Engine;
+        var list = await engine.CreateListAsync(host.Actor, host.Workspace, new(Guid.NewGuid(), "Retained", [TextField()]));
+        var second = await engine.CreateListAsync(host.Actor, host.Workspace, new(Guid.NewGuid(), "Design only", [TextField()]));
+        await engine.ArchiveListAsync(host.Actor, host.Workspace, list.Id, new(1, 1));
+        host.Provider.QueryScope = ListQueryAuthorizationScope.All;
+        host.Provider.Deny(list.Id, ListAuthorizationAction.Design);
+        host.Provider.Deny(second.Id, ListAuthorizationAction.Read);
+        host.Provider.ClearRequests();
+
+        Assert.Empty((await engine.GetArchivedListsPageAsync(host.Actor, host.Workspace)).Lists);
+        Assert.Contains(host.Provider.Requests, request => request.ListId == list.Id &&
+            request.Action == ListAuthorizationAction.Design);
+        Assert.DoesNotContain(await engine.GetListsAsync(host.Actor, host.Workspace), row => row.Id == list.Id);
+        Assert.Equal(ListFailure.NotFound, (await Assert.ThrowsAsync<ListException>(() =>
+            engine.RestoreListAsync(host.Actor, host.Workspace, list.Id, new(1, 2)))).Failure);
+        await engine.ArchiveListAsync(host.Actor, host.Workspace, second.Id, new(1, 1));
+        Assert.Equal(second.Id, Assert.Single((await engine.GetArchivedListsPageAsync(host.Actor, host.Workspace)).Lists).Id);
+        Assert.Equal(second.Id, (await engine.RestoreListAsync(host.Actor, host.Workspace, second.Id, new(1, 2))).Id);
+        Assert.Equal(ListFailure.NotFound, (await Assert.ThrowsAsync<ListException>(() =>
+            engine.GetListAsync(host.Actor, host.Workspace, second.Id))).Failure);
+    }
+
+    [PostgreSqlFact]
+    public async Task HistoryAndRestoreUseCurrentHostDecisionsIncludingReferenceReads()
+    {
+        var host = await CreateHostAsync();
+        var target = await host.Engine.CreateListAsync(host.Actor, host.Workspace,
+            new(Guid.NewGuid(), "Targets", [TextField()]));
+        var targetRecord = await host.Engine.CreateRecordAsync(host.Actor, host.Workspace, target.Id,
+            new(Guid.NewGuid(), 1, []));
+        var reference = new ListField(Guid.NewGuid(), "Target", ListFieldType.Reference, ReferenceListId: target.Id);
+        var list = await host.Engine.CreateListAsync(host.Actor, host.Workspace,
+            new(Guid.NewGuid(), "Rows", [reference]));
+        var record = await host.Engine.CreateRecordAsync(host.Actor, host.Workspace, list.Id, new(Guid.NewGuid(), 1,
+            new JsonObject { [reference.Id.ToString("D")] = targetRecord.Id.ToString("D") }));
+        await host.Engine.DeleteRecordAsync(host.Actor, host.Workspace, list.Id, record.Id, 1);
+
+        host.Provider.Deny(target.Id, ListAuthorizationAction.Read);
+        host.Provider.ClearRequests();
+        var denied = await Assert.ThrowsAsync<ListException>(() =>
+            host.Engine.RestoreRecordAsync(host.Actor, host.Workspace, list.Id, record.Id, new(1, 2, 1)));
+        Assert.Equal(ListFailure.NotFound, denied.Failure);
+        Assert.Single(host.Provider.Requests, request => request.ListId == target.Id && request.Action == ListAuthorizationAction.Read);
+        Assert.Single(host.Provider.Requests, request => request.ListId == list.Id && request.Action == ListAuthorizationAction.Write);
+        Assert.True((await host.Engine.GetRecordHistoryAsync(host.Actor, host.Workspace, list.Id, record.Id)).IsDeleted);
+
+        host.Provider.Deny(list.Id, ListAuthorizationAction.Read);
+        denied = await Assert.ThrowsAsync<ListException>(() =>
+            host.Engine.GetRecordRevisionAsync(host.Actor, host.Workspace, list.Id, record.Id, 1));
+        Assert.Equal(ListFailure.NotFound, denied.Failure);
+    }
+
+    [PostgreSqlFact]
     public async Task Host_mode_ignores_local_acl_and_disables_native_grant_mutators()
     {
         var host = await CreateHostAsync();

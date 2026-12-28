@@ -1,7 +1,9 @@
 @page "/library"
 @model CellBridge.WebDemo.Pages.IndexModel
+@inject Microsoft.Extensions.DependencyInjection.IServiceProviderIsService Services
 @{
     ViewData["Title"] = "Document library";
+    var followsEnabled = Services.IsService(typeof(DocumentFollows));
 }
 
 <main class="shell">
@@ -10,12 +12,17 @@
         <div class="masthead-row">
             <div>
                 <h1>One place for<br /><em>shared files.</em></h1>
-                <p class="lede">Edit documents, workbooks and presentations in your browser or open them in desktop Office.</p>
+                <p class="lede">Write notes in your browser. Edit documents, workbooks and presentations here or in desktop Office.</p>
             </div>
             <div class="catalog-mark" aria-hidden="true"><span>CB</span><small>LIBRARY<br />/ 01</small></div>
         </div>
     </header>
     <p>Signed in as @(User.FindFirst("cellbridge:display-name")?.Value ?? User.Identity?.Name).</p>
+    <p><a class="text-link" asp-page="/Notes">Notes</a></p>
+    @if (followsEnabled)
+    {
+        <p><a class="text-link" asp-page="/Following">Following</a></p>
+    }
     <form method="post" action="/auth/logout">
         @Html.AntiForgeryToken()
         <button type="submit" class="button button-quiet">Sign out</button>
@@ -23,16 +30,18 @@
 
     @if (User.HasClaim("cellbridge:create", "true"))
     {
-    <section class="create-toolbar" aria-label="Create a document">
+    <section class="create-toolbar" aria-label="Create files">
         <details class="create-document" open="@(Model.CreateError is not null)">
             <summary class="button button-primary">New document <span aria-hidden="true">+</span></summary>
             <form method="post" asp-page-handler="Create" class="create-form">
-                <h2>Create a test file</h2>
+                <h2>Create a file</h2>
                 <label asp-for="NewType">File type</label>
                 <select asp-for="NewType">
                     <option value="docx">Word document (.docx)</option>
                     <option value="xlsx">Excel workbook (.xlsx)</option>
                     <option value="pptx">PowerPoint presentation (.pptx)</option>
+                    <option value="md">Markdown note (.md)</option>
+                    <option value="txt">Plain text note (.txt)</option>
                 </select>
                 <label asp-for="NewName">Name</label>
                 <input asp-for="NewName" placeholder="My test document" maxlength="120" required aria-describedby="name-help" />
@@ -44,6 +53,24 @@
                 <button class="button button-primary" type="submit">Create document</button>
             </form>
         </details>
+        @if (Model.CanCreateNotebook)
+        {
+            <details class="create-document" open="@(Model.NotebookError is not null)">
+                <summary class="button button-primary">New OneNote notebook <span aria-hidden="true">+</span></summary>
+                <form method="post" asp-page-handler="CreateNotebook" class="create-form">
+                    <label asp-for="NotebookName">Notebook name</label>
+                    <input asp-for="NotebookName" maxlength="@OneNoteNotebookLibrary.NameLimit" required aria-describedby="notebook-help" />
+                    <label asp-for="SectionName">First section name</label>
+                    <input asp-for="SectionName" maxlength="@OneNoteNotebookLibrary.NameLimit" required aria-describedby="notebook-help" />
+                    <p id="notebook-help">Use a new folder name and enter the section name without an extension. The notebook opens in desktop OneNote.</p>
+                    @if (Model.NotebookError is not null)
+                    {
+                        <p class="create-error" role="alert">@Model.NotebookError</p>
+                    }
+                    <button class="button button-primary" type="submit">Create notebook</button>
+                </form>
+            </details>
+        }
         @if (!Model.IsUnavailable && Model.CreatedMessage is not null)
         {
             <p class="create-success" role="status">@Model.CreatedMessage</p>
@@ -83,18 +110,33 @@
             @foreach (var document in Model.Documents)
             {
                 var extension = System.IO.Path.GetExtension(document.Name).TrimStart('.').ToUpperInvariant();
-                var editor = extension == "DOCX" ? "word" : extension == "XLSX" ? "workbooks" : extension == "PPTX" ? "slides" : null;
+                var editor = extension switch
+                {
+                    "DOCX" => "word",
+                    "XLSX" or "XLSM" => "workbooks",
+                    "PPTX" => "slides",
+                    "MD" or "TXT" => "notes",
+                    _ => null,
+                };
+                var name = document.NotebookName ?? document.Name;
+                var fileType = document.NotebookName is not null ? "OneNote notebook"
+                    : document.IsOnlineSection ? "OneNote section"
+                    : string.IsNullOrEmpty(extension) ? "FILE" : extension;
                 <article class="file-card">
-                    <div class="file-card-top"><span class="file-type type-@extension.ToLowerInvariant()">@(string.IsNullOrEmpty(extension) ? "FILE" : extension)</span><span class="version">v@(document.Version)</span></div>
+                    <div class="file-card-top"><span class="file-type type-@extension.ToLowerInvariant()">@fileType</span><span class="version">v@(document.Version)</span></div>
                     <div class="file-card-body">
-                        <h2 title="@document.Name">@document.Name</h2>
+                        <h2 title="@name">@name</h2>
                         <p class="file-path">@document.Path</p>
                         <div class="file-meta"><span>@document.SizeLabel</span><span>@document.ModifiedLabel</span></div>
                         @if (document.ActiveEditors > 0)
                         {
                             <div class="presence"><span class="presence-dot"></span>@document.ActiveEditors active session@(document.ActiveEditors == 1 ? "" : "s")</div>
                         }
-                        else
+                        else if (document.IsOnlineSection)
+                        {
+                            <div class="presence quiet">Check Saved history for downloads</div>
+                        }
+                        else if (document.NotebookName is null || document.OfficeLaunchUrl is not null)
                         {
                             <div class="presence quiet"><span class="presence-dot"></span>Ready to open</div>
                         }
@@ -102,16 +144,23 @@
                     <div class="file-actions" style="flex-wrap: wrap">
                         @if (document.OfficeLaunchUrl is not null)
                         {
-                            <a class="button button-primary" href="@document.OfficeLaunchUrl" title="Open @document.Name in @document.ApplicationLabel">Open in @document.ApplicationLabel <span>↗</span></a>
+                            <a class="button button-primary" href="@document.OfficeLaunchUrl" title="Open @name in @document.ApplicationLabel">Open in @document.ApplicationLabel <span>↗</span></a>
                         }
-                        else
+                        else if (editor is null && !document.IsOnlineSection)
                         {
-                            <span class="unsupported">Office launch unavailable</span>
+                            <span class="unsupported">@(document.NotebookName is not null ? "OneNote launch unavailable" : "Office launch unavailable")</span>
                         }
                         @if (editor is not null && document.ResourceId != Guid.Empty)
                         {
                             var editorUrl = Url.Content($"~/{editor}/{document.ResourceId}");
-                            <a class="button button-quiet" href="@editorUrl">Edit in browser</a>
+                            @if (editor == "notes")
+                            {
+                                <a class="button button-primary" href="@editorUrl">Open note</a>
+                            }
+                            else
+                            {
+                                <a class="button button-quiet" href="@editorUrl">Edit in browser</a>
+                            }
                         }
                         @if (document.DownloadUri is not null)
                         {
@@ -119,7 +168,12 @@
                         }
                         @if (document.ResourceId != Guid.Empty)
                         {
-                            <a class="button button-quiet" href="/_layouts/15/sharedialog.aspx?resourceId=@document.ResourceId">Copy link / access</a>
+                            <a class="button button-quiet" asp-page="/History" asp-route-resourceId="@document.ResourceId">Saved history</a>
+                            <a class="button button-quiet" href="@Url.Content($"~/_layouts/15/sharedialog.aspx?resourceId={document.ResourceId}")">Copy link / access</a>
+                            @if (followsEnabled && DocumentFollows.Supports(document.Path))
+                            {
+                                <a class="button button-quiet" asp-page="/Following" asp-route-document="@document.ResourceId">Follow activity</a>
+                            }
                             @if (document.CanDelete)
                             {
                                 <a class="button button-quiet" asp-page="/Delete" asp-route-resourceId="@document.ResourceId">Delete</a>
@@ -149,11 +203,11 @@
 @section Scripts {
 <script>
 (() => {
-    document.querySelector('.create-form')?.addEventListener('submit', event => {
+    document.querySelectorAll('.create-form').forEach(form => form.addEventListener('submit', event => {
         const button = event.currentTarget.querySelector('button[type="submit"]');
         button.disabled = true;
         button.textContent = 'Creating…';
-    });
+    }));
     const search = document.querySelector('#file-search');
     document.addEventListener('keydown', event => {
         if (event.key === '/' && search && !event.target.closest('input, select, textarea, [contenteditable]')) { event.preventDefault(); search.focus(); }

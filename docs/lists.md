@@ -22,8 +22,18 @@ Both providers store list state, receipts and audit events in a separate
 tables or an [asynchronous host authority](host-list-authorization.md). The
 ASP.NET Core adapter maps native JSON endpoints, exports and a limited read-only
 OData feed.
-`SqlServerListEngine` supports paged queries, record changes, references, saved
-views and audit.
+`IListRecordHistory` adds [record history and recovery](lists-history.md).
+`IListArchive` adds [list archive and recovery](list-archive.md).
+`IListRecordBatchMutations` adds [atomic record patches and deletes](list-batch.md).
+`IListRecordDiscussions` adds [threaded record discussions](list-discussions.md).
+Both providers also offer [grouped summaries](list-summaries.md),
+[parent and child rollups](list-rollups.md) and a
+[permission-aware change feed](list-changes.md). Each has its own HTTP opt-in.
+The [page refresh helper](list-refresh.md) separates incoming records from
+pending local edits and skips the record query on idle polls.
+Hosts can define [authenticated collection forms](list-forms.md) tied to a
+schema version. The SDK can also [calculate columns](list-calculations.md)
+on one authorized page without storing the results.
 
 The host authenticates callers and maps each validated identity to a stable,
 issuer-qualified `ListActor.Subject`. It owns workspace registration, account
@@ -42,7 +52,9 @@ grants are flags, not a hierarchy:
 | Read schema, record, query, view, export or feed | `Read` |
 | Create or delete a record | `Write` |
 | Patch a record or preview a merge | `Read` and `Write` |
-| Publish schema or save a view | `Design` |
+| Publish schema or change a shared view | `Design` |
+| Archive, discover archived lists or restore a list | `Design` |
+| Change a personal view | `Read` and ownership of the view |
 | Create a list | Membership's `CanCreateLists`; the creator receives an explicit `Read`, `Write`, `Design` grant |
 | Change membership or list grants; read audit | Membership's `CanManageGrants` |
 
@@ -50,9 +62,9 @@ A grant administrator can assign grants to themselves. That power does not
 implicitly grant record access. All list readers can read every field and record
 in that list. Put confidential fields in a separately restricted list.
 
-The built-in provider takes a shared workspace authorization lock before reading
-permissions and holds it through the transaction. Built-in authority changes
-take the conflicting exclusive lock. Operations ordered after a committed
+Ordinary list operations take a shared workspace authorization lock before reading
+permissions and hold it through the transaction. Built-in authority changes and
+atomic record batches take the exclusive lock. Operations ordered after a committed
 revocation are denied; an operation ordered before it may finish. Revocation
 cannot retract already delivered data. Workspace RLS backs up these application
 checks and does not replace list grants or host policy decisions.
@@ -63,7 +75,11 @@ Each field has a stable UUID. Record value keys must be its exact lowercase,
 hyphenated `D` representation, such as
 `30000000-0000-0000-0000-000000000000`. Unknown fields fail validation. HTTP parsing
 rejects duplicate JSON keys, unknown envelope properties and null required
-collections. Nested objects and arrays are not record values.
+collections. See [additional field types](list-field-types.md) for the shapes,
+constraints, query operations and spreadsheet formats for multiple choice, URLs,
+money, percentages, durations, locations, people and groups. See
+[field constraints](list-constraints.md) for create defaults and unique text
+keys, and [resource links](list-document-links.md) for document and note IDs.
 
 | Type | Accepted value |
 | --- | --- |
@@ -75,13 +91,15 @@ collections. Nested objects and arrays are not record values.
 | `Timestamp` | Canonical UTC string `yyyy-MM-ddTHH:mm:ssZ` or with up to seven fractional digits before `Z`; omit trailing fractional zeros |
 | `Choice` | String matching a declared stable choice ID, not its label |
 | `Reference` | Nonempty target record UUID string in canonical lowercase `D` form |
+| `Document`, `Note` | Nonempty resource UUID string in canonical lowercase `D` form. Resolving a title requires a host authorization check. |
 
 PostgreSQL persists accepted numeric zero spellings as `0`, including exponent
 notation. This preserves the numeric value and leaves caller request objects unchanged.
 
 An optional value can be absent or explicitly `null`. Both are valid but remain
-distinct in stored records and merge previews. Required values reject absence and
-null. `FieldChange.Remove=true` removes an optional key; assigning `Value=null`
+distinct in stored records and merge previews. A create applies defaults only
+to omitted keys, then checks required values for absence and null.
+`FieldChange.Remove=true` removes an optional key. Assigning `Value=null`
 stores an explicit null. Duplicate changes to one field and removal with a value
 are invalid. Record limits measure UTF-8 bytes of the serialized JSON object,
 including keys and escaping.
@@ -107,9 +125,10 @@ copy-and-validate operation. Publishing a later template never updates existing
 lists automatically.
 
 Schema publication requires `ExpectedVersion`. Existing fields cannot be removed
-or change their type, required status, maximum length, choice IDs, reference
-target or protected provenance. Unprotected field names, choice labels and
-presentation metadata can change. Protected template fields cannot change.
+or change their type, required status, maximum length, choice IDs, selection
+limit, currency code, reference target or protected provenance. Unprotected
+field names, choice labels and presentation metadata can change. Protected
+template fields cannot change.
 Published additions must be optional, unprotected workspace fields. Schema
 versions advance by one, remain stored, and do not rewrite old records or add
 defaults. New creates and patches require the current schema version.
@@ -200,15 +219,17 @@ receipts.
 
 For repeatable write and large-list measurements, see
 [measuring list performance](list-performance.md).
+For saved view versions, text search, OR filters, multiple sort keys and batch
+reference labels, see [Lists views, queries and reference labels](list-views-and-queries.md).
 
-`ListQuery` supports conjunctions of `Equal`, `NotEqual`, `GreaterThan`,
-`GreaterOrEqual`, `LessThan` and `LessOrEqual`. Boolean, choice and reference fields
-support only equality and inequality. Null supports only equality and inequality;
+`ListQuery` supports `Equal`, `NotEqual`, `GreaterThan`, `GreaterOrEqual`,
+`LessThan` and `LessOrEqual`. Boolean, choice and reference fields support only
+equality and inequality. Null supports only equality and inequality, and
 missing values compare as null in queries. Relational comparisons never match a
 null value. Text uses ordinal comparison, numbers use their declared numeric type,
 and timestamps sort chronologically. Nulls sort first ascending and last
-descending. Default ordering is the canonical record UUID; field sorting uses that
-UUID as its tie breaker. Descending reverses both comparisons.
+descending. Default ordering is the canonical record UUID. Single-field
+sorting uses that UUID as its tie breaker in the same direction.
 
 The native query endpoint accepts this envelope:
 
@@ -264,6 +285,11 @@ To continue, repeat the same query including the projection and pass the
 `X-CellBridge-Export-Next-Cursor` response header as the `cursor` parameter.
 The last page omits this header. Export cursors work across CSV and XLSX.
 Native queries and OData each use their own cursors.
+
+For full-view downloads, CSV/TSV and XLSX imports, and individual batch writes,
+see the [spreadsheet exchange guide](list-spreadsheet-exchange.md).
+See [atomic record batches](list-batch.md) for conditional patches and deletes
+that commit together.
 
 CSV prefixes formula-triggering text; XLSX stores text as strings,
 booleans as boolean cells and dates/timestamps as date cells where representable.
@@ -344,8 +370,8 @@ supplied options. Use a non-retrying EF execution strategy. The provider rejects
 `EnableRetryOnFailure` because its explicit transactions and create receipts own
 retry behavior after uncertain outcomes.
 
-The PostgreSQL provider requires list schema version 5. Before upgrading an
-installation at version 1, 2, 3 or 4, stop every old list host and integration
+The PostgreSQL provider requires list schema version 9. Before upgrading an
+installation at version 1 through 8, stop every old list host and integration
 worker, back up the list schema, and run `InitializeAsync` with operator credentials. Setup creates
 per-list counters and normalized reference links, then recalculates each
 workspace's logical byte usage from its retained version 1 rows. This one-time
@@ -355,10 +381,13 @@ corrected them. Setup then adds the immutable authorization mode, domain, and
 tenant-scope columns used by host-authorized workspaces. The EF query migration
 adds PostgreSQL scalar functions for typed filtering and exact text and timestamp
 ordering. Version 5 indexes receipts by workspace and expiry and updates the
-UTF-16 key function to split each input once. Repeated setup does not scan
+UTF-16 key function to split each input once. Version 6 adds record history and
+recoverable deletion. Version 7 adds list archive and recovery. Version 8 adds
+an index of unique text values for opt-in fields. Version 9 adds discussion
+threads and messages linked to record IDs. Repeated setup does not scan
 retained rows again. A workspace whose recalculated usage exceeds its
 configured quota cannot add storage until its usage falls below the limit.
-Start only version 5 providers afterward. Running old providers
+Start only version 9 providers afterward. Running old providers
 during this migration can leave the new counters or links incomplete.
 
 Record mutations use shared schema locks, record row locks and foreign keys.
@@ -418,6 +447,18 @@ app.UseAuthorization();
 app.MapCellBridgeLists();
 ```
 
+WebDemo maps the Lists routes when you supply `ConnectionStrings:lists`.
+Set each needed feature to `true` in the WebDemo configuration. They default
+to off. Environment variables use `__` in place of `:`.
+
+| WebDemo key | Optional capability |
+|---|---|
+| `Lists:EnableChangeFeed` | [Change feed](list-changes.md) |
+| `Lists:EnableRecordDiscussions` | [Record discussions](list-discussions.md) |
+| `Lists:EnableRecordBatchMutations` | Atomic updates and deletes |
+| `Lists:EnableSummaries` | Grouped summaries over matching records |
+| `Lists:EnableRollups` | Totals over related records |
+
 Registration requires `ActorResolver`. The host supplies `ResolveHostActor` to map
 validated identities to actors. Omit `IntegrationAuthenticationScheme` when no integration scheme exists.
 The named bearer scheme must authenticate the same actor and the request must
@@ -473,8 +514,13 @@ GRANT SELECT, INSERT, UPDATE ON OBJECT::cellbridge_lists.list_counters TO cellbr
 GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.list_grants TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.records TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.record_references TO cellbridge_lists_runtime;
-GRANT SELECT, INSERT, UPDATE ON OBJECT::cellbridge_lists.saved_views TO cellbridge_lists_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::cellbridge_lists.saved_views TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT ON OBJECT::cellbridge_lists.record_tombstones TO cellbridge_lists_runtime;
+GRANT SELECT, INSERT, DELETE ON OBJECT::cellbridge_lists.record_revisions TO cellbridge_lists_runtime;
+GRANT SELECT, INSERT, DELETE ON OBJECT::cellbridge_lists.deleted_records TO cellbridge_lists_runtime;
+GRANT SELECT, INSERT, DELETE ON OBJECT::cellbridge_lists.record_unique_values TO cellbridge_lists_runtime;
+GRANT SELECT, INSERT, UPDATE ON OBJECT::cellbridge_lists.record_discussions TO cellbridge_lists_runtime;
+GRANT SELECT, INSERT ON OBJECT::cellbridge_lists.record_discussion_messages TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT, DELETE ON OBJECT::cellbridge_lists.create_receipts TO cellbridge_lists_runtime;
 GRANT SELECT, INSERT ON OBJECT::cellbridge_lists.audit_events TO cellbridge_lists_runtime;
 GRANT EXECUTE ON OBJECT::cellbridge_lists.scalar_key TO cellbridge_lists_runtime;
@@ -502,9 +548,10 @@ builder.Services.AddSingleton<IListEngine>(engine);
 ```
 
 Migration and provisioning are explicit setup steps. Registration, health checks
-and requests never migrate schemas. Run `20261226000000_ReceiptExpiry` before
-starting the updated host. It indexes receipt expiry and canonical record IDs
-and updates the text key function. Existing record values stay unchanged.
+and requests never migrate schemas. Run migrations through
+`20261227120000_RecordDiscussions` before starting the updated host. Include
+the grants above for history, unique values, discussion threads and messages.
+List archive uses the existing lists table grants.
 
 SQL Server uses the indexed subject digest together with exact subject bytes.
 Built-in permission changes lock the workspace exclusively. Host-authorized
@@ -528,7 +575,8 @@ record's original values and revision. Text must contain valid Unicode and canno
 include U+0000, which PostgreSQL text/JSONB cannot store.
 
 Default bounds are 64 fields, 100 lists per workspace, 64 KiB record JSON,
-500 rows per page, 12 predicates, 32 views per list, 128 schema versions and
+500 rows per page, 12 predicates, four sort fields, 100 reference lookups per
+batch, 32 views per list, 128 schema versions and
 10,000 reserved security events. HTTP bodies are bounded at 128 KiB; SQL
 statement/lock timeouts default to 10 seconds. Lifetime record identities,
 logical workspace bytes and ordinary audit-event quotas are optional host
@@ -553,13 +601,15 @@ limiting. Direct engine consumers own their connection-pool and workload setting
 Custom engine and response implementations must honor cancellation. If custom
 work ignores it, the adapter waits for that work to finish after aborting the
 transport, keeping request-scoped dependencies alive until that work ends.
-Deleting records frees their value bytes, not lifetime identity capacity.
+Deleting a record moves its values into history and keeps its ID counted
+toward the lifetime quota.
 
 SQL Server counts UTF-8 bytes of compact JSON written by `System.Text.Json`.
 PostgreSQL counts UTF-8 bytes of its JSONB text representation.
 Logical accounting includes these value bytes and defined charges for retained schemas,
-views, receipts, tombstones and ordinary audit metadata. It is not a database
-physical-size estimate. Membership and grant removal releases their row charges,
+views, receipts, tombstones, record history, discussion threads and messages,
+deletion metadata and ordinary
+audit metadata. Membership and grant removal releases their row charges,
 including grants cascaded by membership removal. Retained audits keep their charges.
 Monitor tables, indexes, transaction logs and actual disk usage separately.
 Permission reductions use their separately bounded security-audit reserve rather
@@ -600,7 +650,7 @@ packages through its configured NuGet feed; keep its list setup and runtime
 credentials separate.
 
 The libraries remain experimental. Per-record sharing, field confidentiality,
-formulas, customer SQL, uniqueness, arbitrary-column relationships, attachments,
-bulk import, destructive migrations and full record restoration are not
-implemented. High-scale operation and live reporting-client compatibility are not
-established by local protocol tests.
+formulas, customer SQL, arbitrary-column relationships, inline attachments and
+destructive migrations are outside this scope. [Record restore](lists-history.md)
+requires a retained revision and validates it against the current schema.
+High-scale operation and live reporting-client compatibility remain unverified.

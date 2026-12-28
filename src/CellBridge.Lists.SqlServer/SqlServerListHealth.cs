@@ -48,9 +48,15 @@ internal sealed partial class EfListEngine
                         WHERE predicate.object_id=policy.object_id
                             AND target.schema_id=ns.schema_id AND policy.name=target.name+'_isolation'
                             AND target.name IN ('workspaces','memberships','lists','list_schemas','list_counters','list_grants',
-                                'records','record_tombstones','create_receipts','record_references','saved_views','audit_events'))
+                                'records','record_tombstones','create_receipts','record_references','saved_views','audit_events',
+                                'record_revisions','deleted_records','record_unique_values','record_discussions',
+                                'record_discussion_messages'))
                     AND (SELECT COUNT(*) FROM sys.security_predicates predicate WHERE predicate.object_id=policy.object_id)=3
               ) AS Policies,
+              (SELECT COUNT(*) FROM sys.indexes
+               WHERE object_id=OBJECT_ID('cellbridge_lists.record_unique_values')
+                 AND name='record_unique_values_by_field' AND is_unique=1 AND is_disabled=0 AND has_filter=0
+              ) AS UniqueValueIndexes,
               (
                 SELECT COUNT(*) FROM sys.triggers
                 WHERE object_id=OBJECT_ID('cellbridge_lists.immutable_workspace_authorization_anchor')
@@ -81,7 +87,8 @@ internal sealed partial class EfListEngine
             throw new ListException(ListFailure.Unavailable, $"Missing SQL Server Lists runtime permission: {check.Missing}.");
         if (check.Excess is not null)
             throw new ListException(ListFailure.Unavailable, $"Excess SQL Server Lists runtime permission: {check.Excess}.");
-        if (check.Versions != 1 || check.Policies != 12 || check.Triggers != 1) throw InvalidStored();
+        if (check.Versions != 1 || check.Policies != 17 || check.Triggers != 1 || check.UniqueValueIndexes != 1)
+            throw InvalidStored();
     }
 
     private sealed class ConfigurationCheck
@@ -91,6 +98,7 @@ internal sealed partial class EfListEngine
         public int IndexedColumns { get; init; }
         public int Safe { get; init; }
         public int Policies { get; init; }
+        public int UniqueValueIndexes { get; init; }
         public int Triggers { get; init; }
         public string? Missing { get; init; }
         public string? Excess { get; init; }
@@ -111,11 +119,16 @@ internal sealed partial class EfListEngine
         ("list_counters", ["SELECT", "INSERT", "UPDATE"]),
         ("list_grants", ["SELECT", "INSERT", "UPDATE", "DELETE"]),
         ("records", ["SELECT", "INSERT", "UPDATE", "DELETE"]),
-        ("saved_views", ["SELECT", "INSERT", "UPDATE"]),
+        ("saved_views", ["SELECT", "INSERT", "UPDATE", "DELETE"]),
         ("scalar_key", ["EXECUTE"]),
         ("uuid_key", ["EXECUTE"]),
         ("key_compare", ["EXECUTE"]),
         ("record_tombstones", ["SELECT", "INSERT"]),
+        ("record_revisions", ["SELECT", "INSERT", "DELETE"]),
+        ("deleted_records", ["SELECT", "INSERT", "DELETE"]),
+        ("record_unique_values", ["SELECT", "INSERT", "DELETE"]),
+        ("record_discussions", ["SELECT", "INSERT", "UPDATE"]),
+        ("record_discussion_messages", ["SELECT", "INSERT"]),
         ("create_receipts", ["SELECT", "INSERT", "DELETE"]),
         ("audit_events", ["SELECT", "INSERT"])
     ];

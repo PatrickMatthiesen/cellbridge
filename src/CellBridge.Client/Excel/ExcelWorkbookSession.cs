@@ -36,7 +36,7 @@ public sealed partial class ExcelWorkbookSession : IExcelDocumentSession
     /// <summary>Returns the revision of the current workbook snapshot.</summary>
     public string Revision => Capture().Revision;
 
-    /// <summary>Validates the current snapshot as a standard .xlsx package and returns its revision.</summary>
+    /// <summary>Validates the current snapshot as an .xlsx or .xlsm package and returns its revision.</summary>
     public string GetValidatedRevision() => Capture().Validate();
 
     public ExcelWorkbookSummary GetWorkbookSummary() => Capture().Summary();

@@ -14,6 +14,18 @@ public sealed class CellBridgeListsOptions
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public ListLimits Limits { get; set; } = new();
     public bool EnableOData { get; set; } = true;
+    /// <summary>Expose the authenticated per-list change feed. Defaults to off.</summary>
+    public bool EnableChangeFeed { get; set; }
+    /// <summary>Expose authenticated record discussion routes. Defaults to off.</summary>
+    public bool EnableRecordDiscussions { get; set; }
+    /// <summary>Expose the authenticated atomic patch and delete batch endpoint. Defaults to off.</summary>
+    public bool EnableRecordBatchMutations { get; set; }
+    /// <summary>Expose the authenticated complete-query summary endpoint. Defaults to off.</summary>
+    public bool EnableSummaries { get; set; }
+    /// <summary>Expose the authenticated related-record rollup endpoint. Defaults to off.</summary>
+    public bool EnableRollups { get; set; }
+    /// <summary>Opt in to authenticated forms for the registered list and form versions.</summary>
+    public ListForms? Forms { get; set; }
 }
 
 public sealed record ListQueryRequest(ListQuery Query, string? Cursor = null);

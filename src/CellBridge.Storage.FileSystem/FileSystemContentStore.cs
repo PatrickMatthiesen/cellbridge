@@ -105,11 +105,15 @@ public sealed class FileSystemContentStore : IContentStore, IContentVerification
             var destination = ObjectPath(handle.Key);
             if (OperatingSystem.IsWindows())
             {
-                published = MoveFileEx(temporary, destination, 8); // MOVEFILE_WRITE_THROUGH
+                const uint moveFileWriteThrough = 8;
+                const int errorFileExists = 80;
+                const int errorAlreadyExists = 183;
+                published = MoveFileEx(temporary, destination, moveFileWriteThrough);
                 if (!published)
                 {
                     var error = Marshal.GetLastWin32Error();
-                    if (!File.Exists(destination)) throw new IOException("Saving file content failed.", error);
+                    if (error is not (errorFileExists or errorAlreadyExists))
+                        throw new IOException("Saving file content failed.", Marshal.GetHRForLastWin32Error());
                 }
             }
             else
@@ -184,8 +188,10 @@ public sealed class FileSystemContentStore : IContentStore, IContentVerification
     private FileStream OpenObject(ContentHandle handle, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        // MoveFileEx can expose the published name while its handle still has DELETE access.
+        var share = OperatingSystem.IsWindows() ? FileShare.Read | FileShare.Delete : FileShare.Read;
         FileStream stream;
-        try { stream = new FileStream(ObjectPath(handle.Key), FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous); }
+        try { stream = new FileStream(ObjectPath(handle.Key), FileMode.Open, FileAccess.Read, share, 4096, FileOptions.Asynchronous); }
         catch (FileNotFoundException ex) { throw new StorageCorruptionException("Referenced content is missing.", ex); }
         try
         {

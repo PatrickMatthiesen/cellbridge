@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace CellBridge.Lists;
 
@@ -6,12 +7,20 @@ public sealed record ListActor(string Subject)
 {
     public ListActor(string subject, string? tenantId) : this(subject) => TenantId = tenantId;
     public string? TenantId { get; init; }
+    /// <summary>Optional presentation name supplied by the host for discussion messages.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DisplayName { get; init; }
 }
 
 [Flags]
 public enum ListAccess { None = 0, Read = 1, Write = 2, Design = 4 }
-public enum ListFieldType { Text, Boolean, Integer, Decimal, Date, Timestamp, Choice, Reference }
-public enum FilterOperator { Equal, NotEqual, GreaterThan, GreaterOrEqual, LessThan, LessOrEqual }
+public enum ListFieldType
+{
+    Text, Boolean, Integer, Decimal, Date, Timestamp, Choice, Reference,
+    MultipleChoice, Url, Money, Percentage, Duration, Location, Person, Group, Document, Note
+}
+public enum FilterOperator { Equal, NotEqual, GreaterThan, GreaterOrEqual, LessThan, LessOrEqual, Contains, StartsWith }
+public enum ListFilterMode { All, Any }
 public enum ListFailure { Validation, NotFound, Forbidden, Conflict, Limit, Unavailable, NotSupported }
 
 public sealed class ListException(ListFailure failure, string message) : Exception(message)
@@ -24,11 +33,20 @@ public sealed record FieldDisplay(bool Hidden = false, bool ReadOnly = false, st
     int Order = 0, IReadOnlyList<string>? Tags = null);
 public sealed record ListField(Guid Id, string Name, ListFieldType Type, bool Required = false,
     int MaxLength = 1024, IReadOnlyList<FieldChoice>? Choices = null, FieldDisplay? Display = null,
-    bool Protected = false, Guid? ReferenceListId = null, Guid? ReferenceDisplayFieldId = null);
+    bool Protected = false, Guid? ReferenceListId = null, Guid? ReferenceDisplayFieldId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MaxSelections = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CurrencyCode = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonNode? DefaultValue = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Unique = false);
 public sealed record ListTemplate(Guid Id, string Name, long Version, IReadOnlyList<ListField> Fields);
 public sealed record ListDefinition(Guid Id, Guid WorkspaceId, string Name, long SchemaVersion,
     IReadOnlyList<ListField> Fields, Guid? TemplateId = null, long? TemplateVersion = null,
-    string? NumberPrefix = null);
+    string? NumberPrefix = null)
+{
+    /// <summary>The archive/restore generation reported by engines that support list recovery.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long LifecycleVersion { get; init; }
+}
 public sealed record CreateListRequest(Guid Id, string Name, IReadOnlyList<ListField> Fields,
     Guid? TemplateId = null, long? TemplateVersion = null, string? NumberPrefix = null);
 public sealed record PublishSchemaRequest(long ExpectedVersion, string Name, IReadOnlyList<ListField> Fields);
@@ -40,18 +58,21 @@ public sealed record CreateRecordResult(Guid Id, long Revision, long Number, boo
 public sealed record FieldChange(Guid FieldId, JsonNode? Value = null, bool Remove = false);
 public sealed record UpdateRecordRequest(long ExpectedRevision, long SchemaVersion, IReadOnlyList<FieldChange> Changes);
 public sealed record RecordFilter(Guid FieldId, FilterOperator Operator, JsonNode? Value = null);
+public readonly record struct ListSort(Guid FieldId, bool Descending = false);
 public sealed record ListQuery(IReadOnlyList<RecordFilter>? Filters = null, Guid? SortFieldId = null,
-    bool Descending = false, Guid? AfterRecordId = null, int Limit = 100);
-public sealed record RecordPage(IReadOnlyList<ListRecord> Records, Guid? NextRecordId, long SchemaVersion);
-public sealed record SavedListView(Guid Id, Guid ListId, string Name, ListQuery Query,
-    IReadOnlyList<Guid> VisibleFields);
-public sealed record SaveViewRequest(Guid Id, string Name, ListQuery Query, IReadOnlyList<Guid> VisibleFields);
+    bool Descending = false, Guid? AfterRecordId = null, int Limit = 100,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ListFilterMode FilterMode = ListFilterMode.All,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ListSort>? SortFields = null);
+public sealed record RecordPage(IReadOnlyList<ListRecord> Records, Guid? NextRecordId, long SchemaVersion)
+{
+    [JsonIgnore]
+    public long LifecycleVersion { get; init; }
+}
 public sealed record MergeRequest(long SchemaVersion, JsonObject OriginalValues, IReadOnlyList<FieldChange> Changes);
 public sealed record FieldMerge(Guid FieldId, bool OriginalPresent, JsonNode? OriginalValue,
     bool CurrentPresent, JsonNode? CurrentValue, bool ProposedPresent, JsonNode? ProposedValue, bool Conflict);
 public sealed record MergePreview(long CurrentRevision, long SchemaVersion, IReadOnlyList<FieldChange> SuggestedChanges,
     IReadOnlyList<FieldMerge> Fields);
-public sealed record ReferenceLabel(Guid RecordId, long Number, JsonNode? Label);
 public sealed record AuditEvent(long Id, DateTimeOffset Utc, string Actor, string Action, Guid? ListId,
     Guid? RecordId, long? Revision, IReadOnlyList<Guid> FieldIds, string? TargetSubject = null);
 public sealed record ListDefinitionPage(IReadOnlyList<ListDefinition> Lists, string? Continuation);
@@ -67,6 +88,8 @@ public sealed class ListLimits
     public long? MaxWorkspaceBytes { get; init; }
     public int MaxPageSize { get; init; } = 500;
     public int MaxFilters { get; init; } = 12;
+    public int MaxSortFields { get; init; } = 4;
+    public int MaxReferenceResolutions { get; init; } = 100;
     public int MaxViewsPerList { get; init; } = 32;
     public int MaxSchemaVersions { get; init; } = 128;
     /// <summary>Optional ordinary audit-event quota. Null disables this quota.</summary>
@@ -84,6 +107,8 @@ public sealed class ListLimits
         if (MaxWorkspaceBytes is <= 0) throw new ArgumentOutOfRangeException(nameof(MaxWorkspaceBytes));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxPageSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxFilters);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxSortFields);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxReferenceResolutions);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxViewsPerList);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxSchemaVersions);
         if (MaxAuditEvents is <= 0) throw new ArgumentOutOfRangeException(nameof(MaxAuditEvents));
@@ -113,7 +138,11 @@ public interface IListEngine
     Task<MergePreview> PreviewMergeAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, MergeRequest request, CancellationToken ct = default);
     Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId, Guid listId, CancellationToken ct = default);
     Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId, SaveViewRequest request, CancellationToken ct = default);
+    Task DeleteViewAsync(ListActor actor, Guid workspaceId, Guid listId, Guid viewId, long expectedVersion,
+        ListViewScope scope = ListViewScope.Shared, CancellationToken ct = default);
     Task<ReferenceLabel> ResolveReferenceAsync(ListActor actor, Guid workspaceId, Guid listId, Guid recordId, Guid fieldId, CancellationToken ct = default);
+    Task<IReadOnlyList<ReferenceResolution>> ResolveReferencesAsync(ListActor actor, Guid workspaceId, Guid listId,
+        IReadOnlyList<ReferenceLookup> lookups, CancellationToken ct = default);
     Task SetMembershipAsync(ListActor actor, Guid workspaceId, string subject, bool member, bool canCreateLists, bool canManageGrants, CancellationToken ct = default);
     Task SetListGrantAsync(ListActor actor, Guid workspaceId, Guid listId, string subject, ListAccess access, CancellationToken ct = default);
     Task<IReadOnlyList<AuditEvent>> GetAuditAsync(ListActor actor, Guid workspaceId, int limit = 100, CancellationToken ct = default);

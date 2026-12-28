@@ -49,5 +49,7 @@ public static class ListMerge
     }
 
     private static bool Equal(ListField field, bool leftPresent, JsonNode? left, bool rightPresent, JsonNode? right) =>
-        leftPresent == rightPresent && Equals(ListValidation.Scalar(field, left), ListValidation.Scalar(field, right));
+        leftPresent == rightPresent && (ListValidation.IsStructured(field.Type)
+            ? JsonNode.DeepEquals(ListValidation.CanonicalStructuredValue(left), ListValidation.CanonicalStructuredValue(right))
+            : Equals(ListValidation.Scalar(field, left), ListValidation.Scalar(field, right)));
 }

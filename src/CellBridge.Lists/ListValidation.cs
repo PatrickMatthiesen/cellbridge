@@ -10,7 +10,7 @@ using System.Text.Json.Nodes;
 namespace CellBridge.Lists;
 
 /// <summary>Validation shared by all stores. Display metadata never controls write authorization.</summary>
-public static class ListValidation
+public static partial class ListValidation
 {
     public const int DecimalPrecision = 28;
     public const int DecimalScale = 12;
@@ -50,7 +50,7 @@ public static class ListValidation
             Require(field.Id != Guid.Empty && Enum.IsDefined(field.Type), "Field identity or type is invalid.");
             Text(field.Name, 200, "Field name");
             Require(field.MaxLength is > 0 and <= 65536, "Field maximum length must be between 1 and 65536.");
-            if (field.Type == ListFieldType.Choice)
+            if (field.Type is ListFieldType.Choice or ListFieldType.MultipleChoice)
             {
                 Require(field.Choices is { Count: > 0 and <= 256 }, "A choice field needs 1 to 256 choices.");
                 Require(field.Choices!.All(c => c is not null), "Choices cannot be null.");
@@ -58,6 +58,10 @@ public static class ListValidation
                 foreach (var choice in field.Choices!) { Text(choice.Id, 64, "Choice ID"); Text(choice.Label, 200, "Choice label"); }
             }
             else Require(field.Choices is null or { Count: 0 }, "Only choice fields may declare choices.");
+            ValidateTypedConstraints(field);
+            Require(!field.Unique || field.Type == ListFieldType.Text && field.MaxLength <= 256,
+                "Only text fields with a maximum length of 256 or fewer can require unique values.");
+            ValidateDefault(field);
             if (field.Type == ListFieldType.Reference)
                 Require(field.ReferenceListId is not null && field.ReferenceListId != Guid.Empty && field.ReferenceDisplayFieldId != Guid.Empty, "A reference field needs a nonempty target list ID.");
             else Require(field.ReferenceListId is null && field.ReferenceDisplayFieldId is null, "Only reference fields may declare a target.");
@@ -89,6 +93,8 @@ public static class ListValidation
             Require(fields.TryGetValue(old.Id, out var current), "Published fields cannot be removed.");
             Require(current!.Protected == old.Protected, "Field provenance cannot change.");
             Require(current.Type == old.Type && current.Required == old.Required && current.MaxLength == old.MaxLength &&
+                current.MaxSelections == old.MaxSelections && current.CurrencyCode == old.CurrencyCode &&
+                current.Unique == old.Unique &&
                 current.ReferenceListId == old.ReferenceListId && current.ReferenceDisplayFieldId == old.ReferenceDisplayFieldId &&
                 ChoiceIds(old).SequenceEqual(ChoiceIds(current), StringComparer.Ordinal), "Published field constraints cannot change.");
             if (old.Protected) Require(SameField(old, current), "Protected template fields cannot change.");
@@ -97,13 +103,51 @@ public static class ListValidation
         Require(next.Fields.Where(f => !oldIds.Contains(f.Id)).All(f => !f.Required && !f.Protected), "New fields must be optional workspace extensions.");
     }
 
+    private static void ValidateDefault(ListField field)
+    {
+        if (field.DefaultValue is null) return;
+        Require(field.Type is not (ListFieldType.Reference or ListFieldType.Document or ListFieldType.Note or
+            ListFieldType.Person or ListFieldType.Group), "This field type does not support a default.");
+        if (field.Type is ListFieldType.Choice or ListFieldType.MultipleChoice)
+            Require(field.Choices?.All(choice => choice is not null) != false, "Choices cannot be null.");
+        ValidateValue(field, field.DefaultValue);
+    }
+
+    internal static ListField CopyWithCanonicalDefault(ListField field)
+    {
+        if (field.DefaultValue is not { } value) return field;
+        ValidateDefault(field);
+        // Keep decimal spelling within JSONB's scale, including equivalent zero inputs.
+        var copy = IsStructured(field.Type) ? CanonicalStructuredValue(value)
+            : IsDecimal(field.Type) ? JsonNode.Parse(((decimal)Scalar(field, value)!)
+                .ToString("0.############", CultureInfo.InvariantCulture))
+            : value.DeepClone();
+        return field with { DefaultValue = copy };
+    }
+
+    internal static JsonObject PrepareCreateValues(ListDefinition definition, JsonObject values, ListLimits limits)
+    {
+        JsonObject? expanded = null;
+        foreach (var field in definition.Fields)
+        {
+            if (field.DefaultValue is not { } value) continue;
+            var key = field.Id.ToString("D");
+            if (values.ContainsKey(key)) continue;
+            expanded ??= (JsonObject)values.DeepClone();
+            expanded.Add(key, value.DeepClone());
+        }
+        var prepared = expanded ?? values;
+        ValidateValues(definition, prepared, limits);
+        return prepared;
+    }
+
     public static void ValidateValues(ListDefinition definition, JsonObject values, ListLimits limits)
     {
         ArgumentNullException.ThrowIfNull(values);
         using (var buffer = new CountingBuffer())
         using (var writer = new Utf8JsonWriter(buffer))
         {
-            values.WriteTo(writer);
+            WriteValue(writer, values);
             writer.Flush();
             Budget(writer.BytesCommitted <= limits.MaxRecordBytes, "Record exceeds the configured byte limit.");
         }
@@ -132,31 +176,103 @@ public static class ListValidation
         return result;
     }
 
+    public static void ValidateRecordBatch(ListRecordBatchRequest request, ListLimits limits)
+    {
+        Require(request.SchemaVersion > 0 && request.Operations is { Count: > 0 },
+            "A positive schema version and at least one operation are required.");
+        Budget(request.Operations.Count <= ListRecordBatchRequest.MaxOperations, "Too many record batch operations.");
+        var records = new HashSet<Guid>();
+        foreach (var operation in request.Operations)
+        {
+            Require(operation is not null && operation.RecordId != Guid.Empty && operation.ExpectedRevision > 0,
+                "A record ID and positive expected revision are required for every operation.");
+            Require(records.Add(operation.RecordId), "Each record ID may appear only once in a batch.");
+            if (operation.Operation == ListRecordBatchOperationKind.Delete)
+            {
+                Require(operation.Changes is null, "A delete cannot contain changes.");
+                continue;
+            }
+            Require(operation.Operation == ListRecordBatchOperationKind.Patch && operation.Changes is { Count: > 0 },
+                "A patch must contain at least one change.");
+            Budget(operation.Changes.Count <= limits.MaxFields, "Too many field changes.");
+
+            using var buffer = new CountingBuffer();
+            using var writer = new Utf8JsonWriter(buffer);
+            var fields = new HashSet<Guid>();
+            writer.WriteStartArray();
+            foreach (var change in operation.Changes)
+            {
+                Require(change is not null && change.FieldId != Guid.Empty && fields.Add(change.FieldId),
+                    "Each change must name a distinct field.");
+                Require(!change.Remove || change.Value is null, "Removal cannot also contain a value.");
+                if (change.Value is not null) WriteValue(writer, change.Value);
+                Budget(writer.BytesCommitted + writer.BytesPending <= limits.MaxRecordBytes,
+                    "Patch values exceed the configured byte limit.");
+            }
+            writer.WriteEndArray();
+            Budget(writer.BytesCommitted + writer.BytesPending <= limits.MaxRecordBytes,
+                "Patch values exceed the configured byte limit.");
+        }
+    }
+
     public static void ValidateQuery(ListDefinition definition, ListQuery query, ListLimits limits)
     {
         ArgumentNullException.ThrowIfNull(query);
         Budget(query.Limit > 0 && query.Limit <= limits.MaxPageSize, "Page size exceeds the configured bounds.");
         Budget((query.Filters?.Count ?? 0) <= limits.MaxFilters, "Filter count exceeds the configured limit.");
+        Budget((query.SortFields?.Count ?? 0) <= limits.MaxSortFields, "Sort field count exceeds the configured limit.");
+        Require(Enum.IsDefined(query.FilterMode), "Unknown filter mode.");
         var fields = definition.Fields.ToDictionary(f => f.Id);
         Require(query.AfterRecordId != Guid.Empty, "Page cursor must be a nonempty record ID.");
-        if (query.SortFieldId is { } sort) Require(fields.ContainsKey(sort), "Unknown sort field.");
-        foreach (var filter in query.Filters ?? [])
+        if (query.SortFieldId is { } sort) ValidateSort(sort);
+        if (query.SortFields is { } sorts)
         {
-            Require(filter is not null, "Filters cannot be null.");
-            Require(fields.TryGetValue(filter.FieldId, out var field), "Unknown filter field.");
-            Require(Enum.IsDefined(filter.Operator), "Unknown filter operator.");
-            if (filter.Value is null)
-                Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "Null only supports equality comparisons.");
-            else
+            Require(sorts.Count > 0 && query.SortFieldId is null && !query.Descending,
+                "Use either SortFields or the single-sort options.");
+            var seen = new HashSet<Guid>();
+            foreach (var column in sorts)
             {
-                ValidateValue(field! with { Required = false }, filter.Value);
-                if (field!.Type is ListFieldType.Boolean or ListFieldType.Choice or ListFieldType.Reference)
-                    Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "This field type only supports equality comparisons.");
+                ValidateSort(column.FieldId);
+                Require(seen.Add(column.FieldId), "Duplicate sort field.");
             }
+        }
+        foreach (var filter in query.Filters ?? [])
+            ValidateFilter(fields, filter);
+
+        void ValidateSort(Guid id)
+        {
+            Require(fields.TryGetValue(id, out var field), "Unknown sort field.");
+            Require(!IsStructured(field.Type), "This field type does not support sorting.");
         }
     }
 
-    /// <summary>Hashes ID, original schema version, sorted field keys, and canonical JSON scalars. Missing keys differ from null.</summary>
+    private static ListField ValidateFilter(IReadOnlyDictionary<Guid, ListField> fields, RecordFilter filter)
+    {
+        Require(filter is not null, "Filters cannot be null.");
+        Require(fields.TryGetValue(filter.FieldId, out var field), "Unknown filter field.");
+        Require(Enum.IsDefined(filter.Operator), "Unknown filter operator.");
+        if (filter.Value is null)
+            Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "Null only supports equality comparisons.");
+        else
+        {
+            Require(!IsStructured(field.Type), "This field type only supports null comparisons.");
+            ValidateValue(field with { Required = false, Unique = false }, filter.Value);
+            if (filter.Operator is FilterOperator.Contains or FilterOperator.StartsWith)
+            {
+                Require(field.Type == ListFieldType.Text, "Text search requires a text field.");
+                Budget(((string)Scalar(field, filter.Value)!).Length <= 4000, "Text search value exceeds the configured bounds.");
+            }
+            if (field.Type is ListFieldType.Boolean or ListFieldType.Choice or ListFieldType.Reference or
+                ListFieldType.Url or ListFieldType.Person or ListFieldType.Group or ListFieldType.Document or ListFieldType.Note)
+                Require(filter.Operator is FilterOperator.Equal or FilterOperator.NotEqual, "This field type only supports equality comparisons.");
+        }
+        return field;
+    }
+
+    internal static IReadOnlyList<ListSort> QuerySorts(ListQuery query) =>
+        query.SortFields ?? (query.SortFieldId is { } field ? [new(field, query.Descending)] : []);
+
+    /// <summary>Hashes ID, original schema version, sorted field keys, and canonical JSON values. Missing keys differ from null.</summary>
     public static string CreateDigest(CreateRecordRequest request)
     {
         Require(request.Id != Guid.Empty && request.SchemaVersion > 0 && request.Values is not null, "Invalid create identity or schema version.");
@@ -200,28 +316,31 @@ public static class ListValidation
             // a different JSON value. Use direct CLR getters for built-in primitives only.
             var valueType = scalar.GetType();
             if (valueType == StringValueType &&
-                field.Type is not (ListFieldType.Integer or ListFieldType.Decimal or ListFieldType.Boolean))
+                !IsInteger(field.Type) && !IsDecimal(field.Type) && field.Type != ListFieldType.Boolean)
             {
                 var text = scalar.GetValue<string>();
                 if (IsWellFormedText(text)) return text;
             }
             if (valueType == BooleanValueType && field.Type == ListFieldType.Boolean)
                 return scalar.GetValue<bool>();
-            switch (field.Type)
+            if (IsInteger(field.Type))
             {
-                case ListFieldType.Integer when valueType == Int32ValueType: return (long)scalar.GetValue<int>();
-                case ListFieldType.Integer when valueType == Int64ValueType: return scalar.GetValue<long>();
-                case ListFieldType.Decimal when valueType == Int32ValueType: return (decimal)scalar.GetValue<int>();
-                case ListFieldType.Decimal when valueType == Int64ValueType: return (decimal)scalar.GetValue<long>();
-                case ListFieldType.Decimal when valueType == DecimalValueType: return scalar.GetValue<decimal>();
+                if (valueType == Int32ValueType) return (long)scalar.GetValue<int>();
+                if (valueType == Int64ValueType) return scalar.GetValue<long>();
             }
-            if (field.Type is ListFieldType.Integer or ListFieldType.Decimal)
+            if (IsDecimal(field.Type))
+            {
+                if (valueType == Int32ValueType) return (decimal)scalar.GetValue<int>();
+                if (valueType == Int64ValueType) return (decimal)scalar.GetValue<long>();
+                if (valueType == DecimalValueType) return scalar.GetValue<decimal>();
+            }
+            if (IsInteger(field.Type) || IsDecimal(field.Type))
             {
                 Span<byte> token = stackalloc byte[32];
                 if (TryFormatNativeNumber(scalar, token, out var length))
                 {
                     var reader = ReadNumber(token[..length]);
-                    return field.Type == ListFieldType.Integer ? (object)reader.GetInt64() : reader.GetDecimal();
+                    return IsInteger(field.Type) ? (object)reader.GetInt64() : reader.GetDecimal();
                 }
             }
         }
@@ -229,8 +348,8 @@ public static class ListValidation
         var json = SerializedElement(value);
         return field.Type switch
         {
-            ListFieldType.Integer => json.GetInt64(),
-            ListFieldType.Decimal => json.GetDecimal(),
+            ListFieldType.Integer or ListFieldType.Duration => json.GetInt64(),
+            ListFieldType.Decimal or ListFieldType.Money or ListFieldType.Percentage => json.GetDecimal(),
             ListFieldType.Boolean => json.GetBoolean(),
             _ => json.GetString()
         };
@@ -274,8 +393,15 @@ public static class ListValidation
         // Keep the node's serializer settings, including any converter supplied at creation.
         var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(buffer))
-            value.WriteTo(writer);
+            WriteValue(writer, value);
         return JsonElement.Parse(buffer.WrittenSpan);
+    }
+
+    private static void WriteValue(Utf8JsonWriter writer, JsonNode value)
+    {
+        try { value.WriteTo(writer); }
+        catch (InvalidOperationException) { throw new ListException(ListFailure.Validation, "Invalid JSON record value."); }
+        catch (ArgumentException) { throw new ListException(ListFailure.Validation, "Invalid JSON record value."); }
     }
 
     internal static void Require([DoesNotReturnIf(false)] bool condition, string message)
@@ -308,11 +434,16 @@ public static class ListValidation
 
     private static IEnumerable<string> ChoiceIds(ListField field) => (field.Choices ?? []).Select(c => c.Id).Order(StringComparer.Ordinal);
     private static bool SameField(ListField left, ListField right) =>
-        JsonSerializer.Serialize(left) == JsonSerializer.Serialize(right);
+        JsonNode.DeepEquals(left.DefaultValue, right.DefaultValue) &&
+        JsonSerializer.Serialize(left with { DefaultValue = null }) == JsonSerializer.Serialize(right with { DefaultValue = null });
 
-    private static void ValidateValue(ListField field, JsonNode? value)
+    /// <summary>Validates an individual typed field value, including its nullability.</summary>
+    public static void ValidateValue(ListField field, JsonNode? value)
     {
+        ArgumentNullException.ThrowIfNull(field);
         if (value is null) { Require(!field.Required, "A required field cannot be null."); return; }
+        if (IsStructured(field.Type))
+            Require(value is JsonArray or JsonObject, "A multiple choice or location value must be structured JSON.");
         string? text = null;
         try
         {
@@ -337,19 +468,20 @@ public static class ListValidation
                 return;
             }
         }
-        var json = text is null ? SerializedElement(value) : default;
-        if (json.ValueKind == JsonValueKind.String) text = json.GetString();
+        var json = text is null ? ValueElement(value) : default;
+        if (json.ValueKind == JsonValueKind.String) text = ReadText(json);
         var valid = field.Type switch
         {
-            ListFieldType.Text => text is not null && text.Length <= field.MaxLength && IsWellFormedText(text),
+            ListFieldType.Text => text is not null && text.Length <= field.MaxLength && IsWellFormedText(text) &&
+                (!field.Unique || !string.IsNullOrWhiteSpace(text) && !text.Any(c => char.IsControl(c) || c is '\u2028' or '\u2029')),
             ListFieldType.Boolean => json.ValueKind is JsonValueKind.True or JsonValueKind.False,
             ListFieldType.Integer => json.ValueKind == JsonValueKind.Number && json.TryGetInt64(out _),
             ListFieldType.Decimal => json.ValueKind == JsonValueKind.Number && ValidDecimal(json.GetRawText()),
             ListFieldType.Date => text is not null && DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _),
             ListFieldType.Timestamp => text is not null && DateTimeOffset.TryParseExact(text, ["yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var timestamp) && text == timestamp.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", CultureInfo.InvariantCulture),
             ListFieldType.Choice => text is not null && field.Choices?.Any(c => c.Id == text) == true,
-            ListFieldType.Reference => text is not null && Guid.TryParseExact(text, "D", out var id) && id != Guid.Empty && text == id.ToString("D"),
-            _ => false
+            ListFieldType.Reference or ListFieldType.Document or ListFieldType.Note => TryCanonicalResourceId(text, out _),
+            _ => ValidTypedValue(field, json, text)
         };
         Require(valid, "Field value does not match its declared type or bounds.");
     }
@@ -384,7 +516,7 @@ public static class ListValidation
             if (property.Value is null) { writer.WriteNullValue(); continue; }
             if (property.Value.GetType() == StringValueType) { writer.WriteStringValue(property.Value.GetValue<string>()); continue; }
             if (property.Value.GetType() == BooleanValueType) { writer.WriteBooleanValue(property.Value.GetValue<bool>()); continue; }
-            var value = SerializedElement(property.Value);
+            var value = ValueElement(property.Value);
             switch (value.ValueKind)
             {
                 case JsonValueKind.String: writer.WriteStringValue(value.GetString()); break;
@@ -394,7 +526,11 @@ public static class ListValidation
                     Require(value.TryGetInt64(out _) || ValidDecimal(value.GetRawText()), "Invalid numeric digest value.");
                     Require(value.TryGetDecimal(out var number), "Invalid numeric digest value.");
                     writer.WriteRawValue(number.ToString("G29", CultureInfo.InvariantCulture)); break;
-                default: throw new ListException(ListFailure.Validation, "Only scalar record values are supported.");
+                case JsonValueKind.Array:
+                case JsonValueKind.Object:
+                    CanonicalStructuredValue(value).WriteTo(writer);
+                    break;
+                default: throw new ListException(ListFailure.Validation, "Invalid record value.");
             }
         }
         writer.WriteEndObject();

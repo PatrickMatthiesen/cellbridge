@@ -61,6 +61,8 @@ webdemo.WithEnvironment("Authentication__ApplicationName", builder.AddParameter(
 // Optional Entra configuration stays in operator settings or environment, not source.
 if (!isTesting)
 {
+    if (builder.Configuration["Parameters:EnablePasswordLogin"] is { Length: > 0 } passwordLogin)
+        webdemo.WithEnvironment("Authentication__EnablePasswordLogin", passwordLogin);
     foreach (var setting in new[] { "Enabled", "TenantId", "ClientId", "DiscoverAccountTypes" })
         if (builder.Configuration["Parameters:Entra:" + setting] is { Length: > 0 } value)
             webdemo.WithEnvironment("Authentication__Entra__" + setting, value);
@@ -84,6 +86,7 @@ webdemo.WithEnvironment("Protocol__CaptureDirectory", builder.Configuration["Par
 if (builder.Configuration["Parameters:MaxCaptureBytes"] is { Length: > 0 } captureBytes)
     webdemo.WithEnvironment("Protocol__MaxCaptureBytes", captureBytes);
 webdemo.WithEnvironment("Protocol__EnableOfficeRealTime", builder.Configuration["Parameters:EnableOfficeRealTime"] ?? "true");
+webdemo.WithEnvironment("Protocol__EnableOneNoteDiscovery", builder.Configuration["Parameters:EnableOneNoteDiscovery"] ?? "false");
 webdemo.WithEnvironment("Protocol__ConcealUnauthorizedDownloads", builder.Configuration["Parameters:ConcealUnauthorizedDownloads"] ?? "true");
 if (builder.Configuration["Parameters:DocumentLibraryId"] is { Length: > 0 } libraryId)
     webdemo.WithEnvironment("Protocol__DocumentLibraryId", libraryId);

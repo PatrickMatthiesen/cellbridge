@@ -76,13 +76,13 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
                         equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
                     join grant in GrantsFor(db, actor.Subject).AsNoTracking()
                         on new { list.WorkspaceId, list.ListId } equals new { grant.WorkspaceId, grant.ListId }
-                    where list.WorkspaceId == workspaceId && grant.Access != 0 &&
+                    where list.WorkspaceId == workspaceId && list.ArchivedUtc == null && grant.Access != 0 &&
                           (!after.HasValue || ListDbContext.UuidKey(list.ListId).CompareTo(ListDbContext.UuidKey(after.Value)) > 0)
                     orderby ListDbContext.UuidKey(list.ListId)
-                    select new { list.ListId, schema.Definition })
+                    select new { list.ListId, list.LifecycleVersion, schema.Definition })
                     .Take(candidateLimit + 1).ToListAsync(ct);
                 var rows = data.Select(row => (row.ListId,
-                    ListJson.Deserialize<ListDefinition>(row.Definition))).ToList();
+                    ListJson.Deserialize<ListDefinition>(row.Definition) with { LifecycleVersion = row.LifecycleVersion })).ToList();
                 return Page(rows, candidateLimit, actor, workspaceId);
             }, ct);
         }
@@ -126,28 +126,8 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
         var scanned = candidates.Take(candidateLimit).ToArray();
         IReadOnlySet<Guid> allowed;
         if (queryDecision.Scope == ListQueryAuthorizationScope.All) allowed = scanned.ToHashSet();
-        else
-        {
-            var requests = scanned.Select(id => new ListAuthorizationRequest(authorization.Anchor.Domain!, actor.Subject,
-                authorization.Anchor.Scope, workspaceId, id, ListAuthorizationAction.Read)).ToArray();
-            IReadOnlyList<ListAuthorizationDecision> decisions;
-            var callStartedUtc = DateTimeOffset.UtcNow;
-            try
-            {
-                decisions = _authorizationProvider is IListBatchAuthorizationProvider batch
-                    ? await batch.AuthorizeBatchAsync(requests, ct)
-                    : await AuthorizeSeparatelyAsync(_authorizationProvider, requests, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { throw AuthorizationUnavailable(); }
-            if (decisions is null || decisions.Count != requests.Length) throw AuthorizationUnavailable();
-            var now = DateTimeOffset.UtcNow;
-            for (var i = 0; i < decisions.Count; i++)
-                ListAuthorizationValidation.ValidateDecision(decisions[i], callStartedUtc, now);
-            allowed = scanned.Where((_, index) => decisions[index].Allowed).ToHashSet();
-            authorization = new OperationAuthorization(authorization!.Anchor,
-                authorization.Decisions.Concat(requests.Zip(decisions)).ToArray());
-        }
+        else (allowed, authorization) = await AuthorizeCandidatesAsync(actor, workspaceId, scanned,
+            ListAuthorizationAction.Read, authorization!, ct);
 
         var definitions = await ReadAuthorizedDefinitionsAsync(actor.Subject, workspaceId, allowed, authorization!, ct);
         var next = candidates.Count > candidateLimit && scanned.Length != 0
@@ -167,7 +147,7 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
     }
 
     private Task<IReadOnlyList<Guid>> ReadCandidateIdsAsync(string subject, Guid workspaceId, Guid? after, int limit,
-        OperationAuthorization authorization, CancellationToken ct) =>
+        OperationAuthorization authorization, CancellationToken ct, bool archived = false) =>
         MapStoreFailuresAsync<IReadOnlyList<Guid>>(async () =>
         {
             await using var session = await OpenOperationSessionAsync(workspaceId, ct);
@@ -178,14 +158,18 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
             authorization.ValidateFreshness();
             await RequireAnchorAsync(db, workspaceId, authorization, true, ct);
             await AuthorizeMemberAsync(db, workspaceId, subject, ct, authorization);
-            var result = await db.Lists.AsNoTracking()
-                .Where(row => row.WorkspaceId == workspaceId &&
-                              (!after.HasValue || ListDbContext.UuidKey(row.ListId).CompareTo(ListDbContext.UuidKey(after.Value)) > 0))
-                .OrderBy(row => ListDbContext.UuidKey(row.ListId)).Select(row => row.ListId).Take(limit).ToListAsync(ct);
+            var result = await ListCandidates(db, workspaceId, after, archived)
+                .Select(row => row.ListId).Take(limit).ToListAsync(ct);
             authorization.ValidateFreshness();
             await session.CommitAsync(ct);
             return result;
         }, ct);
+
+    private static IOrderedQueryable<ListRow> ListCandidates(ListDbContext db, Guid workspaceId,
+        Guid? after, bool archived) => db.Lists.AsNoTracking()
+        .Where(row => row.WorkspaceId == workspaceId && (row.ArchivedUtc != null) == archived &&
+                      (!after.HasValue || ListDbContext.UuidKey(row.ListId).CompareTo(ListDbContext.UuidKey(after.Value)) > 0))
+        .OrderBy(row => ListDbContext.UuidKey(row.ListId));
 
     private Task<IReadOnlyList<ListDefinition>> ReadAuthorizedDefinitionsAsync(string subject, Guid workspaceId,
         IReadOnlySet<Guid> allowed, OperationAuthorization authorization, CancellationToken ct) =>
@@ -197,10 +181,11 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
                 join schema in db.ListSchemas.AsNoTracking()
                     on new { list.WorkspaceId, list.ListId, list.SchemaVersion }
                     equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
-                where list.WorkspaceId == workspaceId && allowed.Contains(list.ListId)
+                where list.WorkspaceId == workspaceId && list.ArchivedUtc == null && allowed.Contains(list.ListId)
                 orderby ListDbContext.UuidKey(list.ListId)
-                select schema.Definition).ToListAsync(ct);
-            return definitions.Select(ListJson.Deserialize<ListDefinition>).ToArray();
+                select new { list.LifecycleVersion, schema.Definition }).ToListAsync(ct);
+            return definitions.Select(row => ListJson.Deserialize<ListDefinition>(row.Definition) with
+                { LifecycleVersion = row.LifecycleVersion }).ToArray();
         }, ct);
 
     public async Task<ListDefinition> CreateListAsync(ListActor actor, Guid workspaceId,
@@ -209,7 +194,7 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
         ValidateActor(actor);
         ArgumentNullException.ThrowIfNull(request);
         if (request.Fields is null || request.Fields.Any(field => field is null)) throw Validation("Fields are required and cannot contain null.");
-        request = request with { Fields = request.Fields.ToArray() };
+        request = request with { Fields = request.Fields.Select(ListValidation.CopyWithCanonicalDefault).ToArray() };
         if (request.Id == Guid.Empty) throw Validation("A list ID is required.");
         var requirements = new List<(Guid?, ListAuthorizationAction)> { (null, ListAuthorizationAction.CreateList) };
         requirements.AddRange(request.Fields.Where(x => x.Type == ListFieldType.Reference)
@@ -282,6 +267,7 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
             var persisted = ListJson.Deserialize<ListDefinition>(schema.Definition);
             ListValidation.ValidateDefinition(persisted, _limits);
             if (list.WorkspaceId != workspaceId || list.ListId != request.Id || list.SchemaVersion != 1 ||
+                list.LifecycleVersion != 1 || list.ArchivedUtc is not null ||
                 persisted.Id != request.Id || persisted.WorkspaceId != workspaceId || persisted.SchemaVersion != 1 ||
                 !StringComparer.Ordinal.Equals(persisted.Name, list.Name) || persisted.TemplateId != definition.TemplateId ||
                 persisted.TemplateVersion != definition.TemplateVersion || persisted.TemplateId != list.TemplateId ||
@@ -298,9 +284,10 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
             await AuditAsync(db, connection, transaction, workspaceId, actor.Subject, "list.create", request.Id, null, 1,
                 definition.Fields.Select(x => x.Id), false, ct);
             await ReloadPublicationAsync(db, ct, list, schema);
-            if (schema.Definition != json || list.Name != definition.Name || list.SchemaVersion != definition.SchemaVersion)
+            if (schema.Definition != json || list.Name != definition.Name || list.SchemaVersion != definition.SchemaVersion ||
+                list.LifecycleVersion != 1 || list.ArchivedUtc is not null)
                 throw InvalidPublication();
-            return definition;
+            return definition with { LifecycleVersion = list.LifecycleVersion };
         }, ct, mutation: true);
     }
 
@@ -323,7 +310,7 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
         ValidateActor(actor);
         ArgumentNullException.ThrowIfNull(request);
         if (request.Fields is null || request.Fields.Any(field => field is null)) throw Validation("Fields are required and cannot contain null.");
-        request = request with { Fields = request.Fields.ToArray() };
+        request = request with { Fields = request.Fields.Select(ListValidation.CopyWithCanonicalDefault).ToArray() };
         var sourceRequirements = new (Guid?, ListAuthorizationAction)[] { (listId, ListAuthorizationAction.Design) };
         var authorization = await AuthorizeOperationAsync(actor, workspaceId, sourceRequirements, ct);
         if (_authorizationProvider is not null)
@@ -365,7 +352,8 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
                 SchemaVersion = next.SchemaVersion, Definition = json };
             db.ListSchemas.Add(schema);
             var list = await db.Lists.SingleAsync(
-                row => row.WorkspaceId == workspaceId && row.ListId == listId, ct);
+                row => row.WorkspaceId == workspaceId && row.ListId == listId && row.ArchivedUtc == null, ct);
+            var lifecycleVersion = list.LifecycleVersion;
             list.Name = next.Name;
             list.SchemaVersion = next.SchemaVersion;
             await SaveRequiredAsync(db, ct);
@@ -382,68 +370,10 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
             next = persisted;
             await AuditAsync(db, connection, transaction, workspaceId, actor.Subject, "schema.publish", listId, null,
                 next.SchemaVersion, next.Fields.Select(x => x.Id), false, ct);
-            await ReloadPublicationAsync(db, ct, schema);
-            if (schema.Definition != json) throw InvalidPublication();
-            return next;
-        }, ct, mutation: true);
-    }
-
-    public async Task<IReadOnlyList<SavedListView>> GetViewsAsync(ListActor actor, Guid workspaceId,
-        Guid listId, CancellationToken ct = default) => await ReadAsync(actor, workspaceId, async (db, connection, transaction, member, authorization) =>
-    {
-        await RequireAccessAsync(db, workspaceId, listId, actor.Subject, ListAccess.Read, ct, authorization);
-        var definitions = await db.SavedViews.AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId && row.ListId == listId)
-            .OrderBy(row => ListDbContext.UuidKey(row.ViewId)).Select(row => row.Definition).ToListAsync(ct);
-        return definitions.Select(ListJson.Deserialize<SavedListView>).ToArray();
-    }, [(listId, ListAuthorizationAction.Read)], ct);
-
-    public async Task<SavedListView> SaveViewAsync(ListActor actor, Guid workspaceId, Guid listId,
-        SaveViewRequest request, CancellationToken ct = default)
-    {
-        ValidateActor(actor);
-        ArgumentNullException.ThrowIfNull(request);
-        if (request.VisibleFields is null) throw Validation("Visible fields are required.");
-        request = request with { VisibleFields = request.VisibleFields.ToArray() };
-        var authorization = await AuthorizeOperationAsync(actor, workspaceId,
-            [(listId, ListAuthorizationAction.Design)], ct);
-        return await InTransactionAsync(workspaceId, false, authorization, async (db, connection, transaction) =>
-        {
-            await AuthorizeMemberAsync(db, workspaceId, actor.Subject, ct, authorization);
-            await RequireAccessAsync(db, workspaceId, listId, actor.Subject, ListAccess.Design, ct, authorization);
-            var definition = await GetDefinitionAsync(db, connection, transaction, workspaceId, listId, true, ct);
-            ListValidation.ValidateQuery(definition, request.Query, _limits);
-            if (request.Id == Guid.Empty || string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 200 ||
-                !ListValidation.IsWellFormedText(request.Name))
-                throw Validation("A view ID and valid name are required.");
-            if (request.VisibleFields.Distinct().Count() != request.VisibleFields.Count ||
-                request.VisibleFields.Any(id => definition.Fields.All(x => x.Id != id)))
-                throw Validation("A view contains an unknown or duplicate field.");
-            await _locks.QuotaAsync(db, workspaceId, ct);
-            var count = await db.SavedViews.LongCountAsync(row => row.WorkspaceId == workspaceId &&
-                row.ListId == listId && row.ViewId != request.Id, ct);
-            var existing = await db.SavedViews.SingleOrDefaultAsync(row => row.WorkspaceId == workspaceId &&
-                row.ListId == listId && row.ViewId == request.Id, ct);
-            if (existing is null && count >= _limits.MaxViewsPerList) throw Limit("The saved view limit has been reached.");
-            var view = new SavedListView(request.Id, listId, request.Name, ListJson.NormalizeQuery(request.Query), request.VisibleFields);
-            var json = ListJson.Serialize(view);
-            long? previousBytes = existing is null ? null : await CanonicalJsonBytesAsync(db, existing.Definition, ct);
-            var row = existing ?? new SavedViewRow { WorkspaceId = workspaceId, ListId = listId, ViewId = request.Id };
-            row.Definition = json;
-            if (existing is null) db.SavedViews.Add(row);
-            await SaveRequiredAsync(db, ct);
-            await ReloadPublicationAsync(db, ct, row);
-            var persisted = ListJson.Deserialize<SavedListView>(row.Definition);
-            ValidateView(definition, persisted);
-            if (persisted.Id != request.Id || persisted.ListId != listId) throw InvalidPublication();
-            await ReserveStorageAsync(db, workspaceId,
-                await CanonicalJsonBytesAsync(db, row.Definition, ct) - (previousBytes ?? -64), ct);
-            json = row.Definition;
-            await AuditAsync(db, connection, transaction, workspaceId, actor.Subject, "view.save", listId, null, null,
-                persisted.VisibleFields, false, ct);
-            await ReloadPublicationAsync(db, ct, row);
-            if (row.Definition != json) throw InvalidPublication();
-            return persisted;
+            await ReloadPublicationAsync(db, ct, list, schema);
+            if (schema.Definition != json || list.ArchivedUtc is not null || list.LifecycleVersion != lifecycleVersion)
+                throw InvalidPublication();
+            return next with { LifecycleVersion = lifecycleVersion };
         }, ct, mutation: true);
     }
 
@@ -510,15 +440,20 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
         Guid workspaceId, Guid listId, string subject, ListAccess required, CancellationToken ct,
         OperationAuthorization? authorization)
     {
+        // Call after workspace admission and keep the authorization lock until
+        // the protected data has been read or written.
+        var active = db.Lists.Where(row => row.WorkspaceId == workspaceId && row.ListId == listId &&
+                                          row.ArchivedUtc == null);
         if (authorization is not null)
         {
-            if (!authorization.Allows(listId, required)) throw NotFound();
+            if (!authorization.Allows(listId, required) || !await active.AnyAsync(ct)) throw NotFound();
             return;
         }
-        var access = await GrantsFor(db, subject).AsNoTracking()
-            .Where(row => row.WorkspaceId == workspaceId && row.ListId == listId)
-            .Select(row => (int?)row.Access).SingleOrDefaultAsync(ct);
-        if (access is null || ((ListAccess)access.Value & required) != required) throw NotFound();
+        if (!await (from list in active
+            join grant in GrantsFor(db, subject) on new { list.WorkspaceId, list.ListId }
+                equals new { grant.WorkspaceId, grant.ListId }
+            where (grant.Access & (int)required) == (int)required
+            select grant).AnyAsync(ct)) throw NotFound();
     }
 
     private async Task<ListDefinition> GetDefinitionAsync(ListDbContext db,
@@ -531,7 +466,7 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
             join schema in db.ListSchemas.AsNoTracking()
                 on new { list.WorkspaceId, list.ListId, list.SchemaVersion }
                 equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
-            where list.WorkspaceId == workspaceId && list.ListId == listId
+            where list.WorkspaceId == workspaceId && list.ListId == listId && list.ArchivedUtc == null
             select schema.Definition).SingleOrDefaultAsync(ct);
         return json is null ? throw NotFound() : ListJson.Deserialize<ListDefinition>(json);
     }
@@ -572,7 +507,7 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
                     equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
                 join grant in GrantsFor(db, subject).AsNoTracking()
                     on new { list.WorkspaceId, list.ListId } equals new { grant.WorkspaceId, grant.ListId }
-                where list.WorkspaceId == workspaceId && targetIds.Contains(list.ListId) &&
+                where list.WorkspaceId == workspaceId && list.ArchivedUtc == null && targetIds.Contains(list.ListId) &&
                       (grant.Access & (int)ListAccess.Read) != 0
                 select new { list.ListId, schema.Definition }).ToDictionaryAsync(row => row.ListId,
                 row => row.Definition, ct)
@@ -580,7 +515,7 @@ internal sealed partial class EfListEngine : IListEngine, IPagedListEngine
                 join schema in db.ListSchemas.AsNoTracking()
                     on new { list.WorkspaceId, list.ListId, list.SchemaVersion }
                     equals new { schema.WorkspaceId, schema.ListId, schema.SchemaVersion }
-                where list.WorkspaceId == workspaceId && targetIds.Contains(list.ListId)
+                where list.WorkspaceId == workspaceId && list.ArchivedUtc == null && targetIds.Contains(list.ListId)
                 select new { list.ListId, schema.Definition }).ToDictionaryAsync(row => row.ListId,
                 row => row.Definition, ct);
 

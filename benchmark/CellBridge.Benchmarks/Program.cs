@@ -4,6 +4,12 @@ using CellBridge.TestInfrastructure;
 if (args.Length > 0 && args[0] == "--load-test")
     return await CellBridgeLoadTests.RunAsync(args[1..]);
 
+if (args is ["--change-feed"])
+{
+    await ChangeFeedDiagnostics.RunAsync();
+    return 0;
+}
+
 var inspect = args.Any(argument => argument is "--list" or "--help" or "-h");
 if (inspect) return RunBenchmarks(args);
 

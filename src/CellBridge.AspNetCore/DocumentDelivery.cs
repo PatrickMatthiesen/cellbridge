@@ -1,3 +1,4 @@
+using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Extensions;
@@ -13,7 +14,9 @@ internal static class DocumentDelivery
     {
         context.Response.Headers.CacheControl = "private, no-store";
         Selection? selection = null;
-        byte[] prefix = [];
+        ReadOnlyMemory<byte> prefix = default;
+        DocumentPackage? notebook = null;
+        int? exportError = null;
         DocumentDownload? download;
         try
         {
@@ -32,11 +35,12 @@ internal static class DocumentDelivery
         {
             context.RequestAborted.ThrowIfCancellationRequested();
             if (selection is null) return Results.NotFound();
+            if (exportError is { } status) return Results.StatusCode(status);
             selection.Apply(context);
             if (download is not null && prefix.Length != 0)
             {
                 await context.Response.Body.WriteAsync(prefix, context.RequestAborted);
-                if (context.Response.ContentLength > prefix.Length)
+                if (notebook is null && context.Response.ContentLength > prefix.Length)
                     await StreamCopyOperation.CopyToAsync(download.Content, context.Response.Body,
                         context.Response.ContentLength - prefix.Length, context.RequestAborted);
             }
@@ -47,11 +51,44 @@ internal static class DocumentDelivery
         // before sending either the selected headers or any bytes to the client.
         async ValueTask PrepareTransferAsync(Stream content, CancellationToken ct)
         {
+            if (notebook is not null)
+            {
+                var store = await OneNoteOnlinePackage.ReadAsync(content, notebook.HostFileExtension!, service.Provider.Limits, ct);
+                if (store.PendingCells.Count != 0)
+                {
+                    exportError = StatusCodes.Status409Conflict;
+                    return;
+                }
+                byte[] exported;
+                try
+                {
+                    // Keep a single byte representation for all ranges of this immutable revision.
+                    var seed = new Guid(Convert.FromHexString(notebook.ContentSha256!.AsSpan(0, 32)));
+                    exported = OneNoteStandaloneWriter.Write(store, seed);
+                }
+                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+                {
+                    exportError = StatusCodes.Status422UnprocessableEntity;
+                    return;
+                }
+                ct.ThrowIfCancellationRequested();
+                StorageLimits.Check("standalone OneNote bytes", exported.Length, service.Provider.Limits.MaxDocumentBytes);
+                selection = Select(context.Request, selection!.Path, selection.Tag, selection.Modified, exported.Length);
+                if (!HttpMethods.IsGet(context.Request.Method)) return;
+                if (selection.Status == StatusCodes.Status200OK) prefix = exported;
+                if (selection.Status == StatusCodes.Status206PartialContent)
+                {
+                    var range = selection.Range!;
+                    prefix = exported.AsMemory((int)range.From!.Value, (int)(range.To!.Value - range.From.Value + 1));
+                }
+                return;
+            }
             var start = selection!.Range?.From ?? 0;
             var length = selection.Range?.To is { } end ? end - start + 1 : selection.Length;
             content.Position = start;
-            prefix = GC.AllocateUninitializedArray<byte>((int)Math.Min(length, 64 * 1024));
-            await content.ReadExactlyAsync(prefix, ct);
+            var buffer = GC.AllocateUninitializedArray<byte>((int)Math.Min(length, 64 * 1024));
+            await content.ReadExactlyAsync(buffer, ct);
+            prefix = buffer;
         }
 
         bool ShouldOpen(DocumentHead head, DocumentPackage package, DateTime modifiedUtc)
@@ -63,6 +100,13 @@ internal static class DocumentDelivery
                 : head.Etag;
             var modified = new DateTimeOffset(modifiedUtc.Ticks - modifiedUtc.Ticks % TimeSpan.TicksPerSecond, TimeSpan.Zero);
             selection = Select(context.Request, revision.HasValue ? null : head.Path, new(tag), modified, package.Length);
+            if (package.IsOneNoteOnline)
+            {
+                // Conditions depend on the selected revision. Range and length
+                // depend on the standalone file, including for HEAD.
+                notebook = package;
+                return selection.Status is not (StatusCodes.Status304NotModified or StatusCodes.Status412PreconditionFailed);
+            }
             return HttpMethods.IsGet(context.Request.Method) &&
                 selection.Status is StatusCodes.Status200OK or StatusCodes.Status206PartialContent;
         }
@@ -134,13 +178,7 @@ internal static class DocumentDelivery
     {
         // Only Office formats are returned with their native media types. Arbitrary
         // imported or renamed content must not execute in the application's origin.
-        var type = Path.GetExtension(path).ToLowerInvariant() switch
-        {
-            ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            _ => null,
-        };
+        var type = OfficeDocumentFormat.ForPath(path)?.MediaType;
         context.Response.ContentType = type ?? "application/octet-stream";
         if (type is null || context.Request.Query["download"] == "true")
             context.Response.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("attachment")

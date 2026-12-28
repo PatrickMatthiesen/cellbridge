@@ -16,7 +16,7 @@ using Microsoft.Extensions.Logging;
 
 namespace CellBridge.Lists.AspNetCore;
 
-public static class CellBridgeListsExtensions
+public static partial class CellBridgeListsExtensions
 {
     public static IServiceCollection AddCellBridgeLists(this IServiceCollection services, Action<CellBridgeListsOptions> configure)
     {
@@ -67,6 +67,15 @@ public static class CellBridgeListsExtensions
             await s.Engine.DeleteRecordAsync(s.Actor, s.Workspace, s.List, s.Record, revision, s.Ct);
             return Results.NoContent();
         });
+        MapRecordHistory(group);
+        MapRecordDiscussions(group);
+        Map(group, "POST", "/{listId:guid}/records/batch-mutations", ApplyRecordBatchAsync);
+        Map(group, "GET", "/{listId:guid}/changes", ReadListChangesAsync);
+        MapListArchive(group);
+        MapResourceLinks(group);
+        MapListSummaries(group);
+        MapListRollups(group);
+        MapListForms(group, endpoints.ServiceProvider.GetService<CellBridgeListsOptions>()?.Forms);
         Map(group, "POST", "/{listId:guid}/records/query", async s =>
         {
             var body = await s.Read<ListQueryRequest>();
@@ -84,7 +93,22 @@ public static class CellBridgeListsExtensions
             if (body.Query is null || body.Query.AfterRecordId is not null) throw HttpState.Invalid();
             return Results.Json(await s.Engine.SaveViewAsync(s.Actor, s.Workspace, s.List, body, s.Ct), HttpState.Json);
         });
+        Map(group, "DELETE", "/{listId:guid}/views/{viewId:guid}", async s =>
+        {
+            s.CheckQuery("expectedVersion", "scope");
+            if (!long.TryParse(s.SingleQuery("expectedVersion"), out var version) || version < 1) throw HttpState.Invalid();
+            var scope = ListViewScope.Shared;
+            if (s.SingleQuery("scope") is { } raw &&
+                (!Enum.TryParse(raw, ignoreCase: true, out scope) || !Enum.IsDefined(scope))) throw HttpState.Invalid();
+            await s.Engine.DeleteViewAsync(s.Actor, s.Workspace, s.List, s.Route("viewId"), version, scope, s.Ct);
+            return Results.NoContent();
+        });
         Map(group, "GET", "/{listId:guid}/records/{recordId:guid}/references/{fieldId:guid}", async s => Results.Json(await s.Engine.ResolveReferenceAsync(s.Actor, s.Workspace, s.List, s.Record, s.Route("fieldId"), s.Ct), HttpState.Json));
+        Map(group, "POST", "/{listId:guid}/references/resolve", async s =>
+        {
+            var body = await s.Read<ResolveReferencesRequest>();
+            return Results.Json(await s.Engine.ResolveReferencesAsync(s.Actor, s.Workspace, s.List, body.Lookups, s.Ct), HttpState.Json);
+        });
         Map(group, "PUT", "/{listId:guid}/grants", async s =>
         {
             var body = await s.Read<ListGrantRequest>();
@@ -93,6 +117,7 @@ public static class CellBridgeListsExtensions
         });
         Map(group, "GET", "/{listId:guid}/export.csv", s => ListExtract.Export(s, false));
         Map(group, "GET", "/{listId:guid}/export.xlsx", s => ListExtract.Export(s, true));
+        ListSpreadsheetExchange.MapRoutes(group, Map);
         Map(group, "GET", "/{listId:guid}/odata", ODataFeed.Service);
         Map(group, "GET", "/{listId:guid}/odata/$metadata", ODataFeed.Metadata);
         Map(group, "GET", "/{listId:guid}/odata/Records", ODataFeed.Records);
@@ -127,7 +152,8 @@ public static class CellBridgeListsExtensions
                         {
                             var auth = await context.AuthenticateAsync(scheme);
                             integration = auth.Succeeded && auth.Principal?.Identity?.IsAuthenticated == true
-                                && ResolveIntegrationActor(context, auth.Principal, options) == actor;
+                                && ResolveIntegrationActor(context, auth.Principal, options) is { } integrationActor
+                                && integrationActor.Subject == actor.Subject && integrationActor.TenantId == actor.TenantId;
                         }
                         if (!integration) await context.RequestServices.GetRequiredService<IAntiforgery>().ValidateRequestAsync(context);
                     }
@@ -162,10 +188,17 @@ public static class CellBridgeListsExtensions
             "Unknown sort field." or "Unknown filter field." or "Unknown filter operator." or
             "A required field is missing or null." or "Unknown field ID." or "Duplicate field IDs." or
             "Schema changed." or "The current schema version is required." or "The list schema changed." or
+            "The list changed while the export was being generated." or
             "The record revision changed." or "That record ID was already used." or
+            "The discussion version changed." or "The discussion thread ID was already used." or
+            "The discussion message ID was already used." or "Reopen the discussion before replying." or
+            "The discussion already has the requested state." or "The record has reached its discussion thread limit." or
+            "The discussion thread has reached its message limit." or "The discussion message exceeds its byte limit." or
             "Body limit exceeded." or "Record body limit exceeded." or "Filter limit exceeded." or
             "Filter count exceeds the configured limit." or "Field count exceeds the configured limit." or
-            "XLSX cell text exceeds 32767 UTF-16 units." => exception.Message,
+            "XLSX cell text exceeds 32767 UTF-16 units." or
+            "This field type only supports null comparisons." or "This field type does not support sorting." or
+            "This field type only supports equality comparisons." => exception.Message,
             _ => fallback
         };
         return Results.Json(new { error = exception.Failure.ToString(), detail }, statusCode: status);
@@ -264,7 +297,7 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         PropertyNameCaseInsensitive = false,
-        Converters = { new JsonStringEnumConverter() },
+        Converters = { new JsonStringEnumConverter<ListRecordBatchOperationKind>(allowIntegerValues: false), new JsonStringEnumConverter() },
         RespectNullableAnnotations = true,
         RespectRequiredConstructorParameters = true,
     };
@@ -293,10 +326,15 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
             buffer.Write(bytes, 0, read);
         }
         using var doc = JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length), new JsonDocumentOptions { MaxDepth = 32 });
-        RejectDuplicates(doc.RootElement);
-        var result = doc.RootElement.Deserialize<T>(Json) ?? throw Invalid();
-        ValidateEnvelope(result);
-        return result;
+        try
+        {
+            RejectDuplicates(doc.RootElement);
+            var result = doc.RootElement.Deserialize<T>(Json) ?? throw Invalid();
+            ValidateEnvelope(result);
+            return result;
+        }
+        catch (InvalidOperationException) { throw Invalid(); }
+        catch (ArgumentException) { throw Invalid(); }
     }
 
     private void ValidateEnvelope<T>(T value)
@@ -312,11 +350,30 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
             case CreateRecordRequest request:
                 ValidateJson(request.Values);
                 break;
+            case SubmitListFormRequest request:
+                ValidateJson(request.Values);
+                break;
             case UpdateRecordRequest request:
                 ValidateChanges(request.Changes);
                 break;
             case SaveViewRequest request:
                 ValidateQueryEnvelope(request.Query);
+                if (request.Presentation?.FormattingRules is { } rules)
+                {
+                    if (rules.Count > ListViewPresentation.MaxFormattingRules)
+                        throw new ListException(ListFailure.Limit, "Too many view formatting rules.");
+                    foreach (var rule in rules)
+                    {
+                        if (rule?.Condition is not { } condition) throw Invalid();
+                        ValidateJson(condition.Value);
+                    }
+                }
+                break;
+            case ResolveReferencesRequest request:
+                if (request.Lookups is not { Count: > 0 } ||
+                    request.Lookups.Any(lookup => lookup.RecordId == Guid.Empty || lookup.FieldId == Guid.Empty)) throw Invalid();
+                if (request.Lookups.Count > Options.Limits.MaxReferenceResolutions)
+                    throw new ListException(ListFailure.Limit, "Reference lookup count exceeds the configured limit.");
                 break;
             case MergeRequest request:
                 ValidateJson(request.OriginalValues);
@@ -346,6 +403,7 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
 
     private void ValidateQueryEnvelope(ListQuery query)
     {
+        if (query is null) throw Invalid();
         if (query.Filters is not { } filters) return;
         foreach (var filter in filters)
         {
@@ -382,7 +440,11 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
         return value.Count == 0 ? null : value[0];
     }
     public void CheckSchema(ListDefinition definition, RecordPage page)
-    { if (definition.SchemaVersion != page.SchemaVersion) throw new ListException(ListFailure.Conflict, "Schema changed."); }
+    {
+        if (definition.SchemaVersion != page.SchemaVersion ||
+            (page.LifecycleVersion != 0 && definition.LifecycleVersion != page.LifecycleVersion))
+            throw new ListException(ListFailure.Conflict, "The list schema or archive state changed.");
+    }
 
     public ListQuery Query(ListQuery query, string? cursor, ListDefinition definition, string purpose = "native")
     {
@@ -395,6 +457,7 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
         {
             var payload = JsonSerializer.Deserialize<CursorPayload>(Protector.Unprotect(cursor), Json) ?? throw Invalid();
             if (payload.Workspace != Workspace || payload.List != List || payload.Schema != definition.SchemaVersion
+                || payload.LifecycleVersion != definition.LifecycleVersion
                 || payload.SubjectHash != Fingerprint(Actor.Subject) || payload.TenantHash != Fingerprint(Actor.TenantId)
                 || payload.Digest != Digest(query, purpose) || payload.Expires < DateTimeOffset.UtcNow) throw Invalid();
             return query with { AfterRecordId = payload.After };
@@ -403,11 +466,12 @@ internal sealed class HttpState(HttpContext context, ListActor actor, CellBridge
     }
     public string? Cursor(ListQuery query, ListDefinition definition, Guid? next, string purpose = "native") => next is null ? null
         : Protector.Protect(JsonSerializer.Serialize(new CursorPayload(Workspace, List, definition.SchemaVersion, Fingerprint(Actor.Subject), Fingerprint(Actor.TenantId),
-            Digest(query, purpose), next.Value, DateTimeOffset.UtcNow.AddHours(1)), Json));
+            Digest(query, purpose), next.Value, DateTimeOffset.UtcNow.AddHours(1), definition.LifecycleVersion), Json));
     private IDataProtector Protector => Context.RequestServices.GetRequiredService<IDataProtectionProvider>().CreateProtector("CellBridge.Lists.Cursor.v2");
     // Hash the exact UTF-16 code units without normalizing identity text. Null is distinct from empty.
     private static string? Fingerprint(string? value) => value is null ? null
         : Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(value.AsSpan())));
     private static string Digest(ListQuery query, string purpose) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(purpose + "\n" + JsonSerializer.Serialize(query, Json))));
-    private sealed record CursorPayload(Guid Workspace, Guid List, long Schema, string? SubjectHash, string? TenantHash, string Digest, Guid After, DateTimeOffset Expires);
+    private sealed record CursorPayload(Guid Workspace, Guid List, long Schema, string? SubjectHash, string? TenantHash,
+        string Digest, Guid After, DateTimeOffset Expires, long LifecycleVersion);
 }

@@ -58,6 +58,8 @@ public static class AuthenticationServices
             .Bind(configuration.GetSection("Authentication"))
             .Configure(o => o.EntraLoginEnabled = configuration.GetValue<bool>("Authentication:Entra:Enabled"))
             .Validate(o => !string.IsNullOrWhiteSpace(o.ApplicationName), "Authentication:ApplicationName must not be blank.")
+            .Validate(o => o.EnablePasswordLogin || o.EntraLoginEnabled,
+                "Enable Authentication:Entra:Enabled before disabling Authentication:EnablePasswordLogin.")
             .ValidateOnStart();
         services.AddDbContextFactory<AuthenticationDatabase>(o => o.UseNpgsql(connectionString));
         services.AddIdentityCore<CellBridgeUser>(o =>

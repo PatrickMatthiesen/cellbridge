@@ -31,10 +31,21 @@ public sealed record DocumentPackage(Guid ResourceId, long LifecycleGeneration,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsOpaqueHostContent { get; init; }
 
+    /// <summary>Canonical extension of a validated host file.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HostFileExtension { get; init; }
+
+    /// <summary>The stored bytes encode a complete online OneNote graph, not a standalone revision store.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsOneNoteOnline { get; init; }
+
     internal bool HasValidDigests() =>
         IsValidSha256(PackageDigest) && (ContentSha256 is null || IsValidSha256(ContentSha256)) &&
         (ZipIndexSha256 is null || IsValidSha256(ZipIndexSha256)) &&
-        (!IsOpaqueHostContent || (ContentSha256 is not null && ZipIndexSha256 is null));
+        (!IsOpaqueHostContent || ContentSha256 is not null && ZipIndexSha256 is null && HostFileExtension is null) &&
+        (!IsOneNoteOnline || HostFileExtension is ".one" or ".onetoc2") &&
+        (HostFileExtension is null || HostFileValidation.IsSupported(HostFileExtension) &&
+            ContentSha256 is not null && ZipIndexSha256 is null);
 
     internal void ValidateDescriptor(long maxDocumentBytes)
     {
@@ -50,8 +61,8 @@ public sealed record DocumentPackage(Guid ResourceId, long LifecycleGeneration,
     {
         ValidateDescriptor(maxDocumentBytes);
         // Metadata-only revisions can still point at the first file publication.
-        if (IsOpaqueHostContent ? fileSequence != 1 : ZipIndexSha256 is null)
-            throw new StorageCorruptionException("Only the initial opaque host file may omit its ZIP validation index.");
+        if (IsOpaqueHostContent ? fileSequence != 1 : ZipIndexSha256 is null && HostFileExtension is null)
+            throw new StorageCorruptionException("The file revision is missing its validation metadata.");
     }
 
     public static bool IsValidSha256(string? value) =>

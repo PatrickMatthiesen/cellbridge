@@ -303,15 +303,21 @@ or the request deadline. Direct service calls need caller-managed admission.
 
 Host creation accepts opaque content as well as Office files. For DOCX, XLSX
 and PPTX paths it recognizes ZIPs by their signature or end record and
-validates them before writing graph elements. The first file publication
+validates them before writing graph elements. DOCM, XLSM and PPTM paths
+always require a validated [macro-enabled package](macro-enabled-office.md).
+The first file publication
 records whether the host accepted opaque bytes. Internal recovery verifies
 those bytes against the original flat SHA-256, even after a rename. They
 cannot supply a ZIP index. Protocol file saves and whole-file Office uploads
 always require a valid package for the selected extension. After a rename,
 internal recovery checks each Office revision using the main part in its own
-ZIP directory.
-Portable archives require an index for each revision and check every package
-against the selected path.
+package metadata.
+Portable archives require an index for Office ZIP revisions and check each
+package against the selected path. [Text notes and standalone OneNote files](notes-storage.md)
+use whole-file validation and the regular file graph. [Online OneNote files](onenote-online.md)
+store their graph in a versioned encoding. HTTP downloads export a standalone
+file from that graph. For these resources even HEAD and range requests may
+need to read and convert the full graph before the server knows the length.
 
 For Office saves, CellBridge reads the ZIP end record and central directory,
 checks the file type and bounds each local record by the next record or

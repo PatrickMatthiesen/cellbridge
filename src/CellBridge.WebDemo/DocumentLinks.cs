@@ -79,6 +79,11 @@ public static class DocumentLinks
         builder.Query = string.IsNullOrEmpty(query) ? "download=true" : $"{query}&download=true";
         return builder.Uri;
     }
+
+    internal static string? BuildOneNoteLaunchUrl(Uri notebookUri) =>
+        notebookUri.Scheme == Uri.UriSchemeHttps && notebookUri.AbsolutePath.EndsWith('/') &&
+        notebookUri.UserInfo.Length == 0 && notebookUri.Query.Length == 0 && notebookUri.Fragment.Length == 0
+            ? $"onenote:{notebookUri.AbsoluteUri}" : null;
 }
 
 public sealed record DocumentCard(
@@ -95,7 +100,9 @@ public sealed record DocumentCard(
 {
     public Guid ResourceId { get; init; }
     public bool CanDelete { get; init; }
-    public string ApplicationLabel => Application switch
+    public string? NotebookName { get; init; }
+    public bool IsOnlineSection { get; init; }
+    public string ApplicationLabel => NotebookName is not null ? "OneNote" : Application switch
     {
         OfficeApplication.Word => "Word",
         OfficeApplication.Excel => "Excel",
