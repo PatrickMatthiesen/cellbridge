@@ -57,6 +57,24 @@ public sealed class OcsPresentationNamesTests
         Assert.False(aliases.ContainsKey(Slide.ToUpperInvariant()));
     }
 
+    [Theory]
+    [InlineData(Master, MasterRels)]
+    [InlineData(Layout, LayoutRels)]
+    [InlineData(Theme, "ppt/theme/_rels/theme2.xml.rels")]
+    public void Restored_parts_and_their_relationships_use_the_same_paths_as_a_cold_host(string part, string rels)
+    {
+        var aliases = Build(PresentationParts());
+        using var presentation = new OcsPresentation(aliases, new OcsBlobBudget());
+        Assert.Equal(part, presentation.HostName(aliases[part]));
+        Assert.Contains(aliases[part], presentation.AliasedParts);
+        Assert.False(presentation.RemovePartAlias(aliases[rels]));
+        Assert.True(presentation.RemovePartAlias(aliases[part]));
+        Assert.DoesNotContain(aliases[part], presentation.AliasedParts);
+        Assert.Equal(aliases[part], presentation.HostName(aliases[part]));
+        Assert.Equal(aliases[rels], presentation.HostName(aliases[rels]));
+        Assert.Equal(Slide, presentation.HostName(WireSlide));
+    }
+
     [Fact]
     public void Accepts_canonical_paths_and_rewrites_metadata_in_both_directions()
     {

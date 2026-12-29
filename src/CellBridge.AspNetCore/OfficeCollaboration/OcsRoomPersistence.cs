@@ -135,7 +135,7 @@ internal sealed partial class OcsRoom
         {
             partNames.Remove(key);
             Remove(key);
-            if (Presentation!.RemoveSlideAlias(name))
+            if (Presentation!.RemovePartAlias(name))
             {
                 // A peer can receive the restored wire record without seeing its removal.
                 // Keep the alias removal under its own key so it survives that refresh.
@@ -171,11 +171,11 @@ internal sealed partial class OcsRoom
             foreach (var name in Alternate.Keys) Main.Remove(name);
         }
         // A remote deletion carries only the record key, even when the
-        // removed slide has never changed since this manifest was opened.
+        // removed part has never changed since this manifest was opened.
         if (Presentation is not null)
         {
             foreach (var name in Main.Keys) partNames[PartKey("w:", name)] = name;
-            foreach (var name in Presentation.AliasedSlides) partNames[PartKey("p:", name)] = name;
+            foreach (var name in Presentation.AliasedParts) partNames[PartKey("p:", name)] = name;
         }
         foreach (var (name, part) in wireChanges)
         {
@@ -345,7 +345,7 @@ internal sealed partial class OcsRoom
                 else RemoveAlternate(name);
                 break;
             case ['p', ':', ..]:
-                if (partNames.Remove(key, out var slide)) Presentation?.RemoveSlideAlias(slide);
+                if (partNames.Remove(key, out var source)) Presentation?.RemovePartAlias(source);
                 break;
             case ['r', ':', ..]:
                 if (members.TryGetValue(key[2..], out var receiptOwner)) receiptOwner.Receipts.Clear();

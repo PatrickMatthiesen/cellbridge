@@ -358,7 +358,7 @@ internal static class OcsPresentationNames
     private static bool IsTheme(string name) => IsPart(name, ThemePrefix) &&
         !name.StartsWith(ThemePrefix + "Override", StringComparison.Ordinal);
 
-    private static string RelationshipsPath(string part) =>
+    internal static string RelationshipsPath(string part) =>
         DirectoryOf(part) + "_rels/" + part[(part.LastIndexOf('/') + 1)..] + ".rels";
 
     private static string DirectoryOf(string part) => part[..(part.LastIndexOf('/') + 1)];
