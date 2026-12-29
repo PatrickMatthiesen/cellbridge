@@ -164,11 +164,11 @@ The `revIDLastSave` value in the workbook's `revisionPtr` identifies the
 saved revision. If the same update includes a lower `savedRev` in
 `alt/xl/revisionEx/revIndex.xml`, CellBridge uses the lower number even
 when the update refers to the index already in the room. A partial save
-advances only the saved prefix. Excel can finish the save with the same
-workbook pointer by sending the remaining workbook changes and referencing
-both the workbook and the updated index. A new index or file properties
-alone leave the pending edits in the room. CellBridge does not reconstruct
-worksheets from revision streams.
+advances only the saved prefix. To advance it again, Excel must publish
+a changed `xl/workbook.xml` with a save pointer. A reference to the
+previous workbook cannot advance the saved revision, even if the index
+or other package parts change. CellBridge does not reconstruct worksheets
+from revision streams.
 
 PowerPoint offers `ppt.wire-ooxml.2.0` and `ppt.wire-ooxml.1.0`. It
 uses bare package paths and can append a 16-byte merge hash to the ZIP

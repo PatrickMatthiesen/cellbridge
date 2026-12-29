@@ -25,7 +25,6 @@ internal sealed partial class OcsRoom
     internal long ExpandedBytes { get; private set; }
     private long? lastRevision;
     private long? indexSavedRevision;
-    private long? partialWorkbookRevision;
     internal bool Pending => Sequence > HostSequence;
     internal long HostSequence { get; private set; }
     internal OcsRevision Revision => new(Sequence, Id);
@@ -152,7 +151,7 @@ internal sealed partial class OcsRoom
         ExpandedBytes = 0;
     }
 
-    private void MarkPublishedSequence(bool wasPending, long? pointer, OcsChange[] changes, string[] changedKeys)
+    private void MarkPublishedSequence(bool wasPending, long? pointer, OcsChange[] changes)
     {
         if (Format != OcsFormats.Excel || (!wasPending && lastRevision is null))
         {
@@ -160,24 +159,13 @@ internal sealed partial class OcsRoom
             return;
         }
 
-        // A checkpoint can reference an already verified index without uploading it again.
-        // An omitted index says nothing about the current save.
-        var savedIndex = changes.Any(c => c.Key == OcsRevisionMetadata.IndexPath) ? indexSavedRevision : null;
-        if (changedKeys.Contains(OcsRevisionMetadata.WorkbookPath))
-            partialWorkbookRevision = pointer > savedIndex ? pointer : null;
-        else if (partialWorkbookRevision.HasValue && savedIndex.HasValue &&
-            changes.Any(c => c.Key == OcsRevisionMetadata.WorkbookPath) &&
-            changedKeys.Any(key => key.StartsWith("main/xl/", StringComparison.Ordinal)))
-        {
-            // Excel can finish a partial save by publishing the remaining workbook
-            // parts with the same pointer. File properties alone cannot finish it.
-            pointer = partialWorkbookRevision;
-        }
+        // Only a newly published workbook supplies a save pointer. An explicitly
+        // referenced index can lower it even if the index bytes were already stored.
         if (pointer is not { } saved) return;
-        if (savedIndex is { } index) saved = Math.Min(saved, index);
+        if (indexSavedRevision is { } index && changes.Any(c => c.Key == OcsRevisionMetadata.IndexPath))
+            saved = Math.Min(saved, index);
         if (lastRevision is null || lastRevision <= saved)
         {
-            partialWorkbookRevision = null;
             HostSequence = Sequence;
             return;
         }
@@ -211,7 +199,7 @@ internal sealed partial class OcsRoom
             if (publishedVersion.HasValue || Presentation is not null)
             {
                 ContentVersion = publishedVersion ?? ContentVersion;
-                MarkPublishedSequence(wasPending, pointer, update.Changes, changedKeys);
+                MarkPublishedSequence(wasPending, pointer, update.Changes);
 
                 foreach (var change in update.Changes)
                 {

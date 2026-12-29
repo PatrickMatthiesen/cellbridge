@@ -13,7 +13,7 @@ namespace CellBridge.AspNetCore;
 internal sealed partial class OcsRoom
 {
     private sealed record SessionData(string Id, string Format, string Path, DocumentAuthorizationBinding? Policy,
-        long Sequence, long HostSequence, long? LastRevision, long? IndexSavedRevision, long? PartialWorkbookRevision,
+        long Sequence, long HostSequence, long? LastRevision, long? IndexSavedRevision,
         DateTimeOffset? PendingSince, DateTimeOffset? LastWordEdit, string[]? RemovedWordParts);
     private sealed record ParticipantData(Guid Ticket, string ClientId, DateTimeOffset Expires,
         bool CanWrite, OcsClock[] Clocks, HostTransition? Transition, Renewal? Retry);
@@ -96,12 +96,12 @@ internal sealed partial class OcsRoom
         ReleaseManifest();
         removedWordParts.Clear();
         pendingSince = lastWordEdit = null;
-        lastRevision = indexSavedRevision = partialWorkbookRevision = null;
+        lastRevision = indexSavedRevision = null;
         Sequence = HostSequence = 1;
     }
 
     private void RecordSession() => Record("room", new SessionData(Id, Format, path!, policy, Sequence, HostSequence,
-        lastRevision, indexSavedRevision, partialWorkbookRevision, pendingSince, lastWordEdit,
+        lastRevision, indexSavedRevision, pendingSince, lastWordEdit,
         removedWordParts.Count == 0 ? null : removedWordParts.ToArray()));
 
     private void RecordMember(string participant)
@@ -236,7 +236,6 @@ internal sealed partial class OcsRoom
                     HostSequence = session.HostSequence;
                     lastRevision = session.LastRevision;
                     indexSavedRevision = session.IndexSavedRevision;
-                    partialWorkbookRevision = session.PartialWorkbookRevision;
                     pendingSince = session.PendingSince;
                     lastWordEdit = session.LastWordEdit;
                     removedWordParts.Clear();

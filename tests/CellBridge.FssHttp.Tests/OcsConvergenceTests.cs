@@ -242,11 +242,15 @@ public sealed partial class OcsEndpointTests
         var partial = await owner.GetByteArrayAsync(WorkbookPath);
         Assert.Equal(ExcelCellValue.Blank, Assert.Single(ExcelWorkbook.ReadRange(partial, 1, "C3")).Value);
 
-        // Updating the index and file properties alone still does not publish the second cell.
-        var core = CreatePart("main/docProps/core.xml",
-            """<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>""");
-        var metadata = await SendAsync(remote, writer, [core, workbook, CreateTwoEditRevisionIndex(saved: 2)]);
+        // Updating styles and the index with a reference to the old workbook cannot save C3.
+        var styles = CreatePart("main/xl/styles.xml", $"""
+            <styleSheet xmlns="{SpreadsheetNamespace}"><fonts count="1"><font><b/></font></fonts></styleSheet>
+            """);
+        var metadata = await SendAsync(remote, writer, [styles, workbook, CreateTwoEditRevisionIndex(saved: 2)]);
         Assert.True(JsonElement.DeepEquals(first, metadata));
+        var styled = await owner.GetByteArrayAsync(WorkbookPath);
+        Assert.Equal(styles.Payload, ReadZipMember(styled, "xl/styles.xml").Payload.ToArray());
+        Assert.Equal(ExcelCellValue.Blank, Assert.Single(ExcelWorkbook.ReadRange(styled, 1, "C3")).Value);
         using (var last = SessionRequest(ticket, writer, "LEAVE_SESSION", "{}"))
             await AssertRejectedAsync(remote, last, HttpStatusCode.Conflict);
 
@@ -258,7 +262,8 @@ public sealed partial class OcsEndpointTests
         Assert.True(JsonElement.DeepEquals(current, revision.GetProperty("NewRevisionId")));
         var stream = suffix.Single(part => part.Key == RevisionStreamPart);
         Assert.Equal(stream.Payload, Assert.Single(blobs, blob => blob.Reference == stream.BlobReference).Payload.ToArray());
-        var final = await SendAsync(resumed, recovered, checkpoint);
+        // Excel publishes an updated workbook and the missing worksheet, reusing the index.
+        var final = await SendAsync(resumed, recovered, CreateTwoEditCheckpoint(sheetName: "Renamed"));
         Assert.True(JsonElement.DeepEquals(current, final));
         var after = await owner.GetByteArrayAsync(WorkbookPath);
         Assert.Equal(ExcelCellValue.Boolean(true), Assert.Single(ExcelWorkbook.ReadRange(after, 1, "C3")).Value);
@@ -292,7 +297,7 @@ public sealed partial class OcsEndpointTests
         AssertBlobs(blobs, parts);
     }
 
-    private static UpdatePart[] CreateTwoEditCheckpoint() =>
+    private static UpdatePart[] CreateTwoEditCheckpoint(string sheetName = "Sheet1") =>
     [
         CreateTwoEditRevisionIndex(saved: 2),
         CreatePart("main/" + WorksheetPart, $"""
@@ -305,7 +310,7 @@ public sealed partial class OcsEndpointTests
             <workbook xmlns="{SpreadsheetNamespace}" xmlns:r="{OfficeRelationships}">
               <xr:revisionPtr xmlns:xr="{RevisionNamespace}" xmlns:xr10="{Revision10Namespace}"
                 revIDLastSave="2" documentId="{RevisionDocumentId}" xr10:uidLastSave="{SecondEditId}"/>
-              <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+              <sheets><sheet name="{sheetName}" sheetId="1" r:id="rId1"/></sheets>
             </workbook>
             """),
     ];
