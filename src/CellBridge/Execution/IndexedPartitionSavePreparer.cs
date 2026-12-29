@@ -88,9 +88,9 @@ public static class IndexedPartitionSavePreparer
         internal ValueTask<IndexedPreparedSave> PrepareAsync(SavePreparationRead preparation,
             DocumentActorAdmission admission, IReadOnlyDictionary<string, string> attributes, IIndexedSaveSource source,
             IContentStore content, StorageLimits limits, CancellationToken cancellationToken,
-            Func<DataElementPackage?, bool> canAppend, OfficeCollaborationIndexBuilder? collaborationIndexBuilder = null) =>
+            Func<DataElementPackage?, bool> canAppend, bool collectCollaborationIds = false) =>
             PrepareCoreAsync(preparation, operation, null, admission, attributes, source, content, limits,
-                cancellationToken, null, canAppend, snapshot, collaborationIndexBuilder: collaborationIndexBuilder);
+                cancellationToken, null, canAppend, snapshot, collectCollaborationIds: collectCollaborationIds);
     }
 
     private sealed record ProtocolSnapshot(IndexedGraphScope Scope, IReadOnlyDictionary<ExtendedId, DataElement> Elements,
@@ -134,7 +134,7 @@ public static class IndexedPartitionSavePreparer
         IReadOnlyDictionary<string, string> attributes, IIndexedSaveSource source, IContentStore content,
         StorageLimits limits, CancellationToken cancellationToken, DocumentWriteContext? writeContext,
         Func<DataElementPackage?, bool>? canAppend, ProtocolSnapshot? snapshot, ValidatedWholeFile? validatedFile = null,
-        DocumentPackage? historicalPackage = null, OfficeCollaborationIndexBuilder? collaborationIndexBuilder = null)
+        DocumentPackage? historicalPackage = null, bool collectCollaborationIds = false)
     {
         using var timing = CellBridgeMetrics.Measure(CellBridgePhase.GraphPreparation);
         var control = preparation.Control;
@@ -440,7 +440,7 @@ public static class IndexedPartitionSavePreparer
                     {
                         zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
                             chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex,
-                            cancellationToken, collaborationIndexBuilder);
+                            cancellationToken, collectCollaborationIds, head.Package);
                         await using var preserved = await PreservedMacroFile.PrepareAsync(preparation, chunkStream,
                             zipIndex.MacroPackage, head.Package.PackageDigest != packageDigest, source, content, limits, cancellationToken,
                             candidateIndex: zipIndex);
@@ -502,7 +502,7 @@ public static class IndexedPartitionSavePreparer
                         }
                         if (Convert.ToHexStringLower(flatHash.GetHashAndReset()) != expectedFlatSha256)
                             throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
-                        zipIndex = validatedFile.Value.ValidatedZip?.ToIndex(chunkMap, preparation.CurrentZipIndex);
+                        zipIndex = validatedFile.Value.ValidatedZip?.ToIndex(chunkMap);
                         if ((zipIndex is null) != (hostExtension is not null))
                             throw new StorageCorruptionException("The whole-file validation does not match the document format.");
                     }
@@ -540,15 +540,16 @@ public static class IndexedPartitionSavePreparer
                     if (recordedDigest is not null)
                         zipIndex = zipIndex.ForRecordedDigest(recordedDigest);
                 }
-                packageDescriptor = new(head.ResourceId, head.LifecycleGeneration,
-                    checked(head.LatestRevisionNumber + 1), DocumentPackage.CurrentReconstructionVersion,
-                }
+                var zipIndexDigest = recordedDigest ?? zipIndex?.ComputeDigest();
                 packageDescriptor = new(head.ResourceId, head.LifecycleGeneration,
                     checked(head.LatestRevisionNumber + 1), DocumentPackage.CurrentReconstructionVersion,
                     packageRoot, length, packageDigest)
                 {
                     ContentSha256 = flatSha256,
-                    ZipIndexSha256 = recordedDigest ?? zipIndex?.ComputeDigest(),
+                    ZipIndexSha256 = zipIndexDigest,
+                    ZipCollaborationIdsSha256 = zipIndex is not null &&
+                        (validatedFile?.ValidatedZip?.CollectsCollaborationIds ?? collectCollaborationIds)
+                        ? zipIndex.ComputeCollaborationIdsDigest(zipIndexDigest!) : null,
                     HostFileExtension = hostExtension,
                     IsOneNoteOnline = head.Package.IsOneNoteOnline,
                 };

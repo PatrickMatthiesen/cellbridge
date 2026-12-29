@@ -63,7 +63,7 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
-    public async Task Pending_ocs_edit_blocks_an_overlapping_FssHttp_save_until_the_host_checkpoint()
+    public async Task Pending_ocs_edit_blocks_an_overlapping_FssHttp_save_until_the_native_checkpoint()
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
         await fixture.SetEditorAccessAsync(DocumentAccess.Read | DocumentAccess.Write);
@@ -75,6 +75,7 @@ public sealed partial class OcsEndpointTests
         var writer = await JoinAsync(ocs, ticket, excel.ClientId.ToString("B"));
         var (baseline, _) = await GetRevisionAsync(ocs, ticket, writer);
         var baseRevision = baseline.GetProperty("NewRevisionId");
+        var prefix = Guid.NewGuid();
 
         JsonElement liveRevision;
         await using (var external = await OpenExcelWriterAsync(editor))
@@ -85,7 +86,7 @@ public sealed partial class OcsEndpointTests
             Assert.Equal(fixture.Workbook, original.Package);
             var overlapping = EditCell(original.Package, "B2", 99);
 
-            var pendingEdit = await AcceptPendingCellEditAsync(ocs, ticket, writer, baseRevision);
+            var pendingEdit = await AcceptPendingCellEditAsync(ocs, ticket, writer, baseRevision, prefix);
             liveRevision = pendingEdit.Revision;
 
             var blocked = await external.TryCommitAsync(original.Revision, overlapping);
@@ -99,7 +100,7 @@ public sealed partial class OcsEndpointTests
             AssertBlobs(pendingBlobs, pendingEdit.Parts);
         }
 
-        var saved = await ForcePendingCellCheckpointAsync(ocs, ticket, writer, liveRevision);
+        var saved = await SendPendingCellCheckpointAsync(ocs, ticket, writer, liveRevision, prefix);
 
         var downloaded = await owner.GetByteArrayAsync(WorkbookPath);
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(ExcelWorkbook.ReadRange(downloaded, 1, "B2")).Value);
@@ -118,13 +119,13 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(subsequent, await owner.GetByteArrayAsync(WorkbookPath));
 
         using var stale = RevisionRequest(ticket, writer, PollControl(saved));
-        await AssertRejectedAsync(ocs, stale, HttpStatusCode.Conflict);
+        await AssertRejectedAsync(ocs, stale, HttpStatusCode.Gone);
         var joined = await JoinAsync(ocs, ticket, writer.ClientId);
         Assert.NotEqual(writer.SessionId, joined.SessionId);
     }
 
     [Fact]
-    public async Task Pending_ocs_edit_blocks_FssHttp_version_restore_until_the_host_checkpoint()
+    public async Task Pending_ocs_edit_blocks_FssHttp_version_restore_until_the_native_checkpoint()
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
         await fixture.SetEditorAccessAsync(DocumentAccess.Read | DocumentAccess.Write);
@@ -141,7 +142,8 @@ public sealed partial class OcsEndpointTests
         var writer = await JoinAsync(ocs, ticket, excel.ClientId.ToString("B"));
         var (baseline, _) = await GetRevisionAsync(ocs, ticket, writer);
         var baseRevision = baseline.GetProperty("NewRevisionId");
-        var (live, parts) = await AcceptPendingCellEditAsync(ocs, ticket, writer, baseRevision);
+        var prefix = Guid.NewGuid();
+        var (live, parts) = await AcceptPendingCellEditAsync(ocs, ticket, writer, baseRevision, prefix);
 
         Assert.Equal("CoherencyFailure", await RestoreInitialWorkbookAsync(editor, external));
         Assert.Equal(current, await owner.GetByteArrayAsync(WorkbookPath));
@@ -149,35 +151,51 @@ public sealed partial class OcsEndpointTests
         AssertOverlay(live, pending, parts);
         AssertBlobs(pendingBlobs, parts);
 
-        await ForcePendingCellCheckpointAsync(ocs, ticket, writer, live);
+        var savedParts = new[]
+        {
+            CreateRevisionIndex(saved: true),
+            CreateSavedWorkbookPart(),
+            CreatePart("main/" + WorksheetPart, $"""
+                <worksheet xmlns="{SpreadsheetNamespace}"><sheetData>
+                  <row r="2"><c r="B2"><v>42</v></c><c r="C2"><v>7</v></c></row>
+                </sheetData></worksheet>
+                """),
+        };
+        await StageAsync(ocs, ticket, writer, savedParts);
+        var save = UpdateControl(live, writer.ClientId, prefix, 2, "native-checkpoint", savedParts);
+        var committed = await AcceptUpdateAsync(ocs, ticket, writer, save);
+        Assert.True(JsonElement.DeepEquals(AssertNextRevision(live, committed), SavedRevision(committed)));
         var checkpointed = await owner.GetByteArrayAsync(WorkbookPath);
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(ExcelWorkbook.ReadRange(checkpointed, 1, "B2")).Value);
+        Assert.Equal(ExcelCellValue.Number(7), Assert.Single(ExcelWorkbook.ReadRange(checkpointed, 1, "C2")).Value);
 
         Assert.Equal("Success", await RestoreInitialWorkbookAsync(editor, external));
         Assert.Equal(fixture.Workbook, await owner.GetByteArrayAsync(WorkbookPath));
         using var stale = RevisionRequest(ticket, writer);
-        await AssertRejectedAsync(ocs, stale, HttpStatusCode.Conflict);
+        await AssertRejectedAsync(ocs, stale, HttpStatusCode.Gone);
     }
 
     private static async Task<(JsonElement Revision, UpdatePart[] Parts)> AcceptPendingCellEditAsync(
-        HttpClient ocs, Ticket ticket, Session writer, JsonElement baseRevision)
+        HttpClient ocs, Ticket ticket, Session writer, JsonElement baseRevision, Guid? prefix = null)
     {
         var parts = CreateRevisionParts(sheetUid: Guid.Empty.ToString("B"));
         await StageAsync(ocs, ticket, writer, parts);
-        var edit = UpdateControl(baseRevision, writer.ClientId, Guid.NewGuid(), 1, "pending-cell-edit", parts);
+        var edit = UpdateControl(baseRevision, writer.ClientId, prefix ?? Guid.NewGuid(), 1, "pending-cell-edit", parts);
         var accepted = await AcceptUpdateAsync(ocs, ticket, writer, edit);
         var live = AssertNextRevision(baseRevision, accepted);
         Assert.True(JsonElement.DeepEquals(baseRevision, SavedRevision(accepted)));
         return (live, parts);
     }
 
-    private static async Task<JsonElement> ForcePendingCellCheckpointAsync(
-        HttpClient ocs, Ticket ticket, Session writer, JsonElement liveRevision)
+    private static async Task<JsonElement> SendPendingCellCheckpointAsync(
+        HttpClient ocs, Ticket ticket, Session writer, JsonElement liveRevision, Guid prefix, int clock = 2)
     {
-        var force = JsonSerializer.Serialize(new { BaseRevisionId = new[] { liveRevision }, ForceHostSaveBeforeReturn = true });
-        var (checkpoint, _) = await GetRevisionAsync(ocs, ticket, writer, force);
+        UpdatePart[] parts = [CreateRevisionIndex(saved: true), CreateWorksheetPart(), CreateSavedWorkbookPart()];
+        await StageAsync(ocs, ticket, writer, parts);
+        var save = UpdateControl(liveRevision, writer.ClientId, prefix, clock, "native-checkpoint", parts);
+        var checkpoint = await AcceptUpdateAsync(ocs, ticket, writer, save);
         var saved = AssertNextRevision(liveRevision, checkpoint);
-        Assert.True(JsonElement.DeepEquals(saved, checkpoint.GetProperty("LastKnownHostState").GetProperty("OCSRevisionId")));
+        Assert.True(JsonElement.DeepEquals(saved, SavedRevision(checkpoint)));
         return saved;
     }
 

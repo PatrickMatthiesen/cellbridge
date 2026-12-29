@@ -5,29 +5,25 @@ using Microsoft.Extensions.Logging;
 
 namespace CellBridge.AspNetCore;
 
-/// <summary>Serializes one document's transitions. The caller streams the selected response after release.</summary>
-internal interface IOcsRoomStore : IOfficeCollaborationWriteFence
-{
-    ValueTask<OcsReply> ExecuteAsync(Guid resourceId, bool create,
-        Func<OcsRoom, CancellationToken, ValueTask<OcsReply>> transition, CancellationToken cancellationToken);
-}
-
-internal sealed class InMemoryOcsRoomStore(TimeProvider time) : IOcsRoomStore, IDisposable
+/// <summary>Owns the per-document gate shared by live edits and host publications.</summary>
+internal sealed class OcsRoomRegistry(TimeProvider time, ILogger<OcsRoomRegistry>? logger = null)
+    : IOfficeCollaborationWriteFence, IDisposable
 {
     private const int MaxRooms = 256;
     private readonly ConcurrentDictionary<Guid, Slot> rooms = new();
     private int count;
 
-    private sealed class Slot
+    internal sealed class Slot
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal OcsRoom? Room;
     }
 
-    private sealed class Lease(InMemoryOcsRoomStore owner, Guid id, Slot slot) : IDisposable
+    internal sealed class Lease(OcsRoomRegistry owner, Guid id, Slot slot) : IDisposable
     {
-        private InMemoryOcsRoomStore? store = owner;
+        private OcsRoomRegistry? store = owner;
         internal Slot Slot => slot;
+        internal OcsRoom Room => slot.Room!;
         public void Dispose() => Interlocked.Exchange(ref store, null)?.Release(id, slot);
     }
 
@@ -36,29 +32,31 @@ internal sealed class InMemoryOcsRoomStore(TimeProvider time) : IOcsRoomStore, I
     public async ValueTask<IDisposable?> TryAcquireWriteAsync(DocumentHead head, CancellationToken cancellationToken)
     {
         var lease = await AcquireAsync(head.ResourceId, create: true, cancellationToken);
-        if (lease!.Slot.Room is not { Pending: not null } room || room.Generation != head.LifecycleGeneration)
+        if (lease!.Slot.Room is not { Pending: true } room || room.Generation != head.LifecycleGeneration)
             return lease;
         lease.Dispose();
         return null;
     }
 
-    public async ValueTask<OcsReply> ExecuteAsync(Guid resourceId, bool create,
-        Func<OcsRoom, CancellationToken, ValueTask<OcsReply>> transition, CancellationToken cancellationToken)
+    public async ValueTask<IDisposable> AcquirePolicyChangeAsync(Guid resourceId, CancellationToken cancellationToken) =>
+        (await AcquireAsync(resourceId, create: true, cancellationToken))!;
+
+    internal async ValueTask<Lease?> EnterRoomAsync(Guid resourceId, bool create, CancellationToken ct)
     {
-        using var lease = await AcquireAsync(resourceId, create, cancellationToken);
-        if (lease is null) return new(409);
-        if (lease.Slot.Room is null)
+        var lease = await AcquireAsync(resourceId, create, ct);
+        if (lease is null || lease.Slot.Room is not null) return lease;
+        if (create)
         {
-            if (!create) return new(409);
             if (Volatile.Read(ref count) >= MaxRooms) RemoveExpired();
-            if (Interlocked.Increment(ref count) > MaxRooms)
+            if (Interlocked.Increment(ref count) <= MaxRooms)
             {
-                Interlocked.Decrement(ref count);
-                return new(503);
+                lease.Slot.Room = new();
+                return lease;
             }
-            lease.Slot.Room = new();
+            Interlocked.Decrement(ref count);
         }
-        return await transition(lease.Slot.Room, cancellationToken);
+        lease.Dispose();
+        return null;
     }
 
     private async ValueTask<Lease?> AcquireAsync(Guid id, bool create, CancellationToken ct)
@@ -75,7 +73,7 @@ internal sealed class InMemoryOcsRoomStore(TimeProvider time) : IOcsRoomStore, I
             // A previous holder may have retired this slot while we waited.
             if (rooms.TryGetValue(id, out var current) && current == slot)
             {
-                slot.Room?.Expire(time.GetUtcNow());
+                Expire(id, slot, time.GetUtcNow());
                 return new(this, id, slot);
             }
             slot.Gate.Release();
@@ -102,32 +100,25 @@ internal sealed class InMemoryOcsRoomStore(TimeProvider time) : IOcsRoomStore, I
         foreach (var (id, slot) in rooms)
         {
             if (!slot.Gate.Wait(0)) continue;
-            try { slot.Room?.Expire(now); }
+            try { Expire(id, slot, now); }
             finally { Release(id, slot); }
         }
     }
 
-    internal async Task MaintainAsync(Func<OcsRoom, CancellationToken, Task> flush, bool stopping, CancellationToken ct)
+    private void Expire(Guid id, Slot slot, DateTimeOffset now)
     {
-        foreach (var (id, slot) in rooms)
-        {
-            if (!await slot.Gate.WaitAsync(stopping ? Timeout.Infinite : 0, ct)) continue;
-            try
-            {
-                if (!rooms.TryGetValue(id, out var current) || current != slot || slot.Room is not { } room) continue;
-                var now = time.GetUtcNow();
-                if (room.Pending is { } pending && (stopping || pending.Due <= now))
-                    await flush(room, ct);
-                room.Expire(now);
-            }
-            finally { Release(id, slot); }
-        }
+        if (slot.Room?.Expire(now) == true)
+            logger?.LogWarning("Discarded uncheckpointed Office revisions for {ResourceId} after the rejoin period.", id);
     }
+
+    internal void Sweep() => RemoveExpired();
 
     public void Dispose()
     {
-        foreach (var slot in rooms.Values)
+        foreach (var (id, slot) in rooms)
         {
+            if (slot.Room is { Pending: true })
+                logger?.LogWarning("Host stopped with uncheckpointed Office revisions for {ResourceId}.", id);
             slot.Room?.Clear();
             slot.Gate.Dispose();
         }
@@ -135,46 +126,16 @@ internal sealed class InMemoryOcsRoomStore(TimeProvider time) : IOcsRoomStore, I
     }
 }
 
-/// <summary>Releases expired staging pages and checkpoints quiet rooms while the writer still has a lease.</summary>
-internal sealed class OcsRoomMaintenance(InMemoryOcsRoomStore rooms, OcsCheckpoint checkpoint, TimeProvider time,
-    ILogger<OcsRoomMaintenance> logger) : BackgroundService
+internal sealed class OcsRoomMaintenance(OcsRoomRegistry rooms, TimeProvider time) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5), time);
         try
         {
-            while (await timer.WaitForNextTickAsync(stoppingToken))
-                await rooms.MaintainAsync(FlushAsync, stopping: false, stoppingToken);
+            while (await timer.WaitForNextTickAsync(stoppingToken)) rooms.Sweep();
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            // StopAsync makes a final checkpoint attempt with the host's shutdown deadline.
-        }
-    }
-
-    public override async Task StopAsync(CancellationToken cancellationToken)
-    {
-        await base.StopAsync(cancellationToken);
-        await rooms.MaintainAsync(FlushAsync, stopping: true, cancellationToken);
-    }
-
-    private async Task FlushAsync(OcsRoom room, CancellationToken ct)
-    {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(10));
-        try
-        {
-            if (await checkpoint.FlushAsync(room, deadline.Token)) return;
-            logger.LogWarning("Office collaboration could not checkpoint pending revisions for {ResourceId}.",
-                room.Pending?.Ticket.ResourceId);
-        }
-        catch (Exception error) when (!ct.IsCancellationRequested)
-        {
-            logger.LogWarning("Office collaboration checkpoint for {ResourceId} failed with {ErrorType}.",
-                room.Pending?.Ticket.ResourceId, error.GetType().Name);
-        }
-        room.RetryAfter(time.GetUtcNow().AddMinutes(1));
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 }
 
@@ -185,27 +146,27 @@ internal sealed partial class OcsRoom
     private sealed record Member(Guid Ticket, string ClientId, DateTimeOffset Expires)
     {
         internal Dictionary<string, OcsBlob> Staged { get; } = new(StringComparer.Ordinal);
-        internal OcsClock? Clock { get; set; }
+        internal Dictionary<(Guid Client, Guid Prefix), long> Clocks { get; } = [];
     }
 
     private int stagedBytes;
     private int stagedCount;
 
     internal string Id { get; private set; } = "";
+    internal string Format { get; private set; } = OcsFormats.Excel;
     internal long Generation { get; private set; }
     internal uint ContentVersion { get; private set; }
     private DocumentAuthorizationBinding? policy;
     private string? path;
     internal long Sequence { get; private set; }
     internal int Count => members.Count;
-    internal void RetryAfter(DateTimeOffset due)
-    {
-        if (Pending is { } pending) Pending = pending with { Due = due };
-    }
-    internal bool IsEmpty => Count == 0;
-    internal void Leave(string participant)
+    private DateTimeOffset? rejoinUntil;
+    internal bool IsEmpty => Count == 0 && !Pending;
+
+    internal void Leave(string participant, DateTimeOffset now)
     {
         if (!members.Remove(participant, out var member)) return;
+        if (Count == 0 && Pending) rejoinUntil = now.AddMinutes(5);
         foreach (var blob in member.Staged.Values)
         {
             stagedBytes -= blob.ReservedBytes;
@@ -216,14 +177,19 @@ internal sealed partial class OcsRoom
 
     internal void Clear()
     {
-        foreach (var id in members.Keys) Leave(id);
+        foreach (var id in members.Keys) Leave(id, DateTimeOffset.MinValue);
         foreach (var value in Alternate.Values) value.Blob.Dispose();
         Alternate.Clear();
         Main.Clear();
+        Presentation?.Dispose();
+        Presentation = null;
         history.Clear();
-        Log = null;
-        Pending = null;
-        VerifiedSheet = null;
+        receipts.Clear();
+        AlternateBytes = 0;
+        ExpandedBytes = 0;
+        lastRevision = null;
+        rejoinUntil = null;
+        Sequence = HostSequence = 0;
     }
 
     internal OcsReply Stage(string participant, OcsUpload upload, DateTimeOffset now)
@@ -248,52 +214,62 @@ internal sealed partial class OcsRoom
         return new(200, new { BlobTtl = Math.Max(0, (int)(members[participant].Expires - now).TotalSeconds) });
     }
 
-    internal void Expire(DateTimeOffset now)
+    internal bool Expire(DateTimeOffset now)
     {
         foreach (var (id, member) in members)
-            if (member.Expires <= now) Leave(id);
+            if (member.Expires <= now) Leave(id, now);
+        if (rejoinUntil is null || rejoinUntil > now) return false;
+        Clear();
+        return true;
     }
 
     internal bool Matches(DocumentHead head) =>
         Generation == head.LifecycleGeneration && ContentVersion == head.ContentVersion &&
         path == head.Path && policy == head.Security.AuthorizationPolicy;
 
-    internal string? Join(DocumentHead head, OcsTicket ticket, string client, string? requestedSession, bool existing)
+    internal string? Join(DocumentHead head, OcsTicket ticket, string client, string? requestedSession, bool existing, string format = OcsFormats.Excel)
     {
         if (IsEmpty || !Matches(head))
         {
             if (existing || requestedSession is not null) return null;
-            Clear();
+            // After a policy migration retire every previous proof. A freshly
+            // authorized participant can still checkpoint the same document bytes.
+            if (Pending && Generation == head.LifecycleGeneration)
+            {
+                if (ContentVersion != head.ContentVersion) return null;
+                foreach (var old in members.Keys) Leave(old, DateTimeOffset.MinValue);
+                receipts.Clear();
+            }
+            else
+            {
+                Clear();
+                Sequence = HostSequence = 1;
+            }
             Generation = head.LifecycleGeneration;
             ContentVersion = head.ContentVersion;
             path = head.Path;
             policy = head.Security.AuthorizationPolicy;
+            Format = format;
             Id = Guid.NewGuid().ToString("D");
-            Sequence = HostSequence = 1;
         }
-        else if (requestedSession is not null && requestedSession != Id) return null;
+        else if (format != Format || requestedSession is not null && requestedSession != Id) return null;
 
         foreach (var (key, member) in members)
             if (member.Ticket == ticket.Id && member.ClientId == client) return key;
         if (Count >= MaxClients) return null;
         var id = Guid.NewGuid().ToString("D");
+        rejoinUntil = null;
         members.Add(id, new(ticket.Id, client, ticket.ExpiresUtc));
         return id;
     }
 
-    internal bool Contains(OcsTicket ticket, string client, string session, string participant) =>
+    internal bool IsMember(string client, string session, string participant, Guid proofTicket, DateTimeOffset now) =>
         session == Id && members.TryGetValue(participant, out var member) &&
-        member.Ticket == ticket.Id && member.ClientId == client;
+        member.ClientId == client && member.Ticket == proofTicket && member.Expires > now;
 
-    // Called under the room gate after validating the session proof and the new write grant.
-    // Keep the participant's staged blobs, replay history and clock across the handoff.
-    internal bool TryRenew(OcsTicket ticket, string client, string session, string participant, DateTimeOffset now)
+    // The session proof and the new write grant were checked under this gate.
+    internal void Renew(string participant, OcsTicket ticket)
     {
-        if (session != Id || !members.TryGetValue(participant, out var member) || member.ClientId != client ||
-            member.Expires <= now || !OcsAccess.CanRenew(ticket, member.Expires)) return false;
-        members[participant] = member with { Ticket = ticket.Id, Expires = ticket.ExpiresUtc };
-        if (Pending is { } pending && pending.Ticket.Id == member.Ticket && pending.Client == client)
-            Pending = pending with { Ticket = ticket };
-        return true;
+        members[participant] = members[participant] with { Ticket = ticket.Id, Expires = ticket.ExpiresUtc };
     }
 }

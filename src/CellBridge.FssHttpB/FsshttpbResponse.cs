@@ -94,7 +94,7 @@ public sealed class FsshttpbResponse
 
     private bool OwnsWriter() => Status || SubResponses.TrueForAll(static subResponse => subResponse.Status || subResponse.Data is
             null or QueryAccessSubResponseData or QueryChangesSubResponseData or PutChangesSubResponseData
-                or AllocateExtendedGuidRangeSubResponseData or UnknownSubResponseData);
+                or AllocateExtendedGuidRangeSubResponseData or GetCollabVectorClockResponseData or UnknownSubResponseData);
 
     /// <summary>Prepares wire framing and borrows element buffers until the caller finishes writing.</summary>
     public IReadOnlyList<ReadOnlyMemory<byte>> PrepareSegments(
@@ -446,6 +446,7 @@ public static class SubResponseDataFactory
         RequestTypes.QueryAccess => QueryAccessSubResponseData.Deserialize(reader),
         RequestTypes.QueryChanges => QueryChangesSubResponseData.Deserialize(reader),
         RequestTypes.PutChanges => PutChangesSubResponseData.Deserialize(reader),
+        RequestTypes.GetCollabVectorClock => GetCollabVectorClockResponseData.Deserialize(reader),
         RequestTypes.AllocateExtendedGuidRange => AllocateExtendedGuidRangeSubResponseData.Deserialize(reader),
         _ => new UnknownSubResponseData(),
     };

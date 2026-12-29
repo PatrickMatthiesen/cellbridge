@@ -10,7 +10,7 @@ using Microsoft.AspNetCore.WebUtilities;
 namespace CellBridge.AspNetCore;
 
 internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtectionProvider protection,
-    TimeProvider time, CellBridgeOptions options) : IOfficeCollaborationPropertiesProvider, IDisposable
+    TimeProvider time, CellBridgeOptions options, OcsPackage package) : IOfficeCollaborationPropertiesProvider, IDisposable
 {
     internal const string Path = "/_cellbridge/ocs";
     private const string EndpointProperty = "OfficeCollaborationServiceEndpointUrl";
@@ -78,6 +78,9 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         if (admission is null) return null;
 
         var head = admission.Control.Head;
+        if (head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase) &&
+            !await package.Presentations.CanOpenAsync(head, cancellationToken))
+            return null;
         var source = DocumentRequestResolver.CanonicalUrl(head, publicBase);
         var endpoint = publicBase + Path;
         if (source.Length > MaxUrlLength || endpoint.Length > MaxUrlLength) return null;
@@ -140,9 +143,10 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         return WebEncoders.Base64UrlEncode(SessionProtector(ticket.Endpoint).Protect(JsonSerializer.SerializeToUtf8Bytes(proof)));
     }
 
-    internal bool ValidateSession(OcsTicket ticket, string clientId, string sessionId, string clientSessionId,
-        string sessionToken)
+    internal bool TryReadSession(OcsTicket ticket, string clientId, string sessionId, string clientSessionId,
+        string sessionToken, out Guid proofTicket)
     {
+        proofTicket = default;
         if (!options.EnableExperimentalOfficeCollaboration || !IsLive(ticket.ExpiresUtc) ||
             !ValidSessionFields(clientId, sessionId, clientSessionId) ||
             sessionToken is not { Length: > 0 and <= MaxSessionTokenLength } || !IsProtectedToken(sessionToken))
@@ -151,8 +155,12 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         {
             var proof = JsonSerializer.Deserialize<SessionProof>(
                 SessionProtector(ticket.Endpoint).Unprotect(WebEncoders.Base64UrlDecode(sessionToken)));
-            return proof is not null && (proof.Ticket == ticket.Id || CanRenew(ticket, proof.Expires)) &&
-                CryptographicOperations.FixedTimeEquals(proof.Binding, SessionBinding(ticket, clientId, sessionId, clientSessionId));
+            if (proof is null || !IsLive(proof.Expires) ||
+                (proof.Ticket == ticket.Id ? ticket.ExpiresUtc != proof.Expires : ticket.ExpiresUtc <= proof.Expires) ||
+                !CryptographicOperations.FixedTimeEquals(proof.Binding, SessionBinding(ticket, clientId, sessionId, clientSessionId)))
+                return false;
+            proofTicket = proof.Ticket;
+            return true;
         }
         catch (Exception error) when (error is CryptographicException or ArgumentException or FormatException or JsonException)
         {
@@ -160,11 +168,7 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         }
     }
 
-    // Excel refreshes WopiAccessToken just before expiry and keeps its session headers.
-    // The room must still contain the live participant and compare against its latest ticket.
-    internal static bool CanRenew(OcsTicket ticket, DateTimeOffset previousExpiry) =>
-        ticket.ExpiresUtc > previousExpiry &&
-        ticket.ExpiresUtc - TicketLifetime >= previousExpiry.AddMinutes(-1);
+    internal bool NeedsRefresh(OcsTicket ticket) => ticket.ExpiresUtc - time.GetUtcNow() <= TimeSpan.FromMinutes(1);
 
     private static byte[] SessionBinding(OcsTicket ticket, string clientId, string sessionId, string clientSessionId)
     {

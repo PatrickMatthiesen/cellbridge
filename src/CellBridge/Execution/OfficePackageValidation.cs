@@ -12,10 +12,6 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
-// Identifiers follow index.Entries. A null identifier marks an entry reused from the parent.
-internal delegate ImmutableArray<string>? OfficeCollaborationIndexBuilder(
-    ValidatedZipIndex index, ValidatedZipIndex? parent, IReadOnlyList<string?> identifiers);
-
 /// <summary>
 /// Central-directory-first, incremental ZIP package validator.
 /// Reuses verified uncompressed sizes, digests, and image metadata for untouched entries
@@ -32,6 +28,7 @@ internal static class OfficePackageValidation
     private const uint LocalHeaderSignature = 0x04034b50;
     private const uint DataDescriptorSignature = 0x08074b50;
     private const int MaxZipEntries = 100_000;
+    internal const int MaxCollaborationEntries = 4094;
     private const int StandardMetadataCacheSize = 512;
     private const string FormatMismatch = "The proposed package does not match the document's file type.";
 
@@ -57,11 +54,12 @@ internal static class OfficePackageValidation
         long maxExpandedBytes,
         ValidatedZipIndex? parentIndex,
         CancellationToken cancellationToken,
-        OfficeCollaborationIndexBuilder? collaborationIndexBuilder = null)
+        bool collectCollaborationIds = false,
+        DocumentPackage? parentPackage = null)
     {
         var result = await ValidateCoreAsync(content, content.ChunkMap, DocumentExtension(documentUrl), maxExpandedBytes,
-            parentIndex, cancellationToken, collaborationIndexBuilder);
-        return result.ToIndex(content.ChunkMap, parentIndex);
+            parentIndex, cancellationToken, collectCollaborationIds, parentPackage);
+        return result.ToIndex(content.ChunkMap);
     }
 
     internal static async ValueTask<ValidatedZipIndex> ValidateRecoveryPackageAsync(
@@ -77,10 +75,10 @@ internal static class OfficePackageValidation
         string documentUrl,
         long maxExpandedBytes,
         CancellationToken cancellationToken,
-        OfficeCollaborationIndexBuilder? collaborationIndexBuilder = null)
+        bool collectCollaborationIds = false)
     {
         return await ValidateCoreAsync(content, chunkMap: null, DocumentExtension(documentUrl), maxExpandedBytes,
-            parentIndex: null, cancellationToken, collaborationIndexBuilder);
+            parentIndex: null, cancellationToken, collectCollaborationIds);
     }
 
     private static string DocumentExtension(string documentUrl) => Path.GetExtension(documentUrl);
@@ -89,14 +87,15 @@ internal static class OfficePackageValidation
     // Bind new records to their final leaf slices only after resolving the graph.
     internal sealed class ValidatedDocumentResult(long totalExpandedBytes, List<ValidatedZipEntry> entries,
         IReadOnlyList<int> chunkBoundaries, ValidatedMacroPackage? macroPackage, string? macroRelationshipScope,
-        OfficeCollaborationIndexBuilder? collaborationIndexBuilder, string?[]? collaborationBlobIds)
+        bool collectsCollaborationIds)
     {
         internal IReadOnlyList<int> ChunkBoundaries => chunkBoundaries;
         internal ValidatedMacroPackage? MacroPackage => macroPackage;
         internal IReadOnlyList<ValidatedZipEntry> Entries => entries;
         internal string? MacroRelationshipScope => macroRelationshipScope;
+        internal bool CollectsCollaborationIds => collectsCollaborationIds;
 
-        internal ValidatedZipIndex ToIndex(FileChunkMap chunkMap, ValidatedZipIndex? parentIndex = null)
+        internal ValidatedZipIndex ToIndex(FileChunkMap chunkMap)
         {
             var builder = ImmutableArray.CreateBuilder<ValidatedZipEntry>(entries.Count);
             foreach (var validated in entries)
@@ -106,13 +105,9 @@ internal static class OfficePackageValidation
                     entry = entry with { LocalRecordSlices = chunkMap.GetCoveringSlices(entry.LocalHeaderOffset, entry.LocalRecordLength) };
                 builder.Add(entry);
             }
-            var index = new ValidatedZipIndex(ValidatedZipIndex.CurrentFormatVersion, chunkMap.PackageDigest,
+            return new ValidatedZipIndex(ValidatedZipIndex.CurrentFormatVersion, chunkMap.PackageDigest,
                 chunkMap.TotalLength, totalExpandedBytes, builder.MoveToImmutable())
                 { MacroPackage = macroPackage, MacroRelationshipScopeSha256 = macroRelationshipScope };
-            return collaborationBlobIds is null ? index : index with
-            {
-                ProtectedCollaborationIds = collaborationIndexBuilder!(index, parentIndex, collaborationBlobIds),
-            };
         }
     }
 
@@ -136,12 +131,13 @@ internal static class OfficePackageValidation
         long maxExpandedBytes,
         ValidatedZipIndex? parentIndex,
         CancellationToken cancellationToken,
-        OfficeCollaborationIndexBuilder? collaborationIndexBuilder = null)
+        bool collectCollaborationIds = false,
+        DocumentPackage? parentPackage = null)
     {
         try
         {
             return await InspectAsync(content, chunkMap, requiredExtension, maxExpandedBytes, parentIndex, cancellationToken,
-                collaborationIndexBuilder);
+                collectCollaborationIds, parentPackage);
         }
         catch (Exception error) when (error is OverflowException or DecoderFallbackException)
         {
@@ -151,7 +147,7 @@ internal static class OfficePackageValidation
 
     private static async ValueTask<ValidatedDocumentResult> InspectAsync(Stream content, FileChunkMap? chunkMap,
         string? requiredExtension, long maxExpandedBytes, ValidatedZipIndex? parentIndex, CancellationToken cancellationToken,
-        OfficeCollaborationIndexBuilder? collaborationIndexBuilder)
+        bool collectCollaborationIds, DocumentPackage? parentPackage)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!content.CanSeek)
@@ -192,8 +188,10 @@ internal static class OfficePackageValidation
         var parent = parentIndex?.Entries.ToDictionary(e => e.FullName, StringComparer.Ordinal);
         long totalExpanded = 0;
         var validated = new List<ValidatedZipEntry>(byLocal.Length);
-        var collaborationBlobIds = collaborationIndexBuilder is not null && requiredFormat?.Extension == ".xlsx"
-            ? new string?[byLocal.Length] : null;
+        collectCollaborationIds = collectCollaborationIds && (requiredFormat?.Extension is ".xlsx" or ".pptx") &&
+            byLocal.Length <= MaxCollaborationEntries;
+        bool reuseCollaborationIds = collectCollaborationIds && parentPackage is not null &&
+            parentIndex?.HasVerifiedCollaborationIds(parentPackage) == true;
         var localHeaderFixed = new byte[30];
         var crc = new Crc32();
         var copyBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
@@ -221,8 +219,12 @@ internal static class OfficePackageValidation
                     chunkMap.MatchesCoveringSlices(entry.LocalHeaderOffset, previous.LocalRecordLength, previous.LocalRecordSlices))
                 {
                     totalExpanded += previous.UncompressedBytes;
-                    validated.Add(entry.LocalHeaderOffset == previous.LocalHeaderOffset ? previous :
-                        previous with { LocalHeaderOffset = entry.LocalHeaderOffset });
+                    validated.Add(entry.LocalHeaderOffset == previous.LocalHeaderOffset &&
+                        (reuseCollaborationIds || previous.CollaborationBlobId is null) ? previous : previous with
+                        {
+                            LocalHeaderOffset = entry.LocalHeaderOffset,
+                            CollaborationBlobId = reuseCollaborationIds ? previous.CollaborationBlobId : null,
+                        });
                     continue;
                 }
 
@@ -271,12 +273,10 @@ internal static class OfficePackageValidation
                 }
                 int localRecordLength = checked((int)(localHeaderLength + entry.CompressedSize + descriptorLength));
 
-                var collaborationHash = collaborationBlobIds is null ? null : new OcsBlobHash();
+                var collaborationHash = collectCollaborationIds ? new OcsBlobHash() : null;
                 var (uncompressedBytes, sha256, imageInfo) = await InflateAndVerifyEntryAsync(
                     content, payloadOffset, entry, maxExpandedBytes, totalExpanded, copyBuffer, crc,
                     collaborationHash, cancellationToken);
-                if (collaborationBlobIds is not null)
-                    collaborationBlobIds[i] = collaborationHash!.Finish();
                 totalExpanded = checked(totalExpanded + uncompressedBytes);
 
                 validated.Add(new ValidatedZipEntry(
@@ -290,7 +290,7 @@ internal static class OfficePackageValidation
                     entry.LocalHeaderOffset,
                     localHeaderLength,
                     localRecordLength,
-                    LocalRecordSlices: default) { Image = imageInfo });
+                    LocalRecordSlices: default) { Image = imageInfo, CollaborationBlobId = collaborationHash?.Finish() });
             }
         }
         finally
@@ -301,8 +301,7 @@ internal static class OfficePackageValidation
         var (macroPackage, macroScope) = await ValidateOfficeMetadataAsync(content, validated, requiredFormat,
             parent, parentIndex?.MacroRelationshipScopeSha256, maxExpandedBytes, cancellationToken);
         return new ValidatedDocumentResult(totalExpanded, validated,
-            boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage, macroScope,
-            collaborationIndexBuilder, collaborationBlobIds);
+            boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage, macroScope, collectCollaborationIds);
     }
 
     internal static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(

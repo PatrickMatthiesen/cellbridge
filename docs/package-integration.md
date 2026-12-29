@@ -463,7 +463,7 @@ Account policy belongs to the account system.
 CellBridge and its storage and authentication dependencies have not been qualified
 under Native AOT.
 
-### Experimental Excel collaboration
+### Experimental Office collaboration
 
 The Office Collaboration Service is off by default. Use one host and stored
 grants or an immutable versioned authorization policy. The Redis RTC backplane
@@ -482,40 +482,52 @@ builder.Services.AddCellBridge(provider, requireDurability: true, configure: opt
 WebDemo reads `Protocol:EnableExperimentalOfficeCollaboration`. Set
 `Parameters__EnableExperimentalOfficeCollaboration=true` in the environment
 before starting the AppHost to enable the same option through Aspire.
-Keep RTC enabled for the tested Excel workflow. Native Office chooses when
-to join a session. Opening a workbook alone may use only MS-FSSHTTP.
+Keep RTC enabled for the tested desktop workflow. Office chooses whether
+to join a session. Opening a file alone may use only MS-FSSHTTP.
 
-OCS advertises indexed `.xlsx` files only to writers. Use an unprotected
-single-sheet workbook for pending edits. Excel can send plain text, numbers,
-booleans and clears. The host rejects unsupported revision records, including
-formula changes. Tables, filters, merged ranges and protected or ambiguous
-worksheets can prevent the server from applying pending cell changes.
-Word and PowerPoint continue to use their existing file synchronization paths.
+Discovery requires current write permission. Read-only participants, Word,
+macro-enabled files and opaque host content receive no OCS ticket. The
+endpoint supports indexed `.xlsx` files and `.pptx` files with supported
+slide, master and layout identities. Older presentations without creation IDs
+can continue to use MS-FSSHTTP. See the [desktop checks](interoperability.md#experimental-office-collaboration).
 
-Accepted edits first live in a bounded in-memory room. Other OCS participants
-can read them immediately. Downloads, version history and other editors see
-the last published package. A competing file save or restore receives a
-conflict until the pending changes reach storage. The host publishes Excel's
-compressed changes or attempts a checkpoint after one minute, on a host-save
-request, when the pending writer or last participant leaves and during orderly
-shutdown. Publication requires a current write grant, Excel schema lease and
-matching document head. A crash, expired authority or failed checkpoint can
-lose pending edits. A new host starts with the last committed revision.
+**Save Excel workbooks before leaving or restarting the host.** Excel
+shares compressed revision streams through an in-memory room. Other OCS
+participants can see pending edits. Downloads, version history and other
+editors see the last published file. Only a native Excel package update
+publishes the workbook. CellBridge does not replay cell operations or
+synthesize a workbook from the stream. If Excel saves only a prefix of
+the revisions, later edits stay pending when the supplied revision
+metadata identifies that prefix. PowerPoint supplies package changes
+directly. The host restores package names and content types before
+publishing them.
 
-The endpoint has its own request admission pool. Each room supports 32 clients
-and retains up to 64 changes with 4,096 changed names in total. The host allows
-256 active rooms. Uploads and staged blobs are limited to 1,024 blobs and
-16 MiB per request or room. Pooled blob pages have a shared 128 MiB limit.
-Control JSON is limited to 64 KiB on requests and 4 MiB on responses.
-The Excel revision log can contain up to 64 parts and 10,000 revisions.
-Both its compressed and expanded sizes must fit in 4 MiB, with up to 1 MiB
-per part. A workbook and its revision log can have up to 4,094 entries in total.
-OCS tickets expire after 20 minutes. In the last minute, Excel can obtain a
-fresh `WopiAccessToken` and keep the session headers. CellBridge checks the
-same identity, access limit, policy, document generation and URLs and requires
-current write access. The previous ticket stops working for that participant
-after the switch. An expired participant must join again.
-See the [protocol details](office-protocol-profiles.md#experimental-excel-revision-stream).
+While a room has pending edits, conflicting file saves, restores and
+renames are blocked. A request to force a host save returns HTTP 409
+when a native save is still needed. The last writer to leave a pending
+room also receives 409 and loses its participant slot. An authorized
+writer has five minutes to rejoin and save. After that interval the host
+discards the pending changes and logs a warning. A process exit loses
+all pending changes immediately, even during orderly shutdown. Restarting
+the host restores only the last committed version.
+
+Each ticket lasts 20 minutes. Office can refresh early with a new
+`WopiAccessToken` for the same identity, access limit, policy, document
+generation and URLs. The service requests a refresh in the final minute.
+Use the replacement `MOCSI-SessionToken` from the successful response.
+The previous proof then stops working. A participant whose proof has
+expired must join again.
+
+The endpoint has a separate request admission pool. A host supports 256
+rooms and up to 32 participants per room. A room keeps the last 64
+changes, subject to a total of 4,096 changed names. Older clients receive
+a full dictionary. Control JSON is limited to 64 KiB on requests and
+4 MiB on responses. Each upload and each room's staging area allow up to
+1,024 blobs and 16 MiB. Retained Excel alternate parts are limited to
+16 MiB of pooled storage and 64 MiB expanded. PowerPoint relationship
+and content type XML is limited to 1 MiB per part. Blob pages share a
+128 MiB host budget. A dictionary can contain up to 4,094 entries.
+See the [protocol details](office-protocol-profiles.md#experimental-office-collaboration).
 
 ## Manage named-user document access
 

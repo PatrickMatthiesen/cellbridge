@@ -22,7 +22,7 @@ namespace CellBridge.FssHttp.Tests;
 public sealed partial class OcsEndpointTests
 {
     [Collection("OCS performance")]
-    public sealed class OcsPerformanceTests(ITestOutputHelper output)
+    public sealed partial class OcsPerformanceTests(ITestOutputHelper output)
     {
         private const string MediaPart = "xl/media/test.bmp";
         private const string NoBlobs = """{"BlobOptions":{"NoBlobsInResponse":true}}""";
@@ -71,41 +71,32 @@ public sealed partial class OcsEndpointTests
         }
 
         [Fact]
-        public async Task Fresh_manifest_cache_reuses_protected_identifiers_and_rebuilds_after_a_key_change()
+        public async Task Fresh_manifest_uses_persisted_identifiers_without_reading_payloads()
         {
             await using var scenario = await StartAsync(2048);
-            var keys = scenario.Fixture.Services.GetRequiredService<IDataProtectionProvider>();
-            using var fresh = new OcsPackage(scenario.Provider, keys);
-            var restored = await MeasureAsync(scenario, "New host (same keys)", () =>
+            using var fresh = new OcsPackage(scenario.Provider, new());
+            var restored = await MeasureAsync(scenario, "New host", () =>
                 fresh.ReadManifestAsync(scenario.Head, CancellationToken.None).AsTask());
             Assert.Equal(0, restored.Cost.Reads);
             Assert.Equal(0, restored.Cost.Writes);
-
-            using var rotated = new OcsPackage(scenario.Provider, new EphemeralDataProtectionProvider());
-            var rebuilt = await MeasureAsync(scenario, "New host (old keys unavailable)", () =>
-                rotated.ReadManifestAsync(scenario.Head, CancellationToken.None).AsTask());
-            Assert.True(rebuilt.Cost.MediaReads > 0);
-            Assert.Equal(restored.Result, rebuilt.Result);
-            var warm = await MeasureAsync(scenario, "Rebuilt manifest (warm)", () =>
-                rotated.ReadManifestAsync(scenario.Head, CancellationToken.None).AsTask());
-            Assert.Equal(0, warm.Cost.Reads);
-            Assert.Equal(rebuilt.Result, warm.Result);
+            Assert.Contains("main/" + MediaPart, restored.Result.Entries.Keys);
         }
 
         [Fact]
-        public async Task Protected_identifiers_cannot_be_substituted_across_packages()
+        public async Task Fresh_manifest_reads_the_original_payloads_of_legacy_indexes()
         {
-            await using var scenario = await StartAsync(128);
-            var keys = scenario.Fixture.Services.GetRequiredService<IDataProtectionProvider>();
-            using var fresh = new OcsPackage(scenario.Provider, keys);
-            var head = scenario.Head;
-            var index = Assert.IsType<ValidatedZipIndex>(await scenario.Provider.Documents.ReadPackageIndexAsync(
-                head.ResourceId, head.LifecycleGeneration, head.Package.PackageDigest));
-            Assert.NotNull(index.ProtectedCollaborationIds);
-            var wrong = index with { PackageDigest = new string('0', 64) };
-            var reused = new string?[index.Entries.Length];
-            Assert.Null(fresh.BuildProtectedIndex(index, wrong, reused));
-            Assert.NotNull(fresh.BuildProtectedIndex(index, index, reused));
+            await using var scenario = await StartAsync(128, batched: true, legacyZipIndex: true);
+            Assert.Null(scenario.Head.Package.ZipCollaborationIdsSha256);
+            using var fresh = new OcsPackage(scenario.Provider, new());
+            var rebuilt = await MeasureAsync(scenario, "New host, legacy ZIP index", () =>
+                fresh.ReadManifestAsync(scenario.Head, CancellationToken.None).AsTask());
+            Assert.True(rebuilt.Cost.MediaReads > 0);
+            Assert.Equal(0, rebuilt.Cost.Writes);
+            var media = rebuilt.Result.Entries["main/" + MediaPart];
+            var expected = new CellBridge.FssHttpB.OfficeCollaboration.OcsBlobHash();
+            var original = ReadZipMember(scenario.Fixture.Workbook, MediaPart);
+            expected.Append(original.Payload.Span);
+            Assert.Equal(expected.Finish(), media.BlobReference);
         }
 
         [Fact]
@@ -199,10 +190,8 @@ public sealed partial class OcsEndpointTests
             Assert.InRange(large.Save.Allocations - small.Save.Allocations, long.MinValue, 2 * 1024 * 1024);
         }
 
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task Plain_cell_and_its_checkpoint_never_read_the_embedded_image(bool nativeSave)
+        [Fact]
+        public async Task Plain_cell_and_its_checkpoint_never_read_the_embedded_image()
         {
             await using var scenario = await StartAsync(2048);
             var client = scenario.Client;
@@ -222,16 +211,11 @@ public sealed partial class OcsEndpointTests
             var pending = AssertNextRevision(start, live.Result);
             Assert.Equal(0, live.Cost.MediaReads);
             Assert.Equal(0, live.Cost.Writes);
-            Assert.InRange(live.Cost.BytesRead, 0, 64 * 1024);
+            Assert.Equal(0, live.Cost.BytesRead);
             Assert.InRange(live.Allocations, 0, 2 * 1024 * 1024);
 
-            var saved = await MeasureAsync(scenario, nativeSave ? "Native cell save" : "Server cell save", async () =>
+            var saved = await MeasureAsync(scenario, "Native cell save", async () =>
             {
-                if (!nativeSave)
-                {
-                    var flush = JsonSerializer.Serialize(new { BaseRevisionId = new[] { pending }, ForceHostSaveBeforeReturn = true });
-                    return (await GetRevisionAsync(client, ticket, session, flush)).Control;
-                }
                 UpdatePart[] changes = [CreateRevisionIndex(saved: true), CreateWorksheetPart(), CreateSavedWorkbookPart()];
                 var save = UpdateControl(pending, session.ClientId, prefix, 2, "save-cell", changes);
                 using var request = SessionRequestWithBlobs(ticket, session, "UPDATE", save, changes);
@@ -290,12 +274,11 @@ public sealed partial class OcsEndpointTests
             Assert.Single(Items(overlay.Result.Control));
             Assert.Single(overlay.Result.Blobs);
             AssertWorkbookBlob(overlay.Result.Control, overlay.Result.Blobs, replacement);
-            using var fresh = new OcsPackage(scenario.Provider,
-                scenario.Fixture.Services.GetRequiredService<IDataProtectionProvider>());
+            using var fresh = new OcsPackage(scenario.Provider, new());
             var restored = await MeasureAsync(scenario, "New host after checkpoint", () =>
                 fresh.ReadManifestAsync(current.Head, CancellationToken.None).AsTask());
             Assert.Equal(0, restored.Cost.Reads);
-            Assert.Equal(value, restored.Result["main/" + WorkbookPart]);
+            Assert.Equal(value, restored.Result.Entries["main/" + WorkbookPart]);
             return (save, overlay);
         }
 
@@ -324,10 +307,9 @@ public sealed partial class OcsEndpointTests
             var provider = TestStorage.Memory();
             var head = Assert.IsType<DocumentHead>(await new CellBridgeDocumentService(provider)
                 .CreateAsync(WorkbookPath, replacement, TestActor.Value));
-            using var package = new OcsPackage(provider, new EphemeralDataProtectionProvider());
-            var room = new OcsRoom();
-            await package.InitializeAsync(room, head, CancellationToken.None);
-            return room.Main["main/" + WorkbookPart];
+            using var package = new OcsPackage(provider, new());
+            using var manifest = await package.ReadManifestAsync(head, CancellationToken.None);
+            return manifest.Entries["main/" + WorkbookPart];
         }
 
         private static byte[] AddBlobFrame(byte[] control, string reference, ReadOnlySpan<byte> payload)
@@ -346,7 +328,12 @@ public sealed partial class OcsEndpointTests
             return frame;
         }
 
-        private static async Task<Scenario> StartAsync(int mediaHeight, bool batched = false)
+        private static Task<Scenario> StartAsync(int mediaHeight, bool batched = false, bool legacyZipIndex = false) =>
+            StartAsync(WithBitmap(MinimalXlsx.Create(), "xl/worksheets/sheet1.xml", MediaPart, mediaHeight),
+                WorkbookPath, MediaPart, batched, legacyZipIndex);
+
+        private static async Task<Scenario> StartAsync(byte[] package, string documentPath, string mediaPart,
+            bool batched = false, bool legacyZipIndex = false)
         {
             var backing = new InMemoryContentStore();
             var content = batched ? new BatchContent(backing) : new CountingContent(backing);
@@ -368,9 +355,9 @@ public sealed partial class OcsEndpointTests
                 app.UseAuthentication();
                 app.UseAuthorization();
                 app.MapCellBridge();
-                var workbook = WorkbookWithMedia(mediaHeight);
-                var documents = app.Services.GetRequiredService<CellBridgeDocumentService>();
-                var head = Assert.IsType<DocumentHead>(await documents.CreateAsync(WorkbookPath, workbook, TestActor.Value));
+                var documents = legacyZipIndex ? new CellBridgeDocumentService(provider) :
+                    app.Services.GetRequiredService<CellBridgeDocumentService>();
+                var head = Assert.IsType<DocumentHead>(await documents.CreateAsync(documentPath, package, TestActor.Value));
                 var clientId = Guid.NewGuid().ToString("B");
                 var acquire = new FssHttpSubRequest
                 {
@@ -389,7 +376,7 @@ public sealed partial class OcsEndpointTests
                 head = locked.Current.Head;
 
                 await using var selected = (ChunkMapStream)await provider.OpenSelectedPackageAsync(head, head.Package, default);
-                var media = Assert.Single(selected.ZipIndex!.Entries, entry => entry.FullName == MediaPart);
+                var media = Assert.Single(selected.ZipIndex!.Entries, entry => entry.FullName == mediaPart);
                 long payloadStart = media.LocalHeaderOffset + media.LocalHeaderLength;
                 long payloadEnd = payloadStart + media.CompressedSize;
                 content.MediaKeys = selected.ChunkMap.Slices.Where(slice =>
@@ -398,13 +385,15 @@ public sealed partial class OcsEndpointTests
                 Assert.NotEmpty(content.MediaKeys);
 
                 await app.StartAsync();
-                var fixture = new Fixture(app, head, workbook);
+                var fixture = new Fixture(app, head, package);
                 using var owner = fixture.Client("writer");
                 var ticket = await fixture.GetTicketAsync(owner);
                 var client = fixture.Client();
                 try
                 {
-                    var session = await JoinAsync(client, ticket, clientId);
+                    var session = documentPath == PresentationPath
+                        ? await JoinPresentationAsync(client, ticket, clientId)
+                        : await JoinAsync(client, ticket, clientId);
                     return new(fixture, provider, content, head, media, client, ticket, session);
                 }
                 catch
@@ -427,7 +416,7 @@ public sealed partial class OcsEndpointTests
             return Assert.Single(Assert.IsType<ValidatedZipIndex>(index).Entries, entry => entry.FullName == MediaPart);
         }
 
-        private static byte[] WorkbookWithMedia(int height)
+        private static byte[] WithBitmap(byte[] template, string ownerPart, string mediaPart, int height)
         {
             const int width = 1024, headerLength = 54;
             var bitmap = new byte[headerLength + width * height * 3];
@@ -441,15 +430,15 @@ public sealed partial class OcsEndpointTests
             BinaryPrimitives.WriteInt16LittleEndian(bitmap.AsSpan(28), 24);
             new Random(2).NextBytes(bitmap.AsSpan(headerLength));
             using var bytes = new MemoryStream();
-            bytes.Write(MinimalXlsx.Create());
+            bytes.Write(template);
             bytes.Position = 0;
             using (var package = Package.Open(bytes, FileMode.Open, FileAccess.ReadWrite))
             {
-                var sheet = package.GetPart(new Uri("/xl/worksheets/sheet1.xml", UriKind.Relative));
-                var image = package.CreatePart(new Uri("/" + MediaPart, UriKind.Relative), "image/bmp",
+                var owner = package.GetPart(new Uri("/" + ownerPart, UriKind.Relative));
+                var image = package.CreatePart(new Uri("/" + mediaPart, UriKind.Relative), "image/bmp",
                     CompressionOption.NotCompressed);
-                sheet.CreateRelationship(PackUriHelper.GetRelativeUri(sheet.Uri, image.Uri), TargetMode.Internal,
-                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image");
+                owner.CreateRelationship(PackUriHelper.GetRelativeUri(owner.Uri, image.Uri), TargetMode.Internal,
+                    OfficeRelationships + "/image");
                 using var payload = image.GetStream();
                 payload.Write(bitmap);
             }

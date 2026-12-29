@@ -53,7 +53,13 @@ protocol version 12 with minimum version 11. The HTTP endpoint uses the
 `SharePoint13_11` compatibility profile and writes version 13 with minimum 11.
 
 A complete QueryChanges response includes the storage index and a Knowledge
-structure as well as its data-element package. Bounded complete-element pages
+structure as well as its data-element package. When client knowledge covers
+every selected element, a version 14 request receives an empty package
+and a null index ID. Desktop Office resolves the ID against that package.
+Naming an absent index made Word and PowerPoint discard their knowledge and
+repeat the download. Versions 12 and 13 retain the known index ID.
+
+Bounded complete-element pages
 set `PartialResult` and withhold knowledge for omitted elements and the final
 waterline. The final page returns the storage index. Clients continue using
 returned knowledge; each page selects the

@@ -11,6 +11,7 @@ public sealed record AcceptedSave(Guid ResourceId, uint ContentVersion, Document
     string OperationKey, bool IsReplay)
 {
     public long LifecycleGeneration { get; init; } = 1;
+    internal ulong? FileKnowledge { get; init; }
 }
 
 public sealed record CellExecution(FsshttpbResponse Response, DocumentHead State, string? LockError = null)
@@ -36,8 +37,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
 
     internal bool UsesStoredGrants => _externalAuthorization is null && _access is null && _policy is StoredGrantAuthorizationPolicy;
 
-    // Called after ZIP validation binds workbook entries to their graph slices during preparation.
-    internal OfficeCollaborationIndexBuilder? CollaborationIndexBuilder { get; set; }
+    internal bool CollectOfficeCollaborationIds { get; set; }
 
     private void LogAuthorizationFailure(Guid resourceId, string operation, Exception error) =>
         logger?.LogWarning("Document authorization failed during {Operation} for resource {ResourceId} ({ErrorType}). Access denied.",
@@ -113,7 +113,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
             throw new InvalidOperationException("External documents require an explicit trusted scope."));
         security = security with { AuthorizationPolicy = binding };
         var prepared = await IndexedDocumentPublicationBuilder.CreateAsync(id, path, bytes, security,
-            provider.Content, provider.Limits, cancellationToken, CollaborationIndexBuilder);
+            provider.Content, provider.Limits, cancellationToken, CollectOfficeCollaborationIds);
         if (externalBinding is null && ResolvePolicy(prepared.Head) is null)
             throw new UnauthorizedAccessException("Document authorization could not be initialized.");
         var result = await provider.Documents.CreateAsync(prepared, cancellationToken);
@@ -219,6 +219,30 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                     response.SubResponses.Add(CellBridgeAuthorization.Denied(operation));
                     continue;
                 }
+                if (operation.RequestType == RequestTypes.GetCollabVectorClock ||
+                    operation.Data is QueryChangesSubRequestData { CollaborationSessionId: not null })
+                {
+                    // When a cached room has ended, Office downloads the current file
+                    // and asks for optional host properties and a collaboration clock.
+                    // Neither is stored with CellBridge's published file partition.
+                    if (CollaborationWrites is null || request.ProtocolVersion != 14 ||
+                        selectedKind != DocumentPartitionKind.FileContents || !SupportsOfficeCollaboration(state) ||
+                        request.SubRequests.Count != 1 || request.DataElementPackage?.DataElements.Count > 0)
+                    {
+                        response.SubResponses.Add(UnsupportedSubResponse(operation.RequestId, operation.RequestType));
+                        continue;
+                    }
+                    if (operation.RequestType == RequestTypes.GetCollabVectorClock)
+                    {
+                        response.SubResponses.Add(new()
+                        {
+                            RequestId = operation.RequestId,
+                            RequestType = operation.RequestType,
+                            Data = new GetCollabVectorClockResponseData(),
+                        });
+                        continue;
+                    }
+                }
                 if (operation.RequestType == RequestTypes.QueryChanges)
                 {
                     querySpool?.Observe(state);
@@ -229,6 +253,11 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                         var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor, state,
                             selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken, querySpool);
                         state = query.State;
+                        // Desktop Office (protocol 14) resolves this ID in the response package.
+                        // Naming an absent index makes it discard its knowledge and download again.
+                        if (request.ProtocolVersion == 14 && query.Response.DataElementPackage is { DataElements.Count: 0 } &&
+                            query.Response.SubResponses is [{ Data: QueryChangesSubResponseData data }])
+                            data.StorageIndexExtendedGuid = ExGuid.Null;
                         retainQueryPayloads = queries.Append(query.Response, operation.Data as QueryChangesSubRequestData, cancellationToken);
                     }
                     catch (StorageQuotaExceededException ex) when (querySpool is not null)

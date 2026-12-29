@@ -1,12 +1,11 @@
 using CellBridge.Client;
-using CellBridge.Client.Excel;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
 /// <summary>Publishes a native full save through the same file graph and receipt checks as other editors.</summary>
-internal sealed class OcsCheckpoint(CellBridgeDocumentService documents, OcsAccess access, OcsPackage package, OcsBlobBudget budget)
+internal sealed class OcsCheckpoint(CellBridgeDocumentService documents)
 {
     internal static bool IsWriter(OfficeRealTimeAdmission admission, string client)
     {
@@ -17,82 +16,18 @@ internal sealed class OcsCheckpoint(CellBridgeDocumentService documents, OcsAcce
                 string.Equals(owner.Id, CellBridgeDocumentSession.ExcelSchemaLockId, StringComparison.OrdinalIgnoreCase));
     }
 
-    internal async ValueTask<DocumentHead?> PublishAsync(OfficeRealTimeAdmission admission, OcsTicket ticket,
-        string client, IReadOnlyDictionary<string, CompressedPackagePart?> changes, OcsExcelLog? log, CancellationToken ct)
+    internal async ValueTask<AcceptedSave?> PublishAsync(OfficeRealTimeAdmission admission, OcsTicket ticket,
+        string client, Dictionary<string, CompressedPackagePart?> changes, OcsPresentation.Edit? presentation,
+        CancellationToken ct)
     {
-        if (!IsWriter(admission, client)) return null;
         var head = admission.Control.Head;
         var provider = documents.Provider;
         await using var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
         if (selection is not ChunkMapStream { ZipIndex: not null } parent) return null;
+        if (presentation is not null) await presentation.PrepareAsync(parent, changes, ct);
         using var view = parent.CreatePrefetchedView();
         using var edit = await CompressedPackageEdit.CreateAsync(view, changes, provider.Limits.MaxDocumentBytes, ct);
-        if (log is not null)
-        {
-            var uid = log.Edits[0].SheetUid;
-            if (log.Edits.Any(e => e.SheetUid != uid) ||
-                !await ExcelCollaborationCheckpoint.MatchesSaveAsync(edit, uid,
-                    log.Edits.TakeWhile(e => e.Revision <= log.SavedRevision).Select(e => e.Edit), ct))
-                return null;
-        }
-        return await CommitAsync(admission, ticket, client, edit, ct);
-    }
-
-    // Validate the target once per host version before accepting a change that exists only
-    // in the room. Keep just the worksheet identity between edits.
-    internal async ValueTask<bool> CanProjectAsync(OcsRoom room, DocumentHead head, OcsExcelLog log, CancellationToken ct)
-    {
-        var uid = log.Edits[^1].SheetUid;
-        if (log.Edits.Any(edit => edit.Revision > log.SavedRevision && edit.SheetUid != uid)) return false;
-        if (room.VerifiedSheet is { } known) return known == uid;
-        await using var selection = await documents.Provider.OpenSelectedPackageAsync(head, head.Package, ct);
-        if (selection is not ChunkMapStream { ZipIndex: not null } parent ||
-            !await ExcelCollaborationCheckpoint.CanCheckpointAsync(parent, uid, ct)) return false;
-        room.VerifiedSheet = uid;
-        return true;
-    }
-
-    // A native workbook save normally arrives before this path runs. If only a
-    // revision stream arrived, publish its pending cells against the original head.
-    internal async ValueTask<bool> FlushAsync(OcsRoom room, CancellationToken ct)
-    {
-        if (room.Pending is not { } pending || room.Log is not { } log) return true;
-        var admission = await access.AuthorizeAsync(pending.Ticket, ct);
-        if (admission is null || !room.Matches(admission.Control.Head) || !IsWriter(admission, pending.Client))
-            return false;
-        var head = admission.Control.Head;
-        var index = log.SavedIndex(room.Alternate[OcsExcelLog.IndexPath], budget, ct);
-        using var owner = index.Blob;
-        var edits = log.Edits.Where(e => e.Revision > log.SavedRevision).Select(e => (e.SheetUid, e.Edit)).ToArray();
-        await using var selection = await documents.Provider.OpenSelectedPackageAsync(head, head.Package, ct);
-        if (selection is not ChunkMapStream { ZipIndex: not null } parent) return false;
-        using var view = parent.CreatePrefetchedView();
-        using var edit = await ExcelCollaborationCheckpoint.CreateAsync(view, edits, log.DocumentId,
-            log.LastRevision, log.Edits[^1].RevisionId, ct);
-        if (edit is null) return false;
-        var published = await CommitAsync(admission, pending.Ticket, pending.Client, edit, ct);
-        if (published is null) return false;
-        try
-        {
-            var main = await package.ReadManifestAsync(published, ct);
-            room.FinishCheckpoint(published, main, index);
-        }
-        catch
-        {
-            // The graph is committed. A disconnected caller must not leave the old
-            // head marked pending or block a new checkout of the saved workbook.
-            room.Clear();
-            throw;
-        }
-        return true;
-    }
-
-    internal async ValueTask<DocumentHead?> CommitAsync(OfficeRealTimeAdmission admission, OcsTicket ticket,
-        string client, CompositePackageStream edit, CancellationToken ct)
-    {
-        var head = admission.Control.Head;
-        var provider = documents.Provider;
-        if (edit.ParentPackage != head.Package || !IsWriter(admission, client)) return null;
+        if (edit.ParentPackage != head.Package) return null;
         await OfficePackagePrefetch.WarmEditEdgesAsync(edit, ct);
         var delta = await CellBridgeDocumentSession.PrepareDeltaAsync(edit, head.Package,
             provider.Documents, provider.Limits.MaxGraphBytes, ct);
@@ -118,6 +53,6 @@ internal sealed class OcsCheckpoint(CellBridgeDocumentService documents, OcsAcce
             receipt.Package.PackageDigest != proposal.Digest ||
             receipt.Package.Length != edit.Length || receipt.Package != result.State.Package)
             return null;
-        return result.State;
+        return receipt;
     }
 }

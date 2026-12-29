@@ -86,6 +86,7 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
             new(OcsFrameType.Blob, name, ReadOnlyMemory<byte>.Empty),
         ]);
         var limits = new OcsFrameLimits(expected.Length, 4, 2, 3);
+        Assert.Equal(expected.LongLength, OcsPipeCodec.MeasureResponse(EmptyControl.Length, blobs, limits));
 
         using var stream = new MemoryStream();
         PipeWriter writer = PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true));
@@ -119,6 +120,7 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
         ]);
         var limits = new OcsFrameLimits(expected.Length, 3, 2, expectedJson.Length);
         OcsBlobSource[] blobs = [new(name, payload.Length, _ => ValueTask.FromResult<Stream>(new MemoryStream(payload)))];
+        Assert.Equal(expected.LongLength, OcsPipeCodec.MeasureResponse(control.Length, blobs, limits));
         using var destination = new MemoryStream();
         PipeWriter writer = PipeWriter.Create(destination, new StreamPipeWriterOptions(leaveOpen: true));
 
@@ -128,6 +130,19 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
         Assert.Equal(expected, destination.ToArray());
         control.Dispose();
         Assert.Throws<ObjectDisposedException>(() => control.Bytes);
+    }
+
+    [Fact]
+    public void MeasuresControlAndTerminatorAtExactLimits()
+    {
+        int wireLength = ControlFrame.Length + Terminator.Length;
+        var limits = new OcsFrameLimits(wireLength, 2, 1, EmptyControl.Length);
+
+        Assert.Equal(wireLength, OcsPipeCodec.MeasureResponse(EmptyControl.Length, [], limits));
+        Assert.Throws<InvalidDataException>(() => OcsPipeCodec.MeasureResponse(-1, [], limits));
+        Assert.Throws<InvalidDataException>(() => OcsPipeCodec.MeasureResponse((long)int.MaxValue + 1, [], limits));
+        Assert.Throws<InvalidDataException>(() => OcsPipeCodec.MeasureResponse(EmptyControl.Length, [],
+            new OcsFrameLimits(wireLength - 1, 2, 1, EmptyControl.Length)));
     }
 
     [Fact]
@@ -261,6 +276,7 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
     [InlineData("blob", 4294967296L, 128, 3, 4, 8)]
     [InlineData("blob", 0, 128, 2, 4, 8)]
     [InlineData("é", 0, 128, 3, 1, 8)]
+    [InlineData("🚀", 0, 128, 3, 3, 8)]
     [InlineData("blob", 9, 128, 3, 4, 8)]
     [InlineData("blob", 8, 61, 3, 4, 8)]
     public async Task RejectsOutOfBoundsSourcesBeforeOpeningThem(
@@ -271,6 +287,7 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
         PipeWriter writer = PipeWriter.Create(outputStream, new StreamPipeWriterOptions(leaveOpen: true));
         OcsBlobSource[] blobs = [new(name, length, _ => throw new InvalidOperationException("Opened an invalid source."))];
         using var control = OcsResponseControl.Serialize(new { }, 2);
+        Assert.Throws<InvalidDataException>(() => OcsPipeCodec.MeasureResponse(control.Length, blobs, limits));
         await Assert.ThrowsAsync<InvalidDataException>(() => OcsPipeCodec.WriteAsync(
             writer, EmptyControl, blobs, limits, CancellationToken.None).AsTask());
         await Assert.ThrowsAsync<InvalidDataException>(() => OcsPipeCodec.WriteAsync(
@@ -360,10 +377,14 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
     public async Task RejectsAnInvalidUnicodeBlobNameBeforeOpeningTheSource()
     {
         var pipe = new Pipe();
+        OcsBlobSource[] blobs = [new("\ud800", 0, _ => throw new InvalidOperationException("Opened an invalid source."))];
+        var measurementError = Assert.Throws<InvalidDataException>(() =>
+            OcsPipeCodec.MeasureResponse(EmptyControl.Length, blobs, OcsFrameLimits.Default));
+        Assert.Contains("name is not valid UTF-8", measurementError.Message);
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => OcsPipeCodec.WriteAsync(
-            pipe.Writer, EmptyControl, [new("\ud800", 0, _ => throw new InvalidOperationException("Opened an invalid source."))],
-            OcsFrameLimits.Default, CancellationToken.None).AsTask());
+            pipe.Writer, EmptyControl, blobs, OcsFrameLimits.Default, CancellationToken.None).AsTask());
         Assert.Contains("name is not valid UTF-8", error.Message);
+        Assert.Equal(0, pipe.Writer.UnflushedBytes);
         await pipe.Writer.CompleteAsync();
         await pipe.Reader.CompleteAsync();
     }

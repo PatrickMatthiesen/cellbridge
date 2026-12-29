@@ -155,25 +155,25 @@ public sealed class OcsAccessTests
         Assert.False(fixture.Ocs.TryReadTicket(request, out _));
 
         var session = fixture.Ocs.IssueSession(ticket, "client", "session", "client-session");
-        Assert.True(fixture.Ocs.ValidateSession(ticket, "client", "session", "client-session", session));
-        Assert.False(fixture.Ocs.ValidateSession(ticket, "other", "session", "client-session", session));
-        Assert.False(fixture.Ocs.ValidateSession(ticket, "client", "other", "client-session", session));
-        Assert.False(fixture.Ocs.ValidateSession(ticket, "client", "session", "other", session));
-        Assert.False(fixture.Ocs.ValidateSession(ticket, "client", "session", "client-session", properties[Token]));
+        Assert.True(fixture.Ocs.TryReadSession(ticket, "client", "session", "client-session", session, out _));
+        Assert.False(fixture.Ocs.TryReadSession(ticket, "other", "session", "client-session", session, out _));
+        Assert.False(fixture.Ocs.TryReadSession(ticket, "client", "other", "client-session", session, out _));
+        Assert.False(fixture.Ocs.TryReadSession(ticket, "client", "session", "other", session, out _));
+        Assert.False(fixture.Ocs.TryReadSession(ticket, "client", "session", "client-session", properties[Token], out _));
         var otherTicket = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
-        Assert.False(fixture.Ocs.ValidateSession(otherTicket, "client", "session", "client-session", session));
+        Assert.False(fixture.Ocs.TryReadSession(otherTicket, "client", "session", "client-session", session, out _));
 
         fixture.Clock.Advance(TimeSpan.FromMinutes(19));
         var noCeiling = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, TestActor.Value, [Token, Source]));
-        Assert.False(fixture.Ocs.ValidateSession(noCeiling, "client", "session", "client-session", session));
+        Assert.False(fixture.Ocs.TryReadSession(noCeiling, "client", "session", "client-session", session, out _));
         var refreshed = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
-        Assert.True(fixture.Ocs.ValidateSession(refreshed, "client", "session", "client-session", session));
-        Assert.False(fixture.Ocs.ValidateSession(refreshed, "other", "session", "client-session", session));
+        Assert.True(fixture.Ocs.TryReadSession(refreshed, "client", "session", "client-session", session, out _));
+        Assert.False(fixture.Ocs.TryReadSession(refreshed, "other", "session", "client-session", session, out _));
 
         fixture.Clock.Advance(TimeSpan.FromMinutes(1));
         Assert.False(fixture.Ocs.TryReadTicket(fixture.TicketRequest(properties), out _));
         Assert.Null(await fixture.Ocs.AuthorizeAsync(ticket, CancellationToken.None));
-        Assert.False(fixture.Ocs.ValidateSession(ticket, "client", "session", "client-session", session));
+        Assert.False(fixture.Ocs.TryReadSession(ticket, "client", "session", "client-session", session, out _));
     }
 
     [Fact]
@@ -233,13 +233,15 @@ public sealed class OcsAccessTests
         internal OcsAccess Ocs { get; }
         internal ObservedProperties OcsProperties { get; }
         private readonly OfficeRealTimeAccess _rtc;
+        private readonly OcsPackage _package;
 
         internal Fixture(IDocumentAuthorizationProvider? authority = null)
         {
             _requestServices = new ServiceCollection().AddSingleton(Options).BuildServiceProvider();
             Service = new(TestStorage.Memory(), documentAuthorizationProvider: authority, authorizationTimeProvider: Clock);
             var protection = new EphemeralDataProtectionProvider();
-            Ocs = new(Service, protection, Clock, Options);
+            _package = new(Service.Provider, new());
+            Ocs = new(Service, protection, Clock, Options, _package);
             OcsProperties = new(Ocs);
             _rtc = new(Service, protection, Clock, Options);
         }
@@ -298,6 +300,7 @@ public sealed class OcsAccessTests
         {
             Ocs.Dispose();
             _rtc.Dispose();
+            _package.Dispose();
             _requestServices.Dispose();
         }
     }

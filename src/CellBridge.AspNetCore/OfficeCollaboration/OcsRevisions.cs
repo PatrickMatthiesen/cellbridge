@@ -1,9 +1,6 @@
 using CellBridge.FssHttpB.OfficeCollaboration;
-using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
-
-internal sealed record OcsPendingSave(OcsTicket Ticket, string Client, DateTimeOffset Due);
 
 internal sealed partial class OcsRoom
 {
@@ -11,15 +8,18 @@ internal sealed partial class OcsRoom
     // under this room's gate, and a client older than the history receives the current dictionary.
     private const int MaxHistory = 64;
     private const int MaxHistoryKeys = 4096;
-    private sealed record Delta(long Sequence, string Participant, string RequestId, string Fingerprint,
-        string[] ChangedKeys, long LastRevision);
+    private sealed record Delta(long Sequence, string[] ChangedKeys, long? LastRevision);
+    private sealed record Receipt(string Participant, string RequestId, string Fingerprint, long Sequence);
+    private readonly Queue<Receipt> receipts = new();
 
     private readonly Queue<Delta> history = new();
     internal Dictionary<string, OcsValue> Main { get; set; } = new(StringComparer.Ordinal);
-    internal Dictionary<string, OcsLogBlob> Alternate { get; private set; } = new(StringComparer.Ordinal);
-    internal OcsExcelLog? Log { get; private set; }
-    internal OcsPendingSave? Pending { get; private set; }
-    internal Guid? VerifiedSheet { get; set; }
+    internal OcsPresentation? Presentation { get; set; }
+    internal Dictionary<string, OcsStoredPart> Alternate { get; } = new(StringComparer.Ordinal);
+    internal int AlternateBytes { get; private set; }
+    internal long ExpandedBytes { get; private set; }
+    private long? lastRevision;
+    internal bool Pending => Sequence > HostSequence;
     internal long HostSequence { get; private set; }
     internal OcsRevision Revision => new(Sequence, Id);
 
@@ -56,7 +56,7 @@ internal sealed partial class OcsRoom
     internal bool IsReplay(string participant, OcsUpdate update, out long sequence)
     {
         sequence = 0;
-        foreach (var delta in history)
+        foreach (var delta in receipts)
         {
             if (delta.Participant != participant || delta.RequestId != update.RequestId) continue;
             if (delta.Fingerprint == update.Fingerprint) sequence = delta.Sequence;
@@ -66,45 +66,69 @@ internal sealed partial class OcsRoom
     }
 
     internal bool AcceptsClock(string participant, OcsClock? clock) =>
-        members[participant].Clock is not { } last || clock is not null &&
-        clock.Prefix == last.Prefix && clock.Client == last.Client && clock.Value > last.Value;
+        clock is null || !members[participant].Clocks.TryGetValue((clock.Client, clock.Prefix), out long previous) ||
+        clock.Value >= previous;
 
     internal OcsBlob? FindUpload(string participant, string id) => members[participant].Staged.GetValueOrDefault(id);
 
-    internal void Apply(string participant, OcsUpdate update, Dictionary<string, OcsLogBlob> alternate,
-        OcsExcelLog? log, DocumentHead? published, string[] changedKeys, OcsTicket ticket, DateTimeOffset now)
+    // Excel supplies a checkpoint as changed main/ entries. The optional index only
+    // identifies the prefix covered by that save. Never interpret the operations.
+    internal void Apply(string participant, OcsUpdate update, Dictionary<string, OcsStoredPart?> alternate,
+        OcsRevisionMetadata? index, long? pointer, uint? publishedVersion, string[] changedKeys)
     {
-        Sequence++;
-        if (published is not null)
+        if (changedKeys.Length != 0)
         {
-            VerifiedSheet = null;
-            ContentVersion = published.ContentVersion;
-            if (log is null || log.LastRevision == log.SavedRevision) HostSequence = Sequence;
-            else
-                foreach (var delta in history)
-                    if (delta.LastRevision <= log.SavedRevision && delta.Sequence > HostSequence)
-                        HostSequence = delta.Sequence;
-            foreach (var change in update.Changes)
+            Sequence++;
+            if (alternate.ContainsKey(OcsRevisionMetadata.IndexPath)) lastRevision = index?.Last;
+            if (publishedVersion.HasValue || Presentation is not null)
             {
-                if (!change.Key.StartsWith("main/", StringComparison.Ordinal)) continue;
-                if (change.Value is null) Main.Remove(change.Key);
-                else Main[change.Key] = change.Value;
+                ContentVersion = publishedVersion ?? ContentVersion;
+                long? saved = index?.Saved ?? pointer;
+                if (saved is null || lastRevision is null || saved >= lastRevision)
+                    HostSequence = Sequence;
+                else
+                    foreach (var delta in history)
+                        if (delta.LastRevision <= saved && delta.Sequence > HostSequence)
+                            HostSequence = delta.Sequence;
+
+                foreach (var change in update.Changes)
+                {
+                    if (Presentation is null && !change.Key.StartsWith("main/", StringComparison.Ordinal)) continue;
+                    if (change.Value is null) Main.Remove(change.Key);
+                    else Main[change.Key] = change.Value;
+                }
             }
+
+            foreach (var (key, part) in alternate)
+            {
+                if (Alternate.Remove(key, out var previous))
+                {
+                    AlternateBytes -= previous.Blob.ReservedBytes;
+                    ExpandedBytes -= previous.ExpandedBytes;
+                    previous.Blob.Dispose();
+                }
+                if (part is null) continue;
+                Alternate[key] = part;
+                part.Blob.Retain();
+                AlternateBytes += part.Blob.ReservedBytes;
+                ExpandedBytes += part.ExpandedBytes;
+            }
+            history.Enqueue(new(Sequence, changedKeys, lastRevision));
+            while (history.Count > MaxHistory || history.Sum(d => d.ChangedKeys.Length) > MaxHistoryKeys)
+                history.Dequeue();
         }
 
-        foreach (var part in alternate.Values) part.Blob.Retain();
-        foreach (var part in Alternate.Values) part.Blob.Dispose();
-        Alternate = alternate;
-        Log = log;
+        // Even a dictionary whose values were already current consumes its request ID.
+        receipts.Enqueue(new(participant, update.RequestId, update.Fingerprint, Sequence));
+        if (receipts.Count > MaxHistory) receipts.Dequeue();
         var member = members[participant];
-        if (log is not null && log.LastRevision > log.SavedRevision)
+        if (update.Clock is { } clock)
         {
-            var due = Pending?.Due ?? now.AddMinutes(1);
-            var beforeExpiry = ticket.ExpiresUtc.AddSeconds(-15);
-            Pending = new(ticket, member.ClientId, due < beforeExpiry ? due : beforeExpiry);
+            var key = (clock.Client, clock.Prefix);
+            if (member.Clocks.Count >= MaxHistory && !member.Clocks.ContainsKey(key))
+                member.Clocks.Remove(member.Clocks.Keys.First());
+            member.Clocks[key] = clock.Value;
         }
-        else Pending = null;
-        member.Clock = update.Clock;
         foreach (var change in update.Changes)
         {
             if (change.Value is not { } value || !member.Staged.Remove(value.BlobReference, out var blob)) continue;
@@ -112,32 +136,5 @@ internal sealed partial class OcsRoom
             stagedCount--;
             blob.Dispose();
         }
-        Record(new(Sequence, participant, update.RequestId, update.Fingerprint, changedKeys, log?.LastRevision ?? 0));
-    }
-
-    internal void FinishCheckpoint(DocumentHead head, Dictionary<string, OcsValue> main, OcsLogBlob index)
-    {
-        var log = Log!;
-        var keys = new List<string> { OcsExcelLog.IndexPath };
-        foreach (var (key, value) in main)
-            if (value != Main.GetValueOrDefault(key)) keys.Add(key);
-        foreach (var key in Main.Keys)
-            if (!main.ContainsKey(key)) keys.Add(key);
-        Main = main;
-        Alternate[OcsExcelLog.IndexPath].Blob.Dispose();
-        Alternate[OcsExcelLog.IndexPath] = index with { Blob = index.Blob.Retain() };
-        Log = log with { SavedRevision = log.LastRevision };
-        Pending = null;
-        VerifiedSheet = null;
-        ContentVersion = head.ContentVersion;
-        HostSequence = ++Sequence;
-        Record(new(Sequence, "", "", "", keys.ToArray(), log.LastRevision));
-    }
-
-    private void Record(Delta delta)
-    {
-        history.Enqueue(delta);
-        while (history.Count > MaxHistory || history.Sum(d => d.ChangedKeys.Length) > MaxHistoryKeys)
-            history.Dequeue();
     }
 }

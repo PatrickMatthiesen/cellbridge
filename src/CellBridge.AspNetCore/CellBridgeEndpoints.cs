@@ -92,8 +92,8 @@ public static class CellBridgeEndpoints
             services.AddSingleton(sp =>
             {
                 var service = ActivatorUtilities.CreateInstance<CellBridgeDocumentService>(sp);
-                service.CollaborationIndexBuilder = sp.GetRequiredService<OcsPackage>().BuildProtectedIndex;
-                service.CollaborationWrites = sp.GetRequiredService<IOcsRoomStore>();
+                service.CollectOfficeCollaborationIds = true;
+                service.CollaborationWrites = sp.GetRequiredService<IOfficeCollaborationWriteFence>();
                 return service;
             });
         }

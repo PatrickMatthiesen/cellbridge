@@ -9,17 +9,17 @@ public sealed class OcsRoomStoreTests
     public async Task First_joins_share_a_room_and_exclude_a_waiting_external_writer()
     {
         var clock = new ManualClock();
-        using var store = new InMemoryOcsRoomStore(clock);
+        using var store = new OcsRoomRegistry(clock);
         var documents = new CellBridgeDocumentService(TestStorage.Memory());
         var head = await CreateDocumentAsync(documents, "shared");
         var other = await CreateDocumentAsync(documents, "other");
         var ticket = IssueTicket(head, clock.Now.AddHours(1));
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var first = store.ExecuteAsync(head.ResourceId, create: true, async (room, _) =>
+        var first = ExecuteAsync(store, head.ResourceId, create: true, async (room, _) =>
         {
             await release.Task;
             var joined = Join(room, head, ticket, "first");
-            ApplyLog(room, joined.Participant!, ticket, clock.Now, saved: 0, last: 1);
+            ApplyLog(room, joined.Participant!, saved: 0, last: 1);
             return joined;
         }, default).AsTask();
 
@@ -50,7 +50,7 @@ public sealed class OcsRoomStoreTests
     public async Task External_writer_blocks_a_first_join_until_it_releases_the_slot()
     {
         var clock = new ManualClock();
-        using var store = new InMemoryOcsRoomStore(clock);
+        using var store = new OcsRoomRegistry(clock);
         var documents = new CellBridgeDocumentService(TestStorage.Memory());
         var head = await CreateDocumentAsync(documents, "shared");
         var other = await CreateDocumentAsync(documents, "other");
@@ -77,22 +77,22 @@ public sealed class OcsRoomStoreTests
     public async Task Canceled_waiters_do_not_prevent_room_retirement_and_recreation()
     {
         var clock = new ManualClock();
-        using var store = new InMemoryOcsRoomStore(clock);
+        using var store = new OcsRoomRegistry(clock);
         var head = await CreateDocumentAsync(new(TestStorage.Memory()), "shared");
         var ticket = IssueTicket(head, clock.Now.AddHours(1));
         var original = await JoinAsync(store, head, ticket, "first");
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var leave = store.ExecuteAsync(head.ResourceId, create: false, async (room, _) =>
+        var leave = ExecuteAsync(store, head.ResourceId, create: false, async (room, _) =>
         {
             await release.Task;
-            room.Leave(original.Participant!);
+            room.Leave(original.Participant!, clock.Now);
             return new(200);
         }, default).AsTask();
         using var cancellation = new CancellationTokenSource();
-        var canceledJoin = store.ExecuteAsync(head.ResourceId, create: true,
+        var canceledJoin = ExecuteAsync(store, head.ResourceId, create: true,
             (_, _) => throw new InvalidOperationException("Canceled join entered the room."), cancellation.Token).AsTask();
         var canceledWriter = store.TryAcquireWriteAsync(head, cancellation.Token).AsTask();
-        var lookup = store.ExecuteAsync(head.ResourceId, create: false,
+        var lookup = ExecuteAsync(store, head.ResourceId, create: false,
             (_, _) => throw new InvalidOperationException("Lookup entered the retired room."), default).AsTask();
 
         try
@@ -121,7 +121,7 @@ public sealed class OcsRoomStoreTests
     public async Task Maintenance_expires_a_member_and_recovers_its_staged_capacity()
     {
         var clock = new ManualClock();
-        using var store = new InMemoryOcsRoomStore(clock);
+        using var store = new OcsRoomRegistry(clock);
         var head = await CreateDocumentAsync(new(TestStorage.Memory()), "shared");
         var shortTicket = IssueTicket(head, clock.Now.AddMinutes(1));
         var longTicket = IssueTicket(head, clock.Now.AddHours(1));
@@ -138,7 +138,7 @@ public sealed class OcsRoomStoreTests
             for (int i = 1; i < OcsBlobBudget.MaxBlobCount; i++)
                 AddBlob(full, budget, $"staged-{i}");
 
-            await store.ExecuteAsync(head.ResourceId, create: false, (room, _) =>
+            await ExecuteAsync(store, head.ResourceId, create: false, (room, _) =>
             {
                 Assert.Equal(200, room.Stage(expiring.Participant!, full, clock.Now).Status);
                 Assert.Equal(413, room.Stage(surviving.Participant!, replacement, clock.Now).Status);
@@ -148,15 +148,14 @@ public sealed class OcsRoomStoreTests
 
         Assert.NotEmpty(staged.Blocks);
         clock.Now = shortTicket.ExpiresUtc;
-        await store.MaintainAsync((_, _) => throw new InvalidOperationException("Room had no checkpoint to flush."),
-            stopping: false, default);
+        store.Sweep();
         Assert.Empty(staged.Blocks);
 
-        var reply = await store.ExecuteAsync(head.ResourceId, create: false, (room, _) =>
+        var reply = await ExecuteAsync(store, head.ResourceId, create: false, (room, _) =>
         {
             Assert.Equal(1, room.Count);
-            Assert.False(room.Contains(shortTicket, "short", expiring.Session!, expiring.Participant!));
-            Assert.True(room.Contains(longTicket, "long", surviving.Session!, surviving.Participant!));
+            Assert.False(room.IsMember("short", expiring.Session!, expiring.Participant!, shortTicket.Id, clock.Now));
+            Assert.True(room.IsMember("long", surviving.Session!, surviving.Participant!, longTicket.Id, clock.Now));
             return ValueTask.FromResult(room.Stage(surviving.Participant!, replacement, clock.Now));
         }, default);
         Assert.Equal(200, reply.Status);
@@ -167,7 +166,7 @@ public sealed class OcsRoomStoreTests
     {
         const int roomLimit = 256;
         var clock = new ManualClock();
-        using var store = new InMemoryOcsRoomStore(clock);
+        using var store = new OcsRoomRegistry(clock);
         var head = await CreateDocumentAsync(new(TestStorage.Memory()), "expiring");
         var shortTicket = IssueTicket(head, clock.Now.AddMinutes(1));
         Assert.Equal(200, (await JoinAsync(store, head, shortTicket, "short")).Status);
@@ -182,7 +181,7 @@ public sealed class OcsRoomStoreTests
         Assert.Equal(503, (await JoinAsync(store, next, nextTicket, "next")).Status);
         clock.Now = shortTicket.ExpiresUtc;
         Assert.Equal(200, (await JoinAsync(store, next, nextTicket, "next")).Status);
-        var expired = await store.ExecuteAsync(head.ResourceId, create: false,
+        var expired = await ExecuteAsync(store, head.ResourceId, create: false,
             (_, _) => throw new InvalidOperationException("Expired room remained in the store."), default);
         Assert.Equal(409, expired.Status);
 
@@ -194,35 +193,34 @@ public sealed class OcsRoomStoreTests
     public async Task Partial_checkpoint_advances_host_sequence_and_old_polls_use_the_current_dictionary()
     {
         var clock = new ManualClock();
-        using var store = new InMemoryOcsRoomStore(clock);
+        using var store = new OcsRoomRegistry(clock);
         var head = await CreateDocumentAsync(new(TestStorage.Memory()), "shared");
         var ticket = IssueTicket(head, clock.Now.AddHours(1));
-        var reply = await store.ExecuteAsync(head.ResourceId, create: true, (room, _) =>
+        var reply = await ExecuteAsync(store, head.ResourceId, create: true, (room, _) =>
         {
             var joined = Join(room, head, ticket, "first");
             string participant = joined.Participant!;
             room.Main.Add("main/unchanged", new("unchanged", 1, ""));
-            ApplyLog(room, participant, ticket, clock.Now, saved: 0, last: 1);
+            ApplyLog(room, participant, saved: 0, last: 1);
             long firstRevision = room.Sequence;
-            ApplyLog(room, participant, ticket, clock.Now, saved: 0, last: 2);
+            ApplyLog(room, participant, saved: 0, last: 2);
             long laterRevision = room.Sequence;
             Assert.Equal(1L, room.HostSequence);
 
             var published = head with { ContentVersion = head.ContentVersion + 1 };
-            ApplyLog(room, participant, ticket, clock.Now, saved: 1, last: 2, published);
+            ApplyLog(room, participant, saved: 1, last: 2, published);
             Assert.Equal(firstRevision, room.HostState(serial: 1).OCSRevisionId.SequenceNumber);
             Assert.True(room.Sequence > laterRevision);
-            Assert.NotNull(room.Pending);
+            Assert.True(room.Pending);
 
             for (int i = 0; i < 65; i++)
-                ApplyLog(room, participant, ticket, clock.Now, saved: 1, last: 3 + i);
+                ApplyLog(room, participant, saved: 1, last: 3 + i);
             long beforeCheckpoint = room.Sequence;
             var change = new OcsChange("main/saved", new("saved", 1, ""), default);
             var checkpoint = new OcsUpdate("checkpoint", room.Revision, [change], null, false, "checkpoint");
-            room.Apply(participant, checkpoint, [], new("document", 1, 67, []),
-                published with { ContentVersion = published.ContentVersion + 1 }, [change.Key], ticket, clock.Now);
+            room.Apply(participant, checkpoint, [], null, 1, published.ContentVersion + 1, [change.Key]);
             Assert.Equal(firstRevision, room.HostSequence);
-            Assert.NotNull(room.Pending);
+            Assert.True(room.Pending);
 
             var full = room.Select(firstRevision, out bool overlay);
             Assert.False(overlay);
@@ -244,8 +242,16 @@ public sealed class OcsRoomStoreTests
         new(Guid.NewGuid(), head.ResourceId, head.LifecycleGeneration, TestActor.Value,
             head.Security.AuthorizationPolicy, "", "", expires);
 
-    private static ValueTask<OcsReply> JoinAsync(InMemoryOcsRoomStore store, DocumentHead head, OcsTicket ticket, string client) =>
-        store.ExecuteAsync(head.ResourceId, create: true,
+    private static async ValueTask<OcsReply> ExecuteAsync(OcsRoomRegistry store, Guid resourceId, bool create,
+        Func<OcsRoom, CancellationToken, ValueTask<OcsReply>> transition, CancellationToken ct)
+    {
+        using var lease = await store.EnterRoomAsync(resourceId, create, ct);
+        if (lease is null) return new(create ? 503 : 409);
+        return await transition(lease.Room, ct);
+    }
+
+    private static ValueTask<OcsReply> JoinAsync(OcsRoomRegistry store, DocumentHead head, OcsTicket ticket, string client) =>
+        ExecuteAsync(store, head.ResourceId, create: true,
             (room, _) => ValueTask.FromResult(Join(room, head, ticket, client)), default);
 
     private static OcsReply Join(OcsRoom room, DocumentHead head, OcsTicket ticket, string client) =>
@@ -253,12 +259,13 @@ public sealed class OcsRoomStoreTests
             ? new(200, Session: room.Id, Participant: participant)
             : new(409);
 
-    private static void ApplyLog(OcsRoom room, string participant, OcsTicket ticket, DateTimeOffset now,
+    private static void ApplyLog(OcsRoom room, string participant,
         long saved, long last, DocumentHead? published = null)
     {
         string id = $"update-{room.Sequence}";
-        room.Apply(participant, new(id, room.Revision, [], null, false, id), [], new("document", saved, last, []),
-            published, [], ticket, now);
+        room.Apply(participant, new(id, room.Revision, [], null, false, id),
+            new() { [OcsRevisionMetadata.IndexPath] = null }, new(last, saved), null, published?.ContentVersion,
+            [OcsRevisionMetadata.IndexPath]);
     }
 
     private static OcsBlob AddBlob(OcsUpload upload, OcsBlobBudget budget, string id)

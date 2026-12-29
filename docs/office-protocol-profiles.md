@@ -19,7 +19,7 @@ SharePoint Online tenant or Office Online Server.
 | FSSHTTP request/response version | Versions the outer request collection. | `RequestVersion` and `ResponseVersion` are distinct from both SOAP's version and the HTTP discovery value. |
 | FSSHTTPB | Synchronizes file graphs, application metadata and editor information. | CellBridge accepts request versions 12, 13 and 14 with minimum 11, using its implemented common subset. The HTTP processor writes the `SharePoint13_11` response profile. |
 | RTC | Transfers transient typing, presence and notifications. | The observed service uses SignalR over a WebSocket. CellBridge's relay is enabled by default and implements a bounded observed subset. Multiple hosts require explicit Redis coordination. RTC does not publish file revisions. |
-| OCS | Maintains an active collaboration session and periodically saves to the host. | The experimental single-host endpoint supports Excel `revStream`. Word's WPM formats remain unsupported. |
+| OCS | Maintains an active collaboration session and periodically saves to the host. | The experimental single-host endpoint supports Excel `revStream` and PowerPoint `ppt.wire-ooxml`. Word session formats remain unsupported. |
 | WOPI | Connects an Office client/service to a host's file, identity and lock operations. | CellBridge supplies execution and shared-authority integration APIs, rather than WOPI HTTP endpoints. |
 
 Examined personal OneDrive exchanges used SOAP 1.1, binary requests with
@@ -68,76 +68,112 @@ to that operation. Initial full state used `RevisionContentFormat=2`; the
 examined updates and poll deltas used format 1. There is no captured format-2
 update establishing its semantics.
 
-### Experimental Excel revision stream
+### Experimental Office collaboration
 
 On an opted-in host, `PropertyGet` at `/_vti_bin/cellstorage.svc` supplies
 `OfficeCollaborationServiceEndpointUrl`, `WopiSrc`, `WopiAccessToken` and
-`DocumentAccessTokenTtl` for authorized Excel writers. The TTL is an absolute
-UTC Unix timestamp in milliseconds. The source is the canonical document URL.
-CellBridge binds the protected ticket to that URL, the endpoint, document,
-lifecycle, policy, identity, access limit and expiry. The server checks current
-write access again on each operation. Avoid recording the discovery response
-or `MOCSI-AccessToken` and `MOCSI-SessionToken` headers.
+`DocumentAccessTokenTtl` for eligible Excel and PowerPoint writers. The
+TTL is an absolute UTC Unix timestamp in milliseconds. The source is
+the canonical document URL. CellBridge binds the protected ticket to
+that URL, endpoint, resource, lifecycle, policy, identity, access limit
+and expiry. Every operation requires current write permission. Keep the
+discovery response and access and session headers out of logs.
 
 Office posts to `/_cellbridge/ocs` with `MOCSI-Override`, `MOCSI-WopiSrc`,
-`MOCSI-AccessToken` and `MOCSI-ClientID`. After joining, it also sends
-the three session headers returned by the host.
+`MOCSI-AccessToken` and `MOCSI-ClientID`.
 
-1. `JOIN_SESSION` or `JOIN_EXISTING_SESSION` negotiates `revStream`.
-   The response supplies `MOCSI-SessionID`, `MOCSI-ClientSessionID` and
-   `MOCSI-SessionToken` headers. `RequiredRequestHeaders` is a flat array
-   of alternating names and values. This endpoint returns an empty array.
+1. `JOIN_SESSION` selects a format the client offered. `JOIN_EXISTING_SESSION`
+   requires an active room with a matching format. The response supplies
+   `MOCSI-SessionID`, `MOCSI-ClientSessionID` and `MOCSI-SessionToken`.
+   Send all three on subsequent requests. `RequiredRequestHeaders` is an
+   empty array here. Office expects alternating names and values when present.
 2. `GET_REVISION` checks the optional `RequiredHostVersion` against the file
-   partition's Cobalt knowledge serial. `RevisionContent.Items` contains
-   `Key` and optional `Value` fields. A value is a one-element array with
-   `BlobReference`, `BlobSize` and `Attributes`. A key alone means deletion.
-   `NewRevisionId` contains `SequenceNumber`, `OCSSessionId` and
-   `RevisionStreamType`. A full dictionary uses format 2. A change since an
-   available `BaseRevisionId` uses format 1. An idle poll returns an empty
-   overlay at the same sequence. `GET_BLOBS` fetches named payloads.
+   partition's Cobalt knowledge serial. A nonempty list must give a matching
+   `CobaltBSN`. WOPI Plus and ZipIt values can accompany it. Only the current
+   `DesiredRevision` is available. `RevisionContent.Items` contains keys and
+   optional values. A value is a one-element array with `BlobReference`,
+   `BlobSize` and `Attributes`. A key alone means deletion. `NewRevisionId`
+   contains `SequenceNumber`, `OCSSessionId` and `RevisionStreamType`.
+   A full dictionary uses format 2. Changes since a retained `BaseRevisionId`
+   use format 1. An idle poll returns an empty overlay at the same sequence.
+   `GET_BLOBS` can fetch payloads before the first revision request.
 3. `PUT_BLOBS` stages checked blobs for one participant. `UPDATE` can also
-   carry blob frames directly. A writer must hold the matching Excel schema
-   lease. The server checks the session, base, optional clock, request ID
-   and revision stream. If a stale writer requests the latest content, the
-   response sets `ChangeAccepted=false` and returns the intervening changes.
-   Excel can submit a new update that includes those changes. An accepted
-   replay returns the prior sequence without applying the edit twice.
+   carry blob frames directly. A writer must hold the matching schema lease.
+   The room checks the session, base, optional clock and request ID. A clock
+   can start a new prefix or repeat a value. A lower value within a retained
+   client and prefix is rejected. At a stale base, `ChangeAccepted=false`
+   accompanies the current revision and host state. The client can request
+   the intervening changes, merge them and retry. A matching replay
+   acknowledges the earlier sequence without applying the change twice.
    An idle `UPDATE` at the current base returns `{}`.
-4. `main/` refers to ZIP members in the host file. `alt/` contains Excel's
-   revision log. Excel can upload a workbook that covers only the first
-   part of the log. The host checks the saved revision ID and the final
-   value of each covered cell against the proposed workbook. It publishes
-   the compressed members through the file partition graph and retains later
-   edits in the room. `LastKnownHostState` tracks the last checkpoint
-   independently of the current room sequence.
-   `LEAVE_SESSION` removes the participant. See [checkpoint conditions and
-   limits](package-integration.md#experimental-excel-collaboration).
+4. A successful request with a newer ticket rotates `MOCSI-SessionToken`.
+   In the last minute of ticket life the host returns
+   `RenewAccessTokenSoon: True` and `MinimumAccessTokenExpiryInSeconds: 60`.
+   `LEAVE_SESSION` removes the participant. See [save and rejoin limits](package-integration.md#experimental-office-collaboration).
 
-Excel uses different JSON shapes for a read and an update. `GET_REVISION`
-returns `RevisionContent` and `LastKnownHostState` as objects. For an accepted
-`UPDATE`, `ChangeAccepted` is `true`, `ContainsChangeOnlyFromThisUpdate` is
-`[true]` and `NewRevisionContent` is a one-element array containing the
-accepted format-1 dictionary. The update also wraps `LastKnownHostState` in
-a one-element array. Both responses use an object for `NewRevisionId`.
-Within the host state, `VersionToken` encodes the file partition's knowledge
-serial. The storage index serial can differ after a save. `OCSRevisionId` and
-the one-element `LastHostFullSaveRevisionId` array identify the saved sequence.
+`GET_REVISION` returns `RevisionContent` and `LastKnownHostState` as objects.
+An accepted `UPDATE` wraps `LastKnownHostState` and the optional
+`NewRevisionContent` in one-element arrays. `ContainsChangeOnlyFromThisUpdate`
+is also an array. A replay after a later edit returns `[false]`. When
+`GetNewRevisionContent` is false the host omits the content and its format.
+`VersionToken` encodes the file partition's knowledge serial, which can differ
+from the storage index serial. Within the host state, `OCSRevisionId` and the
+one-element `LastHostFullSaveRevisionId` array identify the saved sequence.
 
-Blob IDs encode the 16-byte little-endian SpookyHash V2 result over the
-original ZIP member payload, including its compression. IDs identify bytes
-for Office and confer no access rights. The 16-byte little-endian ZIP
-attributes contain version 1 and compression method as 16-bit integers,
-followed by CRC32, expanded length and compressed length as 32-bit integers.
-The server validates uploaded content before publishing it.
+#### ZIP payloads and publication
 
-The host computes IDs during ZIP validation and protects a copy with the
-package digest and block position. A host with the same Data Protection keys
-can reuse these IDs after a restart. Older indexes or a missing key can
-require reading the compressed payloads once to rebuild the in-memory cache.
-`AlreadyKnownBlobs` and `NoBlobsInResponse` suppress unnecessary transfers.
-CellBridge recognizes the observed Excel exclusion filter without executing
-client-supplied regular expressions. With a batch content store, the host
-groups the remaining payload ranges as it streams the response.
+Blob IDs encode the 16-byte little-endian SpookyHash V2 result over a ZIP
+member's compressed payload. IDs confer no access rights. The 16-byte
+little-endian ZIP attributes contain version 1 and compression method as
+16-bit integers, then CRC32, expanded length and compressed length as
+32-bit integers. The host checks uploads before publishing them through
+the same indexed file graph and version checks as other editors.
+
+Eligible ZIP entries can carry optional blob IDs. A separate digest in
+the package descriptor binds them to the validated ZIP index. Reusing
+these IDs after a restart requires no Data Protection keys. Missing or
+unverified IDs require hashing the relevant payloads when a room first
+loads. `AlreadyKnownBlobs` and `NoBlobsInResponse` suppress transfers.
+A bounded parser recognizes path and suffix alternatives in Excel's
+`ExclusionFilter.KeyRegex`. An unfamiliar expression disables that
+optimization. The server never executes client-supplied regular expressions.
+
+Excel negotiates `revStream`. The `main/` keys refer to workbook ZIP
+members. The `alt/` keys hold the live revision stream. CellBridge checks
+the uploaded bytes and ZIP attributes without interpreting worksheet
+operations. It reads optional `maxRev` and `savedRev` in
+`alt/xl/revisionEx/revIndex.xml` and `revIDLastSave` in the workbook
+pointer to recognize a partial checkpoint. It does not reconstruct
+worksheets from `revStreamN.xml`.
+
+PowerPoint offers `ppt.wire-ooxml.2.0` and `ppt.wire-ooxml.1.0`. It
+uses bare package paths and can append a 16-byte merge hash to the ZIP
+attributes. For accepted updates, PowerPoint expects `AppResponse` to
+contain a single blob ID. The corresponding frame carries UTF-8 JSON
+`{"Result":1}` outside the presentation dictionary. The host omits the
+optional result if the client suppresses the blob. A stale base returns
+the current revision without this success result.
+
+CellBridge maps slide, layout and master names to the part
+ID and creation ID in hexadecimal. The theme follows the master. The
+mapping also covers relationship names, internal targets and content
+type overrides. A sparse uploaded manifest can omit types required by a
+standalone presentation. CellBridge combines the saved declarations and
+the upload, removes deleted overrides and restores supported part types
+such as `ppt/revisionInfo.xml`. Conflicting or unknown required types
+fail the save. See Microsoft's [PowerPoint revision information](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-pptx/ca43e072-32cf-47db-99e2-f751fa624118).
+
+#### Returning to the host
+
+HTTP 410 tells Office the session is gone. In the observed protocol 14
+recovery request, Office sent two file-partition `Cell` subrequests.
+`QueryChanges` included the named properties `HostOcsWaterline_<session>`
+and `OcsMatch_<session>` for the same GUID. `GetCollabVectorClock`
+used operation 26 and an empty stream object of type `0xA0`. CellBridge
+serves the current file with no stored session properties and returns
+an empty Binary Item in `0xA1`. Both reads require normal document read
+access. This extension is limited to the opted-in file profiles and
+does not enable arbitrary property queries.
 
 ## Native synchronization and modern collaboration
 
@@ -171,7 +207,7 @@ to bound the retained replay state. A new shared session resets the keys. This
 is a local storage limit, rather than a limit defined by MS-FSSHTTP.
 
 RTC is enabled by default. Hosts can set `EnableOfficeRealTime = false` to disable
-RTC discovery and endpoints. Excel OCS has a separate option and is off by default.
+RTC discovery and endpoints. OCS has a separate option and is off by default.
 
 Remaining modern-collaboration work includes reliable native startup, resolved
 participant identity, token recovery after interruption, server-generated notifications

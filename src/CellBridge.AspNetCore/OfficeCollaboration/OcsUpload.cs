@@ -9,6 +9,7 @@ namespace CellBridge.AspNetCore;
 internal sealed class OcsBlobBudget
 {
     internal const int MaxRoomBytes = 16 * 1024 * 1024;
+    internal const int MaxExpandedBytes = 64 * 1024 * 1024;
     internal const int MaxBlobCount = 1024;
     private const int MaxHostBytes = 128 * 1024 * 1024;
     private long used;
@@ -31,38 +32,61 @@ internal sealed class OcsBlobBudget
 internal sealed class OcsCapacityException : Exception;
 
 /// <summary>Owns compressed part bytes. Pages stay private until the complete message is validated.</summary>
-internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget) : IDisposable
+internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget, int pageBytes = 16 * 1024) : IDisposable
 {
-    private const int PageBytes = 16 * 1024;
     private readonly List<ReadOnlyMemory<byte>> blocks = [];
     private int written;
     private int references = 1;
 
+    private readonly int pageSize = pageBytes;
     internal string Id => id;
     internal int Length => length;
     internal int ReservedBytes { get; private set; }
     internal IReadOnlyList<ReadOnlyMemory<byte>> Blocks => blocks;
     internal bool Complete => written == length;
 
+    internal async ValueTask ReadFromAsync(Stream source, CancellationToken ct)
+    {
+        if (written != 0) throw new InvalidOperationException();
+        while (written < length)
+        {
+            var page = NextPage();
+            await source.ReadExactlyAsync(page, ct);
+            written += page.Length;
+        }
+    }
+
+    private Memory<byte> NextPage()
+    {
+        int size = Math.Min(pageSize, length - written);
+        var buffer = budget.Rent(size);
+        ReservedBytes += buffer.Length;
+        var page = buffer.AsMemory(0, size);
+        blocks.Add(page);
+        return page;
+    }
+
     internal void Append(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length > length - written) throw new InvalidDataException("Invalid OCS blob size.");
         while (!bytes.IsEmpty)
         {
-            int offset = written % PageBytes;
-            if (offset == 0)
-            {
-                int size = Math.Min(PageBytes, length - written);
-                var buffer = budget.Rent(size);
-                ReservedBytes += buffer.Length;
-                blocks.Add(buffer.AsMemory(0, size));
-            }
-            var destination = MemoryMarshal.AsMemory(blocks[^1]).Span[offset..];
+            int offset = written % pageSize;
+            var destination = offset == 0 ? NextPage().Span : MemoryMarshal.AsMemory(blocks[^1]).Span[offset..];
             int count = Math.Min(bytes.Length, destination.Length);
             bytes[..count].CopyTo(destination);
             written += count;
             bytes = bytes[count..];
         }
+    }
+
+    internal void CompleteGenerated(string reference)
+    {
+        if (id.Length != 0 || written == 0) throw new InvalidOperationException();
+        id = reference;
+        length = written;
+        int last = written % pageSize;
+        if (last != 0) blocks[^1] = blocks[^1][..last];
     }
 
     internal OcsBlob Retain()
@@ -94,7 +118,7 @@ internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget) : IDi
         public override int Read(Span<byte> buffer)
         {
             if (position == Length) return 0;
-            var source = blob.blocks[position / PageBytes].Span[(position % PageBytes)..];
+            var source = blob.blocks[position / blob.pageSize].Span[(position % blob.pageSize)..];
             int count = Math.Min(source.Length, buffer.Length);
             source[..count].CopyTo(buffer);
             position += count;
@@ -163,7 +187,7 @@ internal sealed class OcsUpload(OcsBlobBudget budget) : IDisposable
 
     internal bool Matches(JsonElement control)
     {
-        if (current is not null || control.GetPropertyCount() != 1 || !control.TryGetProperty("Blobs", out var ids) ||
+        if (current is not null || !OcsControl.TryReadBlobIds(control, out var ids) ||
             ids.ValueKind != JsonValueKind.Array || ids.GetArrayLength() == 0 || ids.GetArrayLength() != Blobs.Count)
             return false;
         var seen = new HashSet<string>(StringComparer.Ordinal);

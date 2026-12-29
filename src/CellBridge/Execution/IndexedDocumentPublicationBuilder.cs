@@ -12,16 +12,16 @@ public static class IndexedDocumentPublicationBuilder
     public static ValueTask<PreparedDocumentCreate> CreateAsync(Guid resourceId, string path, byte[] bytes,
         DocumentSecurity security, IContentStore content, StorageLimits limits, CancellationToken cancellationToken = default,
         long lifecycleGeneration = 1) =>
-        CreateAsync(resourceId, path, bytes, security, content, limits, cancellationToken, null, lifecycleGeneration);
+        CreateAsync(resourceId, path, bytes, security, content, limits, cancellationToken, false, lifecycleGeneration);
 
     internal static async ValueTask<PreparedDocumentCreate> CreateAsync(Guid resourceId, string path, byte[] bytes,
         DocumentSecurity security, IContentStore content, StorageLimits limits, CancellationToken cancellationToken,
-        OfficeCollaborationIndexBuilder? collaborationIndexBuilder, long lifecycleGeneration = 1)
+        bool collectCollaborationIds, long lifecycleGeneration = 1)
     {
         if (resourceId == Guid.Empty) throw new ArgumentException("A nonempty resource identity is required.", nameof(resourceId));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(lifecycleGeneration);
         var document = new StoredDocument(path);
-        var input = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken, collaborationIndexBuilder);
+        var input = await PrepareInputAsync(bytes, document.Url, limits, cancellationToken, collectCollaborationIds);
         // Initialize the version and metadata. The file bytes live in the graph below.
         document.SetContent([]);
         var filePartition = document.FilePartition;
@@ -53,7 +53,7 @@ public static class IndexedDocumentPublicationBuilder
 
     private static async ValueTask<PreparedInput> PrepareInputAsync(
         byte[] bytes, string path, StorageLimits limits, CancellationToken cancellationToken,
-        OfficeCollaborationIndexBuilder? collaborationIndexBuilder = null)
+        bool collectCollaborationIds = false)
     {
         ArgumentNullException.ThrowIfNull(bytes);
         StorageLimits.Check("document bytes", bytes.LongLength, limits.MaxDocumentBytes);
@@ -80,7 +80,7 @@ public static class IndexedDocumentPublicationBuilder
         {
             using var input = new MemoryStream(bytes, writable: false);
             validation = await OfficePackageValidation.ValidateWholeFileAsync(input, path, limits.MaxDocumentBytes,
-                cancellationToken, collaborationIndexBuilder);
+                cancellationToken, collectCollaborationIds);
         }
         return new(bytes, validation, hostExtension, online, oneNoteBoundaries);
     }
@@ -148,13 +148,16 @@ public static class IndexedDocumentPublicationBuilder
                 throw new StorageCorruptionException("The initial graph disagrees with the submitted file bytes.");
         }
         var zipIndex = validation?.ToIndex(chunkMap);
+        var zipIndexDigest = zipIndex?.ComputeDigest();
         var flatSha256 = chunkMap.Slices.Length == 1 ? chunkMap.Slices[0].DataSha256 :
             Convert.ToHexStringLower(SHA256.HashData(bytes));
         var package = new DocumentPackage(resourceId, lifecycleGeneration, 1, DocumentPackage.CurrentReconstructionVersion, root,
             bytes.LongLength, chunkMap.PackageDigest)
         {
             ContentSha256 = flatSha256,
-            ZipIndexSha256 = zipIndex?.ComputeDigest(),
+            ZipIndexSha256 = zipIndexDigest,
+            ZipCollaborationIdsSha256 = validation?.CollectsCollaborationIds == true
+                ? zipIndex!.ComputeCollaborationIdsDigest(zipIndexDigest!) : null,
             IsOpaqueHostContent = zipIndex is null && hostExtension is null,
             HostFileExtension = hostExtension,
             IsOneNoteOnline = online,

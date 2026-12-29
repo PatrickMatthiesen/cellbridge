@@ -7,6 +7,8 @@ namespace CellBridge.FssHttp.Tests;
 
 public sealed partial class OcsEndpointTests
 {
+    private const string SecondEditId = "{33333333-3333-3333-3333-333333333333}";
+
     [Fact]
     public async Task Stale_writer_receives_the_winning_edit_then_rebases_and_both_clients_see_the_checkpoint()
     {
@@ -30,6 +32,19 @@ public sealed partial class OcsEndpointTests
 
         var prefix = Guid.NewGuid();
         var otherParts = CreateRevisionParts(operation: """<c r="C3"><c t="b"><v>1</v></c></c>""");
+        var noContent = UpdateControl(start, peer.ClientId, prefix, 1, "second", otherParts);
+        using (var request = SessionRequest(otherTicket, peer, "UPDATE", noContent))
+        using (var response = await ocs.SendAsync(request))
+        {
+            var (control, blobs) = await ReadReplyAsync(response);
+            Assert.False(control.GetProperty("ChangeAccepted").GetBoolean());
+            Assert.False(control.GetProperty("UpdateSkippedDueToReplay").GetBoolean());
+            Assert.False(Assert.Single(control.GetProperty("ContainsChangeOnlyFromThisUpdate").EnumerateArray()).GetBoolean());
+            Assert.True(JsonElement.DeepEquals(winner, control.GetProperty("NewRevisionId")));
+            AssertNoUpdateContent(control);
+            Assert.Empty(blobs);
+        }
+
         var stale = UpdateControl(start, peer.ClientId, prefix, 1, "second", otherParts, getNewRevisionContent: true);
         using (var request = SessionRequestWithBlobs(otherTicket, peer, "UPDATE", stale, otherParts))
         using (var response = await ocs.SendAsync(request))
@@ -44,25 +59,42 @@ public sealed partial class OcsEndpointTests
             AssertBlobs(blobs, firstParts);
         }
 
-        // Retrying on top of the new sequence must retain the first writer's revision.
-        var replaced = UpdateControl(winner, peer.ClientId, prefix, 1, "replaced", otherParts);
-        using (var request = SessionRequestWithBlobs(otherTicket, peer, "UPDATE", replaced, otherParts))
-            await AssertRejectedAsync(ocs, request, HttpStatusCode.Conflict);
-
         var changes = AppendSecondEdit();
         await StageAsync(ocs, otherTicket, peer, changes);
-        var rebased = UpdateControl(winner, peer.ClientId, prefix, 1, "rebased", changes, getNewRevisionContent: true);
+        var existing = Assert.Single(firstParts, part => part.Key == "alt/[Content_Types].xml");
+        UpdatePart[] dictionary = [.. changes, existing];
+        var rebased = UpdateControl(winner, peer.ClientId, prefix, 1, "rebased", dictionary, getNewRevisionContent: true);
         var merged = AssertNextRevision(winner, await AcceptUpdateAsync(ocs, otherTicket, peer, rebased));
         var (overlay, payloads) = await GetRevisionAsync(ocs, ticket, writer, PollControl(winner));
         AssertOverlay(merged, overlay, changes);
         AssertBlobs(payloads, changes);
         Assert.Equal(fixture.Workbook, await owner.GetByteArrayAsync(WorkbookPath));
 
-        var force = JsonSerializer.Serialize(new { BaseRevisionId = new[] { merged }, ForceHostSaveBeforeReturn = true });
-        var (committed, _) = await GetRevisionAsync(ocs, ticket, writer, force);
+        var oldReplay = await AcceptUpdateAsync(ocs, ticket, writer, firstEdit, replay: true);
+        Assert.False(Assert.Single(oldReplay.GetProperty("ContainsChangeOnlyFromThisUpdate").EnumerateArray()).GetBoolean());
+        AssertNoUpdateContent(oldReplay);
+
+        var unchanged = UpdateControl(merged, peer.ClientId, prefix, 1, "already-current", changes);
+        var noOp = await AcceptUpdateAsync(ocs, otherTicket, peer, unchanged);
+        AssertNoUpdateContent(noOp);
+        Assert.True(JsonElement.DeepEquals(merged, noOp.GetProperty("NewRevisionId")));
+        Assert.True(JsonElement.DeepEquals(start, SavedRevision(noOp)));
+        var replay = await AcceptUpdateAsync(ocs, otherTicket, peer, unchanged, replay: true);
+        Assert.True(JsonElement.DeepEquals(merged, replay.GetProperty("NewRevisionId")));
+
+        var save = CreateTwoEditCheckpoint();
+        await StageAsync(ocs, otherTicket, peer, save);
+        var regressed = UpdateControl(merged, peer.ClientId, prefix, 0, "regressed-clock", save);
+        using (var request = SessionRequest(otherTicket, peer, "UPDATE", regressed))
+            await AssertRejectedAsync(ocs, request, HttpStatusCode.Conflict);
+        Assert.Equal(fixture.Workbook, await owner.GetByteArrayAsync(WorkbookPath));
+
+        var rotated = UpdateControl(merged, peer.ClientId, Guid.NewGuid(), 0, "native-checkpoint", save);
+        var committed = await AcceptUpdateAsync(ocs, otherTicket, peer, rotated);
         var last = AssertNextRevision(merged, committed);
-        var (confirmed, _) = await GetRevisionAsync(ocs, otherTicket, peer, PollControl(merged));
-        Assert.True(JsonElement.DeepEquals(last, confirmed.GetProperty("NewRevisionId")));
+        var (confirmed, checkpointBlobs) = await GetRevisionAsync(ocs, ticket, writer, PollControl(merged));
+        AssertOverlay(last, confirmed, save);
+        AssertBlobs(checkpointBlobs, save);
         Assert.True(JsonElement.DeepEquals(last, confirmed.GetProperty("LastKnownHostState").GetProperty("OCSRevisionId")));
         var workbook = await editor.GetByteArrayAsync(WorkbookPath);
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(ExcelWorkbook.ReadRange(workbook, 1, "B2")).Value);
@@ -70,7 +102,7 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
-    public async Task Native_save_can_cover_an_earlier_revision_and_leave_a_later_cell_for_the_server()
+    public async Task Partial_native_checkpoint_leaves_the_suffix_pending_until_a_second_native_checkpoint()
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
         using var owner = fixture.Client("writer");
@@ -92,35 +124,70 @@ public sealed partial class OcsEndpointTests
         var first = AssertNextRevision(start, await SendAsync(start, 1, CreateRevisionParts()));
         var second = AssertNextRevision(first, await SendAsync(first, 2, AppendSecondEdit()));
         var save = await SendAsync(second, 3,
-            [AppendSecondEdit(saved: 1)[0], CreateWorksheetPart(), CreateSavedWorkbookPart()]);
+            [CreateTwoEditRevisionIndex(saved: 1), CreateWorksheetPart(), CreateSavedWorkbookPart()]);
         var partial = AssertNextRevision(second, save);
         Assert.True(JsonElement.DeepEquals(first, SavedRevision(save)));
         var before = await owner.GetByteArrayAsync(WorkbookPath);
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(ExcelWorkbook.ReadRange(before, 1, "B2")).Value);
         Assert.Equal(ExcelCellValue.Blank, Assert.Single(ExcelWorkbook.ReadRange(before, 1, "C3")).Value);
 
-        await ForcePendingCellCheckpointAsync(ocs, ticket, writer, partial);
+        var force = JsonSerializer.Serialize(new { BaseRevisionId = new[] { partial }, ForceHostSaveBeforeReturn = true });
+        using (var request = RevisionRequest(ticket, writer, force))
+            await AssertRejectedAsync(ocs, request, HttpStatusCode.Conflict);
+
+        var condition = JsonSerializer.Serialize(new { BaseRevisionId = new[] { partial },
+            ForceSynchronizeIfConditions = new[] { new { OcsRevisionNotOnHost = new[] { first } } } });
+        var (covered, blobs) = await GetRevisionAsync(ocs, ticket, writer, condition);
+        AssertOverlay(partial, covered, []);
+        Assert.Empty(blobs);
+        Assert.True(JsonElement.DeepEquals(first, covered.GetProperty("LastKnownHostState").GetProperty("OCSRevisionId")));
+        Assert.Equal(before, await owner.GetByteArrayAsync(WorkbookPath));
+
+        var indexOnly = await SendAsync(partial, 4, [CreateTwoEditRevisionIndex(saved: 2)]);
+        var reported = AssertNextRevision(partial, indexOnly);
+        Assert.True(JsonElement.DeepEquals(first, SavedRevision(indexOnly)));
+        Assert.Equal(before, await owner.GetByteArrayAsync(WorkbookPath));
+
+        var main = CreateTwoEditCheckpoint().Where(part => part.Key.StartsWith("main/", StringComparison.Ordinal)).ToArray();
+        var completed = await SendAsync(reported, 5, main);
+        Assert.True(JsonElement.DeepEquals(AssertNextRevision(reported, completed), SavedRevision(completed)));
         var after = await owner.GetByteArrayAsync(WorkbookPath);
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(ExcelWorkbook.ReadRange(after, 1, "B2")).Value);
         Assert.Equal(ExcelCellValue.Boolean(true), Assert.Single(ExcelWorkbook.ReadRange(after, 1, "C3")).Value);
     }
 
-    private static UpdatePart[] AppendSecondEdit(int saved = 0)
-    {
-        const string next = "{33333333-3333-3333-3333-333333333333}";
-        return
-        [
-            CreatePart(RevisionIndexPart, $"""
-                <revHdrs xmlns="{RevisionNamespace}" xmlns:r="{OfficeRelationships}" minRev="1" maxRev="2" docId="{RevisionDocumentId}" endpointId="{EndpointId}" savedRev="{saved}">
-                  <hdr r:id="rId1" minRev="1" maxRev="2" minRevUid="{EditId}" maxRevUid="{next}" time="{EditTime}" flags="0"/>
-                </revHdrs>
-                """),
-            CreatePart(RevisionStreamPart, $"""
-                <revStream xmlns="{RevisionNamespace}" xmlns:x="{SpreadsheetNamespace}">
-                  <xrr rev="1" uid="{EditId}" sh="{SheetUid}" genVer="47" genBld="16.0.0.0" author="Example" time="{EditTime}">{CellEdit}</xrr>
-                  <xrr rev="2" uid="{next}" sh="{SheetUid}" genVer="47" genBld="16.0.0.0" author="Peer" time="{EditTime}"><c r="C3"><c t="b"><v>1</v></c></c></xrr>
-                </revStream>
-                """),
-        ];
-    }
+    private static UpdatePart[] CreateTwoEditCheckpoint() =>
+    [
+        CreateTwoEditRevisionIndex(saved: 2),
+        CreatePart("main/" + WorksheetPart, $"""
+            <worksheet xmlns="{SpreadsheetNamespace}"><sheetData>
+              <row r="2"><c r="B2"><v>42</v></c></row>
+              <row r="3"><c r="C3" t="b"><v>1</v></c></row>
+            </sheetData></worksheet>
+            """),
+        CreatePart("main/" + WorkbookPart, $"""
+            <workbook xmlns="{SpreadsheetNamespace}" xmlns:r="{OfficeRelationships}">
+              <xr:revisionPtr xmlns:xr="{RevisionNamespace}" xmlns:xr10="{Revision10Namespace}"
+                revIDLastSave="2" documentId="{RevisionDocumentId}" xr10:uidLastSave="{SecondEditId}"/>
+              <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+            </workbook>
+            """),
+    ];
+
+    private static UpdatePart CreateTwoEditRevisionIndex(int saved = 0) => CreatePart(RevisionIndexPart, $"""
+        <revHdrs xmlns="{RevisionNamespace}" xmlns:r="{OfficeRelationships}" minRev="1" maxRev="2" docId="{RevisionDocumentId}" endpointId="{EndpointId}" savedRev="{saved}">
+          <hdr r:id="rId1" minRev="1" maxRev="2" minRevUid="{EditId}" maxRevUid="{SecondEditId}" time="{EditTime}" flags="0"/>
+        </revHdrs>
+        """);
+
+    private static UpdatePart[] AppendSecondEdit() =>
+    [
+        CreateTwoEditRevisionIndex(),
+        CreatePart(RevisionStreamPart, $"""
+            <revStream xmlns="{RevisionNamespace}" xmlns:x="{SpreadsheetNamespace}">
+              <xrr rev="1" uid="{EditId}" sh="{SheetUid}" genVer="47" genBld="16.0.0.0" author="Example" time="{EditTime}">{CellEdit}</xrr>
+              <xrr rev="2" uid="{SecondEditId}" sh="{SheetUid}" genVer="47" genBld="16.0.0.0" author="Peer" time="{EditTime}"><c r="C3"><c t="b"><v>1</v></c></c></xrr>
+            </revStream>
+            """),
+    ];
 }

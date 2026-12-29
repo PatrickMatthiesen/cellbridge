@@ -4,6 +4,15 @@ using CellBridge.FssHttpB.OfficeCollaboration;
 
 namespace CellBridge.AspNetCore;
 
+internal static class OcsFormats
+{
+    internal const string Excel = "revStream";
+    internal const string SlidesV2 = "ppt.wire-ooxml.2.0";
+    internal const string SlidesV1 = "ppt.wire-ooxml.1.0";
+
+    internal static bool IsPresentation(string format) => format is SlidesV1 or SlidesV2;
+}
+
 internal sealed record OcsRevision(long SequenceNumber, string OCSSessionId, int RevisionStreamType = 0);
 internal sealed record OcsKnownState(string VersionToken, OcsRevision OCSRevisionId, OcsRevision[] LastHostFullSaveRevisionId);
 internal sealed record OcsChange(string Key, OcsValue? Value, OcsZipAttributes Attributes);
@@ -12,7 +21,7 @@ internal sealed record OcsClock(Guid Client, Guid Prefix, long Value);
 internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[] Changes, OcsClock? Clock,
     bool ReturnContent, string Fingerprint)
 {
-    internal static OcsUpdate Parse(OcsPipeCodec.ControlDocument control)
+    internal static OcsUpdate Parse(OcsPipeCodec.ControlDocument control, string sessionFormat)
     {
         var json = control.RootElement;
         foreach (var field in json.EnumerateObject())
@@ -20,7 +29,7 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
             switch (field.Name)
             {
                 case "BaseFormat" or "UpdateFormat" or "RequestedFormat":
-                    OcsControl.Format(field.Value);
+                    OcsControl.Format(field.Value, sessionFormat);
                     break;
                 case "GetNewRevisionContent" or "ShouldSyncSoon":
                     OcsControl.Boolean(field.Value);
@@ -39,12 +48,33 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
         }
         var requestId = OcsControl.String(json, "RequestId", 128);
         var revision = OcsControl.ReadBase(json) ?? throw new InvalidDataException("A base revision is required.");
-        var updates = OcsControl.Required(json, "UpdateDictionary", JsonValueKind.Object);
+        var changes = ReadChanges(json, OcsFormats.IsPresentation(sessionFormat));
+        OcsClock? clock = null;
+        if (OcsControl.Optional(json, "ClockData") is { } data)
+        {
+            var client = OcsControl.GuidValue(OcsControl.Required(data, "ClientId", JsonValueKind.String));
+            var prefix = OcsControl.GuidValue(OcsControl.Required(data, "ClockPrefix", JsonValueKind.String));
+            if (client == Guid.Empty || prefix == Guid.Empty || data.GetPropertyCount() != 3)
+                throw new InvalidDataException("Invalid Office client clock.");
+            var counter = OcsControl.Number(OcsControl.Required(data, "ClockValue", JsonValueKind.Number));
+            clock = new(client, prefix, counter);
+        }
+        bool content = json.TryGetProperty("GetNewRevisionContent", out var requested) && requested.GetBoolean();
+        return new(requestId, revision, changes, clock, content,
+            Convert.ToHexString(SHA256.HashData(control.Utf8Bytes)));
+    }
+
+    private static OcsChange[] ReadChanges(JsonElement json, bool presentation)
+    {
+        long format = OcsControl.Number(OcsControl.Required(json, "UpdateDictionaryFormat", JsonValueKind.Number));
+        // A post-save poll can omit the entire dictionary. No blob may accompany it.
+        if (!json.TryGetProperty("UpdateDictionary", out var updates))
+            return format is 0 or 1 ? [] : throw new OcsUnsupportedException();
+        if (format != 1) throw new OcsUnsupportedException();
         var items = OcsControl.Required(updates, "Items", JsonValueKind.Array);
         if (updates.GetPropertyCount() != 1 || items.GetArrayLength() > OcsBlobBudget.MaxBlobCount)
             throw new InvalidDataException("Invalid update dictionary.");
-        if (OcsControl.Number(OcsControl.Required(json, "UpdateDictionaryFormat", JsonValueKind.Number)) != 1)
-            throw new OcsUnsupportedException();
+        if (items.GetArrayLength() == 0) return [];
 
         var changes = new OcsChange[items.GetArrayLength()];
         var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -52,11 +82,17 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
         foreach (var item in items.EnumerateArray())
         {
             var key = OcsControl.String(item, "Key", 517);
-            // Excel omits the optional Value altogether to delete a ZIP member.
+            if (key.Contains('\\')) throw new InvalidDataException("Invalid OCS part name.");
+            foreach (var range in key.AsSpan().Split('/'))
+                if (key.AsSpan(range) is "" or "." or "..")
+                    throw new InvalidDataException("Invalid OCS part name.");
+            // Office omits the optional Value altogether to delete a ZIP member.
             bool hasValue = item.TryGetProperty("Value", out _);
             if (item.GetPropertyCount() != (hasValue ? 2 : 1) || !keys.Add(key))
                 throw new InvalidDataException("Invalid or duplicate OCS item.");
-            if (!key.StartsWith("main/", StringComparison.Ordinal) && !key.StartsWith("alt/", StringComparison.Ordinal))
+            if (presentation ? key.Length > 512 || key.StartsWith("main/", StringComparison.Ordinal) ||
+                    key.StartsWith("alt/", StringComparison.Ordinal) :
+                !key.StartsWith("main/", StringComparison.Ordinal) && !key.StartsWith("alt/", StringComparison.Ordinal))
                 throw new OcsUnsupportedException();
             if (!hasValue)
             {
@@ -69,25 +105,13 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
             var id = OcsControl.String(value, "BlobReference", 24);
             OcsFrameCodec.ValidateBlobReference(id);
             var size = OcsControl.Number(OcsControl.Required(value, "BlobSize", JsonValueKind.Number));
-            var encoded = OcsControl.String(value, "Attributes", 24);
-            var attributes = OcsZipAttributes.Decode(encoded);
+            var encoded = OcsControl.String(value, "Attributes", presentation ? 44 : 24);
+            var attributes = OcsZipAttributes.Decode(encoded, allowMergeHash: presentation);
             if (value.GetPropertyCount() != 3 || size != attributes.CompressedBytes)
                 throw new InvalidDataException("Invalid OCS ZIP member length.");
             changes[i++] = new(key, new(id, size, encoded), attributes);
         }
-        OcsClock? clock = null;
-        if (OcsControl.Optional(json, "ClockData") is { } data)
-        {
-            var client = OcsControl.GuidValue(OcsControl.Required(data, "ClientId", JsonValueKind.String));
-            var prefix = OcsControl.GuidValue(OcsControl.Required(data, "ClockPrefix", JsonValueKind.String));
-            if (client == Guid.Empty || prefix == Guid.Empty || data.GetPropertyCount() != 3)
-                throw new InvalidDataException("Invalid Excel client clock.");
-            var counter = OcsControl.Number(OcsControl.Required(data, "ClockValue", JsonValueKind.Number));
-            clock = new(client, prefix, counter);
-        }
-        bool content = json.TryGetProperty("GetNewRevisionContent", out var requested) && requested.GetBoolean();
-        return new(requestId, revision, changes, clock, content,
-            Convert.ToHexString(SHA256.HashData(control.Utf8Bytes)));
+        return changes;
     }
 }
 
@@ -113,7 +137,7 @@ internal static class OcsControl
         return value.GetArrayLength() == 0 ? null : value[0];
     }
 
-    private static JsonElement? OptionalScalar(JsonElement parent, string name) =>
+    internal static JsonElement? OptionalScalar(JsonElement parent, string name) =>
         parent.TryGetProperty(name, out var value)
             ? value.ValueKind == JsonValueKind.Array ? UnwrapOptional(value) : value
             : null;
@@ -135,11 +159,21 @@ internal static class OcsControl
 
     internal static void ValidateRequestMetadata(JsonElement json)
     {
-        if (Optional(json, "ClientRequestMetadata") is not { } metadata) return;
+        if (OptionalScalar(json, "ClientRequestMetadata") is not { } metadata) return;
         ValidateMetadataObject(metadata);
         _ = OptionalGuid(metadata, "OfficeSessionId");
         if (OptionalScalar(metadata, "OfficeDocSessionId") is { } documentSession)
             Number(documentSession);
+    }
+
+    internal static bool IsMetadata(string name) =>
+        name.EndsWith("Metadata", StringComparison.Ordinal) || name.EndsWith("Hints", StringComparison.Ordinal);
+
+    internal static bool TryReadBlobIds(JsonElement control, out JsonElement ids)
+    {
+        ValidateRequestMetadata(control);
+        return control.TryGetProperty("Blobs", out ids) &&
+            control.EnumerateObject().All(p => p.Name == "Blobs" || IsMetadata(p.Name));
     }
 
     private static void ValidateMetadataObject(JsonElement metadata)
@@ -164,11 +198,11 @@ internal static class OcsControl
         value.ValueKind is JsonValueKind.True or JsonValueKind.False
             ? value.GetBoolean() : throw new InvalidDataException("Invalid OCS boolean.");
 
-    internal static void Format(JsonElement value)
+    internal static void Format(JsonElement value, string expected)
     {
         if (value.ValueKind != JsonValueKind.String || value.GetString()!.Length == 0)
             throw new InvalidDataException("Invalid OCS format.");
-        if (!value.ValueEquals("revStream")) throw new OcsUnsupportedException();
+        if (!value.ValueEquals(expected)) throw new OcsUnsupportedException();
     }
 
     internal static OcsRevision? ReadBase(JsonElement json)

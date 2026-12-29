@@ -97,26 +97,26 @@ internal static class OcsPipeCodec
         CancellationToken cancellationToken) =>
         WriteAsync(writer, json.Bytes, validateControl: false, blobs, limits, cancellationToken);
 
-    private static async ValueTask WriteAsync(
-        PipeWriter writer,
-        ReadOnlySequence<byte> json,
-        bool validateControl,
+    /// <summary>Validates response framing and returns its wire size without opening blob streams.</summary>
+    internal static long MeasureResponse(
+        long controlLength,
         IReadOnlyList<OcsBlobSource> blobs,
-        OcsFrameLimits limits,
-        CancellationToken cancellationToken)
+        OcsFrameLimits limits)
     {
-        cancellationToken.ThrowIfCancellationRequested();
         if ((long)blobs.Count + 2 > limits.MaxFrameCount)
             throw new InvalidDataException("OCS message exceeds the configured frame limit.");
+        if (controlLength < 0)
+            throw new InvalidDataException("OCS control length cannot be negative.");
 
-        var control = new OcsFrameHeader(OcsFrameType.Json, 0, (ulong)json.Length);
-        long totalBytes = AccountFrame(0, control, limits);
+        long totalBytes = AccountFrame(0, new OcsFrameHeader(OcsFrameType.Json, 0, (ulong)controlLength), limits);
         for (int i = 0; i < blobs.Count; i++)
         {
-            cancellationToken.ThrowIfCancellationRequested();
             OcsBlobSource blob = blobs[i];
             if (string.IsNullOrEmpty(blob.Name))
                 throw new InvalidDataException("OCS blob frame must have a name.");
+            // Valid UTF-8 needs at least one byte per UTF-16 code unit.
+            if (blob.Name.Length > limits.MaxNameBytes)
+                throw new InvalidDataException("OCS frame name exceeds the configured byte limit.");
             if (blob.Length < 0)
                 throw new InvalidDataException("OCS blob length cannot be negative.");
 
@@ -134,9 +134,24 @@ internal static class OcsPipeCodec
                 new OcsFrameHeader(OcsFrameType.Blob, (uint)nameLength, (ulong)blob.Length), limits);
         }
 
+        // AccountFrame reserves space for the terminator after every non-terminator frame.
+        return totalBytes + OcsFrameHeader.Length;
+    }
+
+    private static async ValueTask WriteAsync(
+        PipeWriter writer,
+        ReadOnlySequence<byte> json,
+        bool validateControl,
+        IReadOnlyList<OcsBlobSource> blobs,
+        OcsFrameLimits limits,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        _ = MeasureResponse(json.Length, blobs, limits);
         if (validateControl)
             ParseControl(json.First).Dispose();
-        WriteHeader(writer, control);
+        cancellationToken.ThrowIfCancellationRequested();
+        WriteHeader(writer, new OcsFrameHeader(OcsFrameType.Json, 0, (ulong)json.Length));
         if (blobs.Count == 0 && json.Length <= ChunkBytes)
         {
             // Idle polls and acknowledgements fit in one flush with the terminator.

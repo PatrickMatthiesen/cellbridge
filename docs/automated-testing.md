@@ -69,7 +69,7 @@ both InMemory and PostgreSQL. They check decoded responses and resulting files,
 partition graphs and receipts. Codec and response-assembly tests keep independent
 binary and reference assertions.
 
-For the [experimental Excel endpoint](package-integration.md#experimental-excel-collaboration),
+For the [experimental OCS endpoint](package-integration.md#experimental-office-collaboration),
 run the following checks after building. The performance cases print allocated
 bytes and the content handles read and written for each operation. They count
 media reads separately from ZIP metadata and changed XML parts.
@@ -77,16 +77,26 @@ media reads separately from ZIP metadata and changed XML parts.
 ```sh
 dotnet test tests/CellBridge.FssHttpB.Tests --filter FullyQualifiedName~Ocs
 dotnet test tests/CellBridge.FssHttp.Tests --filter FullyQualifiedName~Ocs -c Release --logger "console;verbosity=detailed"
-dotnet test tests/CellBridge.Client.Tests --filter "FullyQualifiedName~ExcelCollaborationCheckpoint|FullyQualifiedName~CompressedPackageEdit"
-dotnet test tests/CellBridge.Storage.Tests --filter FullyQualifiedName~OfficeCollaborationValidation
+dotnet test tests/CellBridge.Client.Tests --filter FullyQualifiedName~CompressedPackageEdit
+dotnet test tests/CellBridge.Storage.Tests --filter "FullyQualifiedName~OfficeCollaborationValidation|FullyQualifiedName~AcceptedSaveKnowledge"
 ```
 
 These are synthetic checks. For a live test use two authenticated Excel
-writers on a new single-sheet `.xlsx` file with AutoSave on. Check for OCS
-`JOIN_SESSION`, `GET_REVISION` and `UPDATE` requests. Confirm the peer shows
-the first cell change before the file revision advances. Save, download the
-workbook and verify the same cells after reopening in a new Excel process.
-Keep discovery responses, request headers and workbook payloads private.
+writers on a new `.xlsx` file with AutoSave on. Check for OCS
+`JOIN_SESSION`, `GET_REVISION` and `UPDATE` requests. Change a formula
+on one sheet and its inputs on another. Confirm the peer sees the result
+before the file revision advances. Save, download the workbook and verify
+the same cells after reopening in a new Excel process.
+
+Use a windowed PowerPoint session with AutoSave and a native `.pptx`
+containing slide creation IDs. Check that the session negotiates
+`ppt.wire-ooxml.2.0` or `ppt.wire-ooxml.1.0`. Add a slide, edit a title,
+then check the downloaded presentation and reopen it in a new process.
+If Office tries to rejoin a closed session, check that it returns to the
+host and that a subsequent save advances the stored file version. For
+Word and presentations that receive no OCS discovery properties, verify
+RTC and MS-FSSHTTP saves separately. Keep discovery responses, request
+headers and file payloads private.
 
 For selective reads and delta saves, `ChunkMapStreamTests` verifies physical
 and leaf digests, including failed retries. `IncrementalZipValidationTests`

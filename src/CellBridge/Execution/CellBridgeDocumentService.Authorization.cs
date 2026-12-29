@@ -85,6 +85,10 @@ public sealed partial class CellBridgeDocumentService
         // Resolve outside coordination too, so an unavailable snapshot cannot be mistaken for a successful update.
         var before = await CurrentAsync(resourceId, cancellationToken);
         _ = RequireNextSnapshot(before);
+        // A policy change can revoke access even when a room has unpublished edits.
+        using var lease = CollaborationWrites is { } writes && SupportsOfficeCollaboration(before)
+            ? await writes.AcquirePolicyChangeAsync(resourceId, cancellationToken)
+            : null;
         var current = await provider.Documents.ReadControlAsync(resourceId, cancellationToken)
             ?? throw MissingDocument();
         if (current.Head.Security.AuthorizationPolicy != expected) return false;

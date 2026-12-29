@@ -8,6 +8,7 @@ namespace CellBridge.AspNetCore;
 internal interface IOfficeCollaborationWriteFence
 {
     ValueTask<IDisposable?> TryAcquireWriteAsync(DocumentHead head, CancellationToken cancellationToken);
+    ValueTask<IDisposable> AcquirePolicyChangeAsync(Guid resourceId, CancellationToken cancellationToken);
 }
 
 internal sealed record OfficeCollaborationScope(Guid Resource, long Generation, uint ContentVersion,
@@ -63,7 +64,7 @@ public sealed partial class CellBridgeDocumentService
 
     internal static bool SupportsOfficeCollaboration(DocumentHead head) =>
         head.Package.HostFileExtension is null && head.Package.ZipIndexSha256 is not null &&
-        OfficeDocumentFormat.ForPath(head.Path)?.Extension == ".xlsx";
+        OfficeDocumentFormat.ForPath(head.Path)?.Extension is ".xlsx" or ".pptx";
 
     internal async ValueTask<OfficeRealTimeAdmission?> AuthorizeOfficeCollaborationAsync(Guid resourceId,
         long lifecycleGeneration, CellBridgeActor actor, CancellationToken cancellationToken,
@@ -77,7 +78,10 @@ public sealed partial class CellBridgeDocumentService
             var authorized = await AuthorizeActorAsync(actor, observed.Head, DocumentAccess.Write, cancellationToken,
                 fresh: true).ConfigureAwait(false);
 
-            var current = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
+            // Stored grants and immutable policies are evaluated entirely from the
+            // observed snapshot. Only an external authority can await a separate decision.
+            var current = SupportsOfficeRealTimeSnapshots ? observed :
+                await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
             if (!MatchesDocument(current)) return null;
             if (!SameAuthorizationState(observed.Head, current.Head)) continue;
             if (!Access(authorized, current.Head).HasFlag(DocumentAccess.Write)) return null;

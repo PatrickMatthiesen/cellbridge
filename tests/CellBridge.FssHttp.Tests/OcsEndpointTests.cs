@@ -121,6 +121,76 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
+    public async Task Blob_requests_can_precede_the_first_revision_and_carry_advisory_metadata()
+    {
+        await using var fixture = await Fixture.StartAsync(enabled: true);
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        var ticket = await fixture.GetTicketAsync(owner);
+        var session = await JoinAsync(ocs, ticket);
+        var payload = ReadZipMember(fixture.Workbook, WorkbookPart).Payload.ToArray();
+        var reference = BlobChecksum(payload);
+        var metadata = new { OfficeSessionId = new[] { Guid.NewGuid() }, NewBuild = 1 };
+        var get = JsonSerializer.Serialize(new
+        {
+            Blobs = new[] { reference },
+            ClientRequestMetadata = new[] { metadata },
+            ClientHints = new { Prefetch = true },
+        });
+        using (var request = SessionRequest(ticket, session, "GET_BLOBS", get))
+        using (var response = await ocs.SendAsync(request))
+        {
+            var (_, blobs) = await ReadReplyAsync(response);
+            var blob = Assert.Single(blobs);
+            Assert.Equal(reference, blob.Reference);
+            Assert.Equal(payload, blob.Payload.ToArray());
+        }
+
+        var part = CreatePart("alt/xl/revisionEx/revStream1.xml", "unpublished");
+        var put = JsonSerializer.Serialize(new { Blobs = new[] { part.BlobReference }, ClientRequestMetadata = metadata });
+        using (var request = SessionRequestWithBlobs(ticket, session, "PUT_BLOBS", put, [part]))
+        using (var response = await ocs.SendAsync(request))
+            await ReadReplyAsync(response);
+
+        var leave = JsonSerializer.Serialize(new { ClientRequestMetadata = new[] { metadata }, LastKnownHostStateRequired = true });
+        using (var request = SessionRequest(ticket, session, "LEAVE_SESSION", leave))
+        using (var response = await ocs.SendAsync(request))
+            await ReadReplyAsync(response);
+        using var departed = RevisionRequest(ticket, session);
+        await AssertRejectedAsync(ocs, departed, HttpStatusCode.Gone);
+    }
+
+    [Fact]
+    public async Task Current_revision_accepts_multiple_host_version_identifiers_but_checks_the_file_serial()
+    {
+        await using var fixture = await Fixture.StartAsync(enabled: true);
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        var ticket = await fixture.GetTicketAsync(owner);
+        var session = await JoinAsync(ocs, ticket);
+        var serial = await fixture.FileKnowledgeAsync();
+        var (baseline, _) = await GetRevisionAsync(ocs, ticket, session, """{"DesiredRevision":[]}""");
+        var current = baseline.GetProperty("NewRevisionId");
+        var poll = JsonSerializer.SerializeToNode(new
+        {
+            RequiredHostVersion = new object[] { new { CobaltBSN = serial }, new { WopiPlusSequenceNumber = 100, ZipItSyncToken = "other" } },
+            DesiredRevision = new[] { current },
+            BaseRevisionId = new[] { current },
+            ForceSynchronizeIfConditions = new[] { new { OcsRevisionNotOnHost = new[] { current }, ExtraCondition = true } },
+        })!;
+        var (result, blobs) = await GetRevisionAsync(ocs, ticket, session, poll.ToJsonString());
+        AssertOverlay(current, result, []);
+        Assert.Empty(blobs);
+        poll["DesiredRevision"]![0]!["SequenceNumber"] = 0;
+        using (var unsupported = RevisionRequest(ticket, session, poll.ToJsonString()))
+            await AssertRejectedAsync(ocs, unsupported, HttpStatusCode.Conflict);
+        poll["DesiredRevision"] = JsonNode.Parse(current.GetRawText());
+        poll["RequiredHostVersion"]![0]!["CobaltBSN"] = serial + 1;
+        using var stale = RevisionRequest(ticket, session, poll.ToJsonString());
+        await AssertRejectedAsync(ocs, stale, HttpStatusCode.BadRequest);
+    }
+
+    [Fact]
     public async Task Baseline_leaves_known_blobs_out_of_the_response_frames()
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
@@ -286,30 +356,42 @@ public sealed partial class OcsEndpointTests
         var session = await JoinAsync(ocs, original);
         var (first, _) = await GetRevisionAsync(ocs, original, session);
 
-        clock.Now += TimeSpan.FromMinutes(10);
-        var early = await fixture.GetTicketAsync(owner);
-        using var premature = RevisionRequest(early, session);
-        await AssertRejectedAsync(ocs, premature, HttpStatusCode.Unauthorized);
-
         var current = original;
-        for (int renewal = 0; renewal < 2; renewal++)
+        foreach (var beforeExpiry in new[] { TimeSpan.FromMinutes(12), TimeSpan.FromSeconds(3) })
         {
-            clock.Now = current.Expires.AddSeconds(-3);
+            clock.Now = current.Expires - beforeExpiry;
+            using var poll = RevisionRequest(current, session);
+            using var hint = await ocs.SendAsync(poll);
+            Assert.Equal(HttpStatusCode.OK, hint.StatusCode);
+            Assert.False(hint.Headers.Contains(SessionTokenHeader));
+            if (beforeExpiry < TimeSpan.FromMinutes(1))
+            {
+                Assert.Equal("True", ReadResponseHeader(hint, "RenewAccessTokenSoon"));
+                Assert.Equal("60", ReadResponseHeader(hint, "MinimumAccessTokenExpiryInSeconds"));
+            }
+            else Assert.False(hint.Headers.Contains("RenewAccessTokenSoon"));
             var fresh = await fixture.GetTicketAsync(owner);
-            var (continued, _) = await GetRevisionAsync(ocs, fresh, session);
+            using var request = RevisionRequest(fresh, session);
+            using var response = await ocs.SendAsync(request);
+            var (continued, _) = await ReadReplyAsync(response);
             Assert.True(JsonElement.DeepEquals(first.GetProperty("NewRevisionId"), continued.GetProperty("NewRevisionId")));
+            var next = session with { Token = ReadResponseHeader(response, SessionTokenHeader) };
+            Assert.NotEqual(session.Token, next.Token);
             using var superseded = RevisionRequest(current, session);
             await AssertRejectedAsync(ocs, superseded, HttpStatusCode.Conflict);
-            clock.Now += TimeSpan.FromSeconds(4);
-            using var expired = RevisionRequest(current, session);
+            using var oldProof = RevisionRequest(fresh, session);
+            await AssertRejectedAsync(ocs, oldProof, HttpStatusCode.Conflict);
+            clock.Now = current.Expires.AddSeconds(1);
+            using var expired = RevisionRequest(fresh, session);
             await AssertRejectedAsync(ocs, expired, HttpStatusCode.Unauthorized);
-            await GetRevisionAsync(ocs, fresh, session);
+            await GetRevisionAsync(ocs, fresh, next);
             current = fresh;
+            session = next;
         }
 
         clock.Now += TimeSpan.FromMinutes(20);
         using var departed = RevisionRequest(await fixture.GetTicketAsync(owner), session);
-        await AssertRejectedAsync(ocs, departed, HttpStatusCode.Conflict);
+        await AssertRejectedAsync(ocs, departed, HttpStatusCode.Unauthorized);
     }
 
     [Fact]
@@ -342,10 +424,14 @@ public sealed partial class OcsEndpointTests
         var replacement = RewriteWorkbookPart(fixture.Workbook, CompressionLevel.Optimal, sheetName: "Published");
         await fixture.PublishAsync(replacement);
         using var stale = RevisionRequest(ticket, oldSession);
-        await AssertRejectedAsync(ocs, stale, HttpStatusCode.Conflict);
+        await AssertRejectedAsync(ocs, stale, HttpStatusCode.Gone);
 
         var newSession = await JoinAsync(ocs, ticket);
         Assert.NotEqual(oldSession.SessionId, newSession.SessionId);
+        var cached = JsonNode.Parse(JoinControl)!.AsObject();
+        cached["OCSSessionId"] = oldSession.SessionId;
+        using var rejoin = OcsRequest(ticket, "JOIN_EXISTING_SESSION", oldSession.ClientId, Frame(cached.ToJsonString()));
+        await AssertRejectedAsync(ocs, rejoin, HttpStatusCode.Gone);
         var (control, blobs) = await GetRevisionAsync(ocs, ticket, newSession);
         AssertWorkbookBlob(control, blobs, ReadZipMember(replacement, WorkbookPart));
     }
@@ -416,7 +502,6 @@ public sealed partial class OcsEndpointTests
     [InlineData("SupportedFormats", """["revStream","revStream"]""", HttpStatusCode.BadRequest)]
     [InlineData("SupportedFormats", """["other"]""", HttpStatusCode.NotImplemented)]
     [InlineData("ReadOnlyScenarioType", "[1]", HttpStatusCode.NotImplemented)]
-    [InlineData("SupportedReadOnlyFormats", """["revStream"]""", HttpStatusCode.NotImplemented)]
     [InlineData("SupportedReadOnlyFormats", "false", HttpStatusCode.BadRequest)]
     [InlineData("IsEnlightedMVLClient", "null", HttpStatusCode.BadRequest)]
     [InlineData("IsZipItCapableClient", "[]", HttpStatusCode.BadRequest)]
@@ -459,12 +544,13 @@ public sealed partial class OcsEndpointTests
         using var ocs = fixture.Client();
         var ticket = await fixture.GetTicketAsync(owner);
         using var absent = OcsRequest(ticket, "JOIN_EXISTING_SESSION", "excel-client", Frame(JoinControl));
-        await AssertRejectedAsync(ocs, absent, HttpStatusCode.Conflict);
+        await AssertRejectedAsync(ocs, absent, HttpStatusCode.Gone);
 
         const string nativeJoin = """
             {
                 "SupportedFormats":["revStream"],
-                "SupportedReadOnlyFormats":[],
+                "SupportedReadOnlyFormats":["revStream"],
+                "NewBuildHints":{"SkipCache":true},
                 "IsEnlightedMVLClient":true,
                 "IsZipItCapableClient":true,
                 "CanAcceptCollabFormatChange":false,
@@ -483,7 +569,7 @@ public sealed partial class OcsEndpointTests
         string participant = ReadResponseHeader(joined, ParticipantHeader);
 
         var rejoin = JsonNode.Parse(nativeJoin)!.AsObject();
-        rejoin["SupportedFormats"] = JsonNode.Parse("""["other","revStream"]""");
+        rejoin["SupportedFormats"] = new JsonArray("other:" + new string('a', 512), "revStream");
         rejoin["ReadOnlyScenarioType"] = new JsonArray();
         rejoin["ClientJoinRequestMetadata"] = JsonNode.Parse("""[{"OfficeClientId":"11111111-1111-1111-1111-111111111111"}]""");
         foreach (var requested in new[] { "[]", JsonSerializer.Serialize(id), JsonSerializer.Serialize(new[] { id }) })
@@ -595,7 +681,7 @@ public sealed partial class OcsEndpointTests
             item => item.GetProperty("Key").ValueEquals(key));
 
         var revision = baseline.GetProperty("NewRevisionId");
-        var update = JsonNode.Parse(UpdateControl(revision, writer.ClientId, Guid.NewGuid(), 1, "delete-part", []))!;
+        var update = JsonNode.Parse(UpdateControl(revision, writer.ClientId, Guid.NewGuid(), 1, "delete-part", [], getNewRevisionContent: true))!;
         update["UpdateDictionary"] = JsonSerializer.SerializeToNode(new { Items = new[] { new { Key = key } } });
         var accepted = await AcceptUpdateAsync(ocs, ticket, writer, update.ToJsonString());
         var deleted = Assert.Single(Assert.Single(accepted.GetProperty("NewRevisionContent").EnumerateArray())
@@ -630,7 +716,7 @@ public sealed partial class OcsEndpointTests
         var ticket = await fixture.GetTicketAsync(owner);
         using var request = JoinRequest(ticket);
         using var response = await ocs.SendAsync(request);
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
         AssertCachePolicy(response);
         Assert.False(response.Headers.Contains(SessionHeader));
         Assert.False(response.Headers.Contains(ParticipantHeader));
@@ -906,7 +992,7 @@ public sealed partial class OcsEndpointTests
 
         public static async Task<Fixture> StartAsync(bool enabled = false, Action<CellBridgeOptions>? configure = null,
             bool storeWorkbookPart = false, Action<WebApplication>? configureApp = null, byte[]? originalWorkbook = null,
-            TimeProvider? clock = null)
+            TimeProvider? clock = null, string documentPath = WorkbookPath)
         {
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
@@ -930,7 +1016,7 @@ public sealed partial class OcsEndpointTests
                 var workbook = originalWorkbook ?? MinimalXlsx.Create();
                 if (storeWorkbookPart) workbook = RewriteWorkbookPart(workbook, CompressionLevel.NoCompression);
                 var documents = app.Services.GetRequiredService<CellBridgeDocumentService>();
-                var head = await documents.CreateAsync(WorkbookPath, workbook, TestActor.Value);
+                var head = await documents.CreateAsync(documentPath, workbook, TestActor.Value);
                 Assert.NotNull(head);
                 await app.StartAsync();
                 return new(app, head, workbook);
@@ -965,7 +1051,7 @@ public sealed partial class OcsEndpointTests
                 CorrelationId = Guid.NewGuid(),
                 Requests = [new()
                 {
-                    Url = Origin + WorkbookPath, RequestToken = 1,
+                    Url = Origin + head.Path, RequestToken = 1,
                     ResourceId = head.ResourceId.ToString("N"), UseResourceId = true,
                     SubRequests = [properties],
                 }],
@@ -1001,6 +1087,13 @@ public sealed partial class OcsEndpointTests
             {
                 Grants = head.Security.Grants.SetItem("tests:editor", access),
             });
+
+        public async Task<ulong> FileKnowledgeAsync()
+        {
+            var current = await Documents.Provider.Documents.ReadControlAsync(head.ResourceId);
+            Assert.NotNull(current);
+            return Assert.Single(current.Partitions, partition => partition.Kind == 0).Knowledge;
+        }
 
         public async Task PublishAsync(byte[] bytes)
         {

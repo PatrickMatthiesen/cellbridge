@@ -257,7 +257,10 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
         var existing = await db.Set<RepositoryPackageIndexRow>().FindAsync([head.ResourceId, head.LifecycleGeneration, zipIndex.PackageDigest], ct);
         if (existing is not null)
         {
-            if (existing.Json != json) throw new StorageCorruptionException("An immutable package ZIP validation index changed.");
+            // Older revisions of the same package may have a different optional
+            // set of OCS IDs. Its canonical ZIP validation data is immutable.
+            if (existing.Json != json && Decode<ValidatedZipIndex>(existing.Json).ComputeDigest() != zipIndex.ComputeDigest())
+                throw new StorageCorruptionException("An immutable package ZIP validation index changed.");
             return 0;
         }
         db.Set<RepositoryPackageIndexRow>().Add(new() { ResourceId = head.ResourceId, Lifecycle = head.LifecycleGeneration,
