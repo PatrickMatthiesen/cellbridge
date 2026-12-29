@@ -158,20 +158,24 @@ internal sealed partial class OcsRoom
     {
         if (changedKeys.Length != 0)
         {
+            // A new pending sequence may use opaque alternate streams. Keep a known
+            // revision bound for the outstanding edits until they reach the host.
+            if (!Pending) lastRevision = null;
             Sequence++;
             if (wordEdit is { } now)
             {
                 pendingSince ??= now;
                 lastWordEdit = now;
             }
-            if (alternate.ContainsKey(OcsRevisionMetadata.IndexPath)) lastRevision = index?.Last;
+            if (index is { } hint && (lastRevision is null || hint.Last > lastRevision))
+                lastRevision = hint.Last;
             if (publishedVersion.HasValue || Presentation is not null)
             {
                 ContentVersion = publishedVersion ?? ContentVersion;
                 long? saved = index?.Saved ?? pointer;
-                if (saved is null || lastRevision is null || saved >= lastRevision)
+                if (lastRevision is null || saved >= lastRevision)
                     HostSequence = Sequence;
-                else
+                else if (saved.HasValue)
                     foreach (var delta in history.Values)
                         if (delta.LastRevision <= saved && delta.Sequence > HostSequence)
                             HostSequence = delta.Sequence;
@@ -179,6 +183,7 @@ internal sealed partial class OcsRoom
                 foreach (var change in update.Changes)
                 {
                     if (Presentation is null && !change.Key.StartsWith("main/", StringComparison.Ordinal)) continue;
+                    if (Main.TryGetValue(change.Key, out var existing) && existing == change.Value) continue;
                     if (change.Value is null) Main.Remove(change.Key);
                     else Main[change.Key] = change.Value;
                     if (Presentation is not null)

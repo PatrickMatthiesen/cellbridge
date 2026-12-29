@@ -94,15 +94,6 @@ internal static partial class OcsWordBinaryReader
         }
     }
 
-    private static void ValidateTableMetadata(Stream table, ReadOnlySpan<Extent> pairs, bool native)
-    {
-        // The empty command table is Word's Tcg version byte and terminator.
-        ValidateEmptyTable(table, pairs[24], [0xFF, 0x40]);
-        ValidateDrawingShell(table, pairs[50]);
-        if (!native && pairs[DopSlot].Length != 0)
-            ValidateDop(table, pairs[DopSlot]);
-    }
-
     private static void ValidateDop(Stream stream, Extent dop)
     {
         const int dopBaseLength = 84;
@@ -330,14 +321,13 @@ internal static partial class OcsWordBinaryReader
         int levelsEnd = StreamLength(table);
         for (int i = 0; i < pairs.Length; i++)
         {
-            if (!(fib.Native && IsNativeExternalSlot(i)) && pairs[i].Length != 0 && pairs[i].Start >= definitions.End)
+            if (!IsNativeExternalSlot(i) && pairs[i].Length != 0 && pairs[i].Start >= definitions.End)
                 levelsEnd = Math.Min(levelsEnd, pairs[i].Start);
         }
         var definitionsById = new Dictionary<uint, int>();
         Span<byte> record = stackalloc byte[28];
-        // OCSB2 widens both property lengths in LVLF to 32 bits. The
-        // standalone DOC form uses the one-byte lengths from MS-DOC.
-        Span<byte> levelHeader = stackalloc byte[fib.Native ? 36 : 28];
+        // OCSB2 uses 32-bit property lengths in LVLF.
+        Span<byte> levelHeader = stackalloc byte[36];
         int levelOffset = definitions.End;
         for (int i = 0; i < count; i++)
         {
@@ -350,8 +340,8 @@ internal static partial class OcsWordBinaryReader
             {
                 // The LVLs follow PlfLst and are outside the FIB's PlfLst length.
                 ReadAt(table, levelOffset, levelHeader, levelsEnd);
-                uint characterBytes = fib.Native ? U32(levelHeader, 24) : levelHeader[24];
-                uint paragraphBytes = fib.Native ? U32(levelHeader, 28) : levelHeader[25];
+                uint characterBytes = U32(levelHeader, 24);
+                uint paragraphBytes = U32(levelHeader, 28);
                 int properties = levelOffset + levelHeader.Length;
                 if ((long)characterBytes + paragraphBytes > levelsEnd - properties)
                     throw Invalid("list property data exceeds its table");

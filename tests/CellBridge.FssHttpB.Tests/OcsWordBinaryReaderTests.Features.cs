@@ -37,7 +37,7 @@ public sealed partial class OcsWordBinaryReaderTests
     {
         byte[] separator = [0x03, 0x6A, 0, 0, 0, 0, 0x55, 0x08, 1];
         byte[] spacing = [0, 6, 0, 0, 0x12, 0x64, 0xF0, 0, 1, 0, 0x14, 0xA4, 0, 0];
-        var streams = MakeBinary(true, [(TextStart, $"X\r{(char)mark}\r\rH\r\r\r\r", false)],
+        var streams = MakeBinary([(TextStart, $"X\r{(char)mark}\r\rH\r\r\r\r", false)],
             [(TextStart, TextStart + 4, []), (TextStart + 4, TextStart + 6, separator),
              (TextStart + 6, TextStart + 20, [])],
             [(TextStart, TextStart + 4, []), (TextStart + 4, TextStart + 8, spacing),
@@ -61,7 +61,7 @@ public sealed partial class OcsWordBinaryReaderTests
     [Fact]
     public void ClassifiesHeaderTextAfterValidatingTheNativeIdentityAndStructure()
     {
-        var streams = MakeBinary(native: true, [(TextStart, "X\rHeader\r\r\r\r", false)],
+        var streams = MakeBinary([(TextStart, "X\rHeader\r\r\r\r", false)],
             [(TextStart, TextStart + 24, [])], [(TextStart, TextStart + 24, [])]);
         SetDword(streams.Word, 76, 2);
         SetDword(streams.Word, 84, 9);
@@ -76,59 +76,59 @@ public sealed partial class OcsWordBinaryReaderTests
         OcsWordDocument ReadNative(uint id) =>
             OcsWordBinaryReader.Read(word, oneTable, default, OpenTestExternal, new(), id);
 
-        Assert.Throws<OcsWordUnsupportedFeatureException>(() => ReadNative(0x45678912));
-        Assert.Throws<InvalidDataException>(() => ReadNative(0x45678913));
+        Assert.Throws<OcsWordUnsupportedFeatureException>(() => ReadNative(TestDocumentId));
+        Assert.Throws<InvalidDataException>(() => ReadNative(TestDocumentId + 1));
         SetDword(streams.Table, streams.Table.Length - 8, 7);
-        Assert.Throws<InvalidDataException>(() => ReadNative(0x45678912));
+        Assert.Throws<InvalidDataException>(() => ReadNative(TestDocumentId));
         SetDword(streams.Table, streams.Table.Length - 8, 8);
         SetWord(streams.Word, TextStart + 4, 0xD800);
-        Assert.Throws<InvalidDataException>(() => ReadNative(0x45678912));
+        Assert.Throws<InvalidDataException>(() => ReadNative(TestDocumentId));
         SetWord(streams.Word, TextStart + 4, 'H');
         streams.Word[CharacterPage + 511] = 0;
-        Assert.Throws<InvalidDataException>(() => ReadNative(0x45678912));
+        Assert.Throws<InvalidDataException>(() => ReadNative(TestDocumentId));
     }
 
     [Fact]
     public void ClassifiesFieldsOnlyWhenMarkersFormattingAndInstructionsAgree()
     {
         byte[] special = [0x55, 0x08, 1];
-        var streams = MakeBinary(native: false, [(TextStart, "\u0013PAGE\u0015\r", false)],
+        var streams = MakeBinary([(TextStart, "\u0013PAGE\u0015\r", false)],
             [(TextStart, TextStart + 2, special), (TextStart + 2, TextStart + 10, []),
              (TextStart + 10, TextStart + 12, special), (TextStart + 12, TextStart + 14, [])],
             [(TextStart, TextStart + 14, [])]);
         byte[] fields = [0, 0, 0, 0, 5, 0, 0, 0, 7, 0, 0, 0, 0x13, 0x21, 0x15, 0];
         streams = AppendTable(streams, 16, fields);
 
-        Assert.Throws<OcsWordUnsupportedFeatureException>(() => Read(streams));
+        Assert.Throws<OcsWordUnsupportedFeatureException>(() => ReadWithParids(streams, 6));
         streams.Table[^3] = 0x2E; // DDEAUTO.
-        Assert.Throws<InvalidDataException>(() => Read(streams));
+        Assert.Throws<InvalidDataException>(() => ReadWithParids(streams, 6));
         streams.Table[^3] = 0x21;
         SetWord(streams.Word, TextStart + 2, 'Z');
-        Assert.Throws<InvalidDataException>(() => Read(streams));
+        Assert.Throws<InvalidDataException>(() => ReadWithParids(streams, 6));
     }
 
     [Fact]
     public void ClassifiesMultipleSectionsOnlyWhenSectionBoundariesMatchTheStory()
     {
-        var streams = MakeBinary(native: false, [(TextStart, "X\fY\r", false)],
+        var streams = MakeBinary([(TextStart, "X\fY\r", false)],
             [(TextStart, TextStart + 8, [])],
             [(TextStart, TextStart + 4, []), (TextStart + 4, TextStart + 8, [])]);
         var sections = new byte[36];
         SetDword(sections, 4, 2);
-        SetDword(sections, 8, 4);
+        SetDword(sections, 8, 6);
         SetDword(sections, 14, -1);
         SetDword(sections, 26, -1);
         streams = AppendTable(streams, 6, sections);
 
-        Assert.Throws<OcsWordUnsupportedFeatureException>(() => Read(streams));
+        Assert.Throws<OcsWordUnsupportedFeatureException>(() => ReadWithParids(streams, 1, 3));
         SetWord(streams.Word, TextStart + 2, '\r');
-        Assert.Throws<InvalidDataException>(() => Read(streams));
+        Assert.Throws<InvalidDataException>(() => ReadWithParids(streams, 1, 3));
     }
 
     [Fact]
     public void ClassifiesNonNormalStylesWithAParagraphStyleInTheCatalog()
     {
-        var streams = Simple(native: true, papx: [0, 1, 1, 0]);
+        var streams = Simple(papx: [0, 1, 1, 0]);
         var styles = RequiredNativeMetadata["Stsh"].Bytes;
         int normal = 2 + BinaryPrimitives.ReadUInt16LittleEndian(styles);
         int next = normal + 2 + BinaryPrimitives.ReadUInt16LittleEndian(styles.AsSpan(normal));
@@ -161,21 +161,21 @@ public sealed partial class OcsWordBinaryReaderTests
     [Fact]
     public void ClassifiesTableMarksWithAConsistentRowBoundary()
     {
-        var streams = MakeBinary(native: false, [(TextStart, "X\a\a\r", false)],
+        var streams = MakeBinary([(TextStart, "X\a\a\r", false)],
             [(TextStart, TextStart + 8, [])],
             [(TextStart, TextStart + 4, [3, 0, 0, 0x16, 0x24, 1]),
              (TextStart + 4, TextStart + 6, [0, 4, 0, 0, 0x16, 0x24, 1, 0x17, 0x24, 1]),
              (TextStart + 6, TextStart + 8, [])]);
 
-        Assert.Throws<OcsWordUnsupportedFeatureException>(() => Read(streams));
+        Assert.Throws<OcsWordUnsupportedFeatureException>(() => ReadWithParids(streams, 1, 2, 3));
         SetWord(streams.Word, TextStart + 2, '\r');
-        Assert.Throws<InvalidDataException>(() => Read(streams));
+        Assert.Throws<InvalidDataException>(() => ReadWithParids(streams, 1, 2, 3));
     }
 
     [Fact]
     public void ValidatesNativeListMetadataAndWidePropertyLengthsBeforeHandingOff()
     {
-        var streams = Simple(native: true, papx: [0, 3, 0, 0, 0x0B, 0x46, 1, 0]);
+        var streams = Simple(papx: [0, 3, 0, 0, 0x0B, 0x46, 1, 0]);
         var styles = RequiredNativeMetadata["Stsh"].Bytes;
         int normal = 2 + BinaryPrimitives.ReadUInt16LittleEndian(styles);
         int next = normal + 2 + BinaryPrimitives.ReadUInt16LittleEndian(styles.AsSpan(normal));
@@ -184,6 +184,7 @@ public sealed partial class OcsWordBinaryReaderTests
         SetWord(listStyle, 0, listStyle.Length - 2);
         SetWord(listStyle, 8, listStyle.Length - 2);
         byte[] withList = [.. styles.AsSpan(0, next), .. listStyle, .. styles.AsSpan(next + 2)];
+        // The FIB length includes PlfLst and excludes the appended LVL.
         var definitions = new byte[30 + 36 + 4 + 4];
         SetWord(definitions, 0, 1);
         SetDword(definitions, 2, 43);
@@ -208,7 +209,7 @@ public sealed partial class OcsWordBinaryReaderTests
         OcsWordDocument ReadList() => ReadWithOverride(streams, "Stsh", 1, withList, new(), prior);
         Assert.Throws<OcsWordUnsupportedFeatureException>(ReadList);
         Assert.Throws<InvalidDataException>(() =>
-            ReadWithOverride(Simple(native: true), "Stsh", 1, withList, new(), prior));
+            ReadWithOverride(Simple(), "Stsh", 1, withList, new(), prior));
         Assert.True(prior.CanRead);
         streams.Table[^2] = 0; // Normal is a paragraph style, not a list style.
         Assert.Throws<InvalidDataException>(ReadList);
@@ -216,29 +217,11 @@ public sealed partial class OcsWordBinaryReaderTests
         streams.Table[^12] = 0; // A frameset record cannot identify a list.
         Assert.Throws<InvalidDataException>(ReadList);
         streams.Table[^12] = 6;
+        SetDword(streams.Table, start + definitions.Length + 4, 44);
+        Assert.Contains("invalid or unrecognized list override", Assert.Throws<InvalidDataException>(ReadList).Message);
+        SetDword(streams.Table, start + definitions.Length + 4, 43);
         SetDword(streams.Table, start + 30 + 28, -1);
         Assert.Throws<InvalidDataException>(ReadList);
-    }
-
-    [Fact]
-    public void ClassifiesListsWithConsistentDefinitionsAndReferences()
-    {
-        var streams = Simple(papx: [0, 3, 0, 0, 0x0B, 0x46, 1, 0]);
-        // The FIB length includes PlfLst and excludes the appended LVL.
-        var definitions = new byte[60];
-        SetWord(definitions, 0, 1);
-        SetDword(definitions, 2, 43);
-        definitions[28] = 1; // One level.
-        var overrides = new byte[24];
-        SetDword(overrides, 0, 1);
-        SetDword(overrides, 4, 43);
-        SetPair(streams.Word, 73, streams.Table.Length, 30);
-        streams = (streams.Word, [.. streams.Table, .. definitions]);
-        streams = AppendTable(streams, 74, overrides);
-
-        Assert.Throws<OcsWordUnsupportedFeatureException>(() => Read(streams));
-        SetDword(streams.Table, streams.Table.Length - overrides.Length + 4, 44);
-        Assert.Throws<InvalidDataException>(() => Read(streams));
     }
 
     private static (byte[] Word, byte[] Table) AppendTable((byte[] Word, byte[] Table) streams,

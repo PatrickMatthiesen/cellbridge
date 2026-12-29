@@ -12,6 +12,7 @@ namespace CellBridge.AspNetCore;
 internal sealed class OcsWord : IDisposable
 {
     internal const string DocumentPath = "word/document.xml";
+    internal const string WireDocumentKey = "pkg/" + DocumentPath;
     internal const string Body = "stg/WordDocument";
     internal const string Table = "stg/1Table";
     internal const string Data = "stg/Data";
@@ -23,12 +24,13 @@ internal sealed class OcsWord : IDisposable
     private readonly OcsWordDefaults defaults;
     private readonly uint documentId;
     private OcsWordXml original;
+    private OcsStoredPart? originalPackagePart;
 
     private OcsWord(OcsWordXml xml, OcsWordDocument document, OcsBlobBudget budget) =>
         (original, defaults, documentId, this.budget) = (xml, document.Defaults, document.DocumentId, budget);
 
     internal static OcsWord Create(OcsWordXml xml, OcsWordDocument document, Dictionary<string, OcsValue> entries,
-        OcsBlobBudget budget, CancellationToken ct)
+        OcsStoredPart packagePart, OcsBlobBudget budget, CancellationToken ct)
     {
         var result = new OcsWord(xml, document, budget);
         try
@@ -49,6 +51,8 @@ internal sealed class OcsWord : IDisposable
             Add("Dop", properties);
             Add("Parids", paragraphs);
             Add("SessionFormat", session);
+            packagePart.Blob.Retain();
+            result.originalPackagePart = packagePart;
             return result;
         }
         catch
@@ -66,6 +70,18 @@ internal sealed class OcsWord : IDisposable
     }
 
     internal OcsStoredPart? GetOverride(string name) => generated.GetValueOrDefault(name);
+
+    internal IEnumerable<(string Key, OcsStoredPart Part)> CheckpointParts()
+    {
+        if (originalPackagePart is not { } packagePart) yield break;
+        yield return (WireDocumentKey, packagePart);
+        // These generated streams depend on document.xml. The stylesheet and
+        // properties use unchanged settings, styles and the session's document ID.
+        yield return (Body, generated[Body]);
+        yield return (Table, generated[Table]);
+        yield return ("Sttbfffn", generated["Sttbfffn"]);
+        yield return ("Parids", generated["Parids"]);
+    }
 
     internal static bool IsPackagePart(string name) => name is
         "[Content_Types].xml" or "_rels/.rels" or DocumentPath or "word/_rels/document.xml.rels" or
@@ -109,7 +125,7 @@ internal sealed class OcsWord : IDisposable
     {
         if (part is null)
         {
-            if (key is Body or Table or "Stsh" or "Sttbfffn" or "Dop" or "Parids" or "SessionFormat" or "pkg/word/document.xml" or "pkg/[Content_Types].xml"
+            if (key is Body or Table or "Stsh" or "Sttbfffn" or "Dop" or "Parids" or "SessionFormat" or WireDocumentKey or "pkg/[Content_Types].xml"
                 or "pkg/_rels/.rels") throw new OcsUnsupportedException();
             return;
         }
@@ -172,7 +188,7 @@ internal sealed class OcsWord : IDisposable
             while (xml.MoveToNextAttribute())
             {
                 if (xml.NamespaceURI == xmlns) continue;
-                if (key == "pkg/word/document.xml" && xml.NamespaceURI == compatibility &&
+                if (key == WireDocumentKey && xml.NamespaceURI == compatibility &&
                     xml.LocalName == "Ignorable") continue;
                 if (xml.NamespaceURI.Length != 0) throw new OcsUnsupportedException();
                 attributes++;
@@ -180,7 +196,7 @@ internal sealed class OcsWord : IDisposable
             xml.MoveToElement();
             bool valid = (key, xml.Depth, xml.NamespaceURI, xml.LocalName, attributes) switch
             {
-                ("pkg/word/document.xml", 0, word, "document", 0) => found = true,
+                (WireDocumentKey, 0, word, "document", 0) => found = true,
                 ("pkg/_rels/.rels", 0, relationships, "Relationships", 0) => true,
                 ("pkg/_rels/.rels", 1, relationships, "Relationship", 3) when !found &&
                     xml.GetAttribute("Id") is { Length: > 0 } id && XmlConvert.VerifyNCName(id) == id &&
@@ -275,6 +291,8 @@ internal sealed class OcsWord : IDisposable
     {
         if (projectedXml is not null) original = projectedXml;
         ClearProjection();
+        originalPackagePart?.Blob.Dispose();
+        originalPackagePart = null;
     }
 
     private void ClearProjection()
@@ -288,7 +306,38 @@ internal sealed class OcsWord : IDisposable
     public void Dispose()
     {
         ClearProjection();
+        originalPackagePart?.Blob.Dispose();
         foreach (var part in generated.Values) part.Blob.Dispose();
         generated.Clear();
+    }
+}
+
+internal sealed partial class OcsRoom
+{
+    internal void CheckWordCheckpointBudget(long stored, long expanded,
+        IReadOnlyDictionary<string, OcsStoredPart?>? changes = null)
+    {
+        foreach (var (key, part) in Word!.CheckpointParts())
+        {
+            if (!Main.ContainsKey(key) || changes?.ContainsKey(key) == true) continue;
+            stored += part.Blob.ReservedBytes;
+            expanded += part.ExpandedBytes;
+        }
+        if (stored > OcsBlobBudget.MaxRoomBytes || expanded > OcsBlobBudget.MaxExpandedBytes)
+            throw new OcsCapacityException();
+    }
+
+    internal void ApplyWordCheckpoint(uint version)
+    {
+        // Move only the values still served by the baseline. A client-supplied
+        // override is already journaled and takes precedence over the DOCX.
+        foreach (var (key, part) in Word!.CheckpointParts())
+        {
+            if (!Main.Remove(key)) continue;
+            part.Blob.Retain();
+            AddAlternate(key, part);
+            RecordAlternate(key, part);
+        }
+        WordSaved(version);
     }
 }

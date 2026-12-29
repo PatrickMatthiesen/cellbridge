@@ -2,11 +2,13 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using CellBridge.AspNetCore;
 using CellBridge.Client;
 using CellBridge.Storage.Abstractions;
 using DocumentFormat.OpenXml.Packaging;
+using Microsoft.Extensions.DependencyInjection;
 using A = DocumentFormat.OpenXml.Drawing;
 
 namespace CellBridge.FssHttp.Tests;
@@ -119,6 +121,29 @@ public sealed partial class OcsEndpointTests
         AssertBlobs(overlayBlobs, changes);
         AssertPresentationTitle(await owner.GetByteArrayAsync(PresentationPath), UpdatedTitle);
 
+        // The first save stored the wire content types and their payload pages.
+        var repository = fixture.Services.GetRequiredService<ICollaborationRepository>();
+        Assert.True(Guid.TryParse(writerLock.ResourceId, out var resource));
+        var before = await repository.ReadCollaborationAsync(resource, after: null);
+        Assert.NotNull(before.State);
+        var manifestRecord = Assert.Single(before.Records, record => IsWireRecord(record, PresentationManifest));
+        Assert.NotEmpty(manifestRecord.Pages);
+
+        slide.Root!.SetAttributeValue("showMasterSp", 0);
+        var nextSlide = CreatePart(WireSlide, slide.ToString(SaveOptions.DisableFormatting));
+        await StageAsync(ocs, ticket, writer, [nextSlide]);
+        var next = await AcceptUpdateAsync(ocs, ticket, writer,
+            PresentationUpdate(saved, [nextSlide, changes[1]], "ppt-repeat-content-types"));
+        var nextRevision = AssertNextRevision(saved, next);
+        var incremental = await repository.ReadCollaborationAsync(resource, before.State.Cursor);
+        Assert.False(incremental.IsSnapshot);
+        Assert.Contains(incremental.Records, record => IsWireRecord(record, WireSlide));
+        Assert.DoesNotContain(incremental.Records, record => record.Key == manifestRecord.Key);
+        Assert.DoesNotContain(manifestRecord.Key, incremental.Removed);
+        var (nextOverlay, nextBlobs) = await GetRevisionAsync(ocs, peerTicket, peer, PresentationPoll(saved));
+        AssertOverlay(nextRevision, nextOverlay, [nextSlide]);
+        AssertBlobs(nextBlobs, [nextSlide]);
+
         foreach (var (memberTicket, member) in new[] { (ticket, writer), (peerTicket, peer) })
         {
             using var leave = SessionRequest(memberTicket, member, "LEAVE_SESSION", "{}");
@@ -135,16 +160,57 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
-    public async Task PowerPoint_adds_a_slide_by_reusing_wire_relationships_without_uploading_them_again()
+    public async Task PowerPoint_merge_hash_only_update_refreshes_the_warm_peer_without_publishing_a_package()
+    {
+        var original = CreateOcsPresentation();
+        await using var first = await Fixture.StartAsync(originalWorkbook: original, documentPath: PresentationPath);
+        await using var second = await Fixture.StartAsync(shared: first);
+        using var owner = first.Client("writer");
+        using var writerOcs = first.Client();
+        using var peerOcs = second.Client();
+        await using var writerLock = await OpenPresentationWriterAsync(owner);
+        var ticket = await first.GetTicketAsync(owner);
+        var writer = await JoinPresentationAsync(writerOcs, ticket, writerLock.ClientId.ToString("B"));
+        var (baseline, blobs) = await GetRevisionAsync(peerOcs, ticket, writer, PresentationPoll());
+        var revision = baseline.GetProperty("NewRevisionId");
+        var slide = PresentationParts(baseline)[WireSlide];
+        var reference = slide.GetProperty("BlobReference").GetString()!;
+        var payload = Assert.Single(blobs, blob => blob.Reference == reference).Payload.ToArray();
+        byte[] attributes = [.. slide.GetProperty("Attributes").GetBytesFromBase64(), .. "opaque PPT bytes"u8];
+        var change = new UpdatePart(WireSlide, reference, Convert.ToBase64String(attributes), payload);
+
+        var repository = first.Services.GetRequiredService<StorageProvider>().Documents;
+        Assert.True(Guid.TryParse(writerLock.ResourceId, out var resource));
+        var before = Assert.IsType<DocumentControlRead>(await repository.ReadControlAsync(resource)).Head;
+        var accepted = await AcceptUpdateAsync(writerOcs, ticket, writer, PresentationUpdate(revision, [change]));
+        var next = AssertNextRevision(revision, accepted);
+        var after = Assert.IsType<DocumentControlRead>(await repository.ReadControlAsync(resource)).Head;
+        Assert.Equal(before.ContentVersion, after.ContentVersion);
+        Assert.Equal(before.Package, after.Package);
+
+        var (overlay, overlayBlobs) = await GetRevisionAsync(peerOcs, ticket, writer, PresentationPoll(revision));
+        AssertOverlay(next, overlay, [change]);
+        AssertBlobs(overlayBlobs, [change]);
+
+        var (snapshot, _) = await GetRevisionAsync(peerOcs, ticket, writer, PresentationPoll());
+        Assert.Equal(2, snapshot.GetProperty("RevisionContentFormat").GetInt32());
+        Assert.True(JsonElement.DeepEquals(next, snapshot.GetProperty("NewRevisionId")));
+        Assert.True(JsonElement.DeepEquals(PresentationParts(overlay)[WireSlide], PresentationParts(snapshot)[WireSlide]));
+    }
+
+    [Fact]
+    public async Task PowerPoint_peers_reuse_slide_relationships_and_drop_removed_parts()
     {
         await using var fixture = await Fixture.StartAsync(enabled: true, originalWorkbook: CreateOcsPresentation(),
             documentPath: PresentationPath);
+        await using var peer = await Fixture.StartAsync(shared: fixture);
+        using var other = peer.Client();
         using var owner = fixture.Client("writer");
         using var ocs = fixture.Client();
         await using var writerLock = await OpenPresentationWriterAsync(owner);
         var ticket = await fixture.GetTicketAsync(owner);
         var writer = await JoinPresentationAsync(ocs, ticket, writerLock.ClientId.ToString("B"));
-        var (snapshot, blobs) = await GetRevisionAsync(ocs, ticket, writer, PresentationPoll());
+        var (snapshot, blobs) = await GetRevisionAsync(other, ticket, writer, PresentationPoll());
         var revision = snapshot.GetProperty("NewRevisionId");
         var parts = PresentationParts(snapshot);
         const string main = "ppt/presentation.xml";
@@ -162,7 +228,8 @@ public sealed partial class OcsEndpointTests
         var slide = ReadPresentationBlob(parts[WireSlide], blobs);
         Assert.Single(slide.Descendants(DrawingXml + "t")).Value = UpdatedTitle;
         Assert.Single(slide.Descendants(Presentation2010Xml + "creationId")).SetAttributeValue("val", 0x11223344);
-        var linksValue = parts["ppt/slides/_rels/slide_100_A1B2C3D4.xml.rels"];
+        const string firstLinks = "ppt/slides/_rels/slide_100_A1B2C3D4.xml.rels";
+        var linksValue = parts[firstLinks];
         var id = linksValue.GetProperty("BlobReference").GetString()!;
         var reused = new UpdatePart(secondLinks, id, linksValue.GetProperty("Attributes").GetString()!,
             Assert.Single(blobs, blob => blob.Reference == id).Payload.ToArray());
@@ -179,8 +246,9 @@ public sealed partial class OcsEndpointTests
         var (accepted, result) = await ReadReplyAsync(response);
         Assert.True(accepted.GetProperty("ChangeAccepted").GetBoolean());
         AssertPresentationResult(accepted, result);
-        var (overlay, payloads) = await GetRevisionAsync(ocs, ticket, writer, PresentationPoll(revision));
-        AssertOverlay(AssertNextRevision(revision, accepted), overlay, changes);
+        var (overlay, payloads) = await GetRevisionAsync(other, ticket, writer, PresentationPoll(revision));
+        var next = AssertNextRevision(revision, accepted);
+        AssertOverlay(next, overlay, changes);
         AssertBlobs(payloads, changes);
 
         using var download = new MemoryStream(await owner.GetByteArrayAsync(PresentationPath));
@@ -189,6 +257,27 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(2, slides.Length);
         Assert.All(slides, saved => Assert.NotNull(saved.SlideLayoutPart?.SlideMasterPart?.ThemePart));
         Assert.Contains(slides, saved => saved.Slide?.Descendants<A.Text>().Any(title => title.Text == UpdatedTitle) == true);
+
+        // The original slide has no journal entry. A warm peer must remove
+        // both baseline keys when it receives only the deleted record IDs.
+        deck.Descendants(PresentationXml + "sldId").First().Remove();
+        rels.Root.Elements().Single(e => (string?)e.Attribute("Target") == WireSlide["ppt/".Length..]).Remove();
+        UpdatePart[] remaining = [CreatePart(main, deck.ToString(SaveOptions.DisableFormatting)),
+            CreatePart(links, rels.ToString(SaveOptions.DisableFormatting))];
+        var removal = JsonNode.Parse(PresentationUpdate(next, remaining, "delete-slide"))!;
+        var items = removal["UpdateDictionary"]!["Items"]!.AsArray();
+        items.Add(new JsonObject { ["Key"] = WireSlide });
+        items.Add(new JsonObject { ["Key"] = firstLinks });
+        await StageAsync(ocs, ticket, writer, remaining);
+        var deleted = await AcceptUpdateAsync(ocs, ticket, writer, removal.ToJsonString());
+        var (current, currentBlobs) = await GetRevisionAsync(other, ticket, writer, PresentationPoll());
+        Assert.True(JsonElement.DeepEquals(AssertNextRevision(next, deleted), current.GetProperty("NewRevisionId")));
+        var resultParts = PresentationParts(current);
+        Assert.DoesNotContain(WireSlide, resultParts.Keys);
+        Assert.DoesNotContain(firstLinks, resultParts.Keys);
+        AssertPresentationTarget(resultParts, currentBlobs, links, "slide", second["ppt/".Length..]);
+        Assert.Equal(UpdatedTitle, Assert.Single(ReadPresentationBlob(resultParts[second], currentBlobs)
+            .Descendants(DrawingXml + "t")).Value);
     }
 
     [Theory]
@@ -295,9 +384,10 @@ public sealed partial class OcsEndpointTests
         RequestedFormat = PresentationFormat,
     });
 
-    private static string PresentationUpdate(JsonElement revision, UpdatePart[] parts) => JsonSerializer.Serialize(new
+    private static string PresentationUpdate(JsonElement revision, UpdatePart[] parts,
+        string requestId = "ppt-title-update") => JsonSerializer.Serialize(new
     {
-        RequestId = "ppt-title-update",
+        RequestId = requestId,
         RequestedFormat = PresentationFormat,
         BaseFormat = PresentationFormat,
         UpdateFormat = PresentationFormat,
@@ -319,6 +409,13 @@ public sealed partial class OcsEndpointTests
         control.GetProperty("RevisionContent").GetProperty("Items").EnumerateArray().ToDictionary(
             item => item.GetProperty("Key").GetString()!,
             item => Assert.Single(item.GetProperty("Value").EnumerateArray()), StringComparer.Ordinal);
+
+    private static bool IsWireRecord(CollaborationRecord record, string name)
+    {
+        if (!record.Key.StartsWith("w:", StringComparison.Ordinal)) return false;
+        using var header = JsonDocument.Parse(record.Header);
+        return header.RootElement.GetProperty("Name").ValueEquals(name);
+    }
 
     private static XDocument ReadPresentationBlob(JsonElement value, List<Blob> blobs)
     {

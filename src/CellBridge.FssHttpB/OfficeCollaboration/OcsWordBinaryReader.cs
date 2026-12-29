@@ -7,6 +7,7 @@ internal static partial class OcsWordBinaryReader
 {
     private const int PageSize = 512;
     private const int FibPairOffset = 154;
+    private const int FibPairCount = 200;
     private const int NativeWordVersion = 0x0147;
     private const int SectionTable = 6;
     private const int CharacterPageTable = 12;
@@ -26,22 +27,13 @@ internal static partial class OcsWordBinaryReader
         ct.ThrowIfCancellationRequested();
         int wordLength = StreamLength(wordDocument);
         int tableLength = StreamLength(table);
-        Span<Extent> pairs = stackalloc Extent[200];
+        Span<Extent> pairs = stackalloc Extent[FibPairCount];
         var fib = ReadFib(wordDocument, wordLength, tableLength, pairs);
-        ValidateTableMetadata(table, pairs, fib.Native);
-        if (fib.Native)
-            return ReadNativeDocument(wordDocument, table, fib, pairs, openExternal, expected, expectedDocumentId,
-                previousStyles, ct);
-
-        if (expectedDocumentId is not null || previousStyles is not null)
-            throw Invalid("missing OCSB2 document ID");
-        byte[] styleKinds = [];
-        var fonts = pairs[15].Length == 0 && expected is null ? [] :
-            ReadStyles(table, pairs[1], table, pairs[15], expected, ct, out styleKinds);
-        var features = new ContentFeatures();
-        var document = ReadContent(wordDocument, table, fib, pairs, fonts, styleKinds, features, ct);
-        features.RejectUnsupported();
-        return document;
+        // The empty command table is Word's Tcg version byte and terminator.
+        ValidateEmptyTable(table, pairs[24], [0xFF, 0x40]);
+        ValidateDrawingShell(table, pairs[50]);
+        return ReadNativeDocument(wordDocument, table, fib, pairs, openExternal, expected, expectedDocumentId,
+            previousStyles, ct);
     }
 
     private static OcsWordDocument ReadContent(Stream wordDocument, Stream table, Fib fib,
@@ -82,14 +74,14 @@ internal static partial class OcsWordBinaryReader
 
     private static Fib ReadFib(Stream word, int wordLength, int tableLength, Span<Extent> pairs)
     {
-        Span<byte> header = stackalloc byte[FibPairOffset + 200 * 8 + 12];
+        const int extensionOffset = FibPairOffset + FibPairCount * 8;
+        const int extensionWords = 5;
+        const int headerLength = extensionOffset + 2 + extensionWords * 2;
+        Span<byte> header = stackalloc byte[headerLength];
         ReadAt(word, 0, header[..FibPairOffset], wordLength);
         uint meaningfulLength = U32(header, 64);
         uint characters = U32(header, 76);
-        int pairCount = U16(header, 152);
-        int version = U16(header, 2);
         int flags = U16(header, 10);
-        bool native = version == NativeWordVersion;
         // Reject templates, AutoText, pictures, encryption and write reservations.
         if (U16(header, 0) != 0xA5EC || U16(header, 8) != 0 ||
             (flags & 0x890B) != 0 || (flags & 0x1200) != 0x1200 ||
@@ -98,13 +90,8 @@ internal static partial class OcsWordBinaryReader
             meaningfulLength > wordLength || characters is 0 or > OcsWordDocument.MaxCharacters)
             throw Invalid("invalid or unsupported file information block");
 
-        int extensionWords = (version, pairCount) switch
-        {
-            (NativeWordVersion, 200) => 5,
-            (0x00C1, 93) => 0,
-            (0x00C1, 183) => 5,
-            _ => throw Invalid("unsupported file information block version")
-        };
+        if (U16(header, 2) != NativeWordVersion || U16(header, 152) != FibPairCount)
+            throw Invalid("unsupported file information block version");
         uint headerCharacters = U32(header, 84);
         ulong secondaryCharacters = (ulong)U32(header, 80) + headerCharacters + U32(header, 92) +
             U32(header, 96) + U32(header, 100) + U32(header, 104);
@@ -114,15 +101,12 @@ internal static partial class OcsWordBinaryReader
         if (secondaryCharacters != headerCharacters)
             throw Invalid("unrecognized secondary text story layout");
 
-        int extensionOffset = FibPairOffset + pairCount * 8;
-        int headerLength = extensionOffset + 2 + extensionWords * 2;
-        ReadAt(word, FibPairOffset, header[FibPairOffset..headerLength], (int)meaningfulLength);
-        if (U16(header, extensionOffset) != extensionWords ||
-            (extensionWords != 0 && U16(header, extensionOffset + 2) != (native ? NativeWordVersion : 0x0112)))
+        ReadAt(word, FibPairOffset, header[FibPairOffset..], (int)meaningfulLength);
+        if (U16(header, extensionOffset) != extensionWords || U16(header, extensionOffset + 2) != NativeWordVersion)
             throw Invalid("inconsistent file information block version");
 
         pairs.Clear();
-        for (int i = 0; i < pairCount; i++)
+        for (int i = 0; i < pairs.Length; i++)
         {
             // StshfOrig is undefined. FILETIME also occupies a pair slot.
             if (i is 0 or 87)
@@ -131,7 +115,7 @@ internal static partial class OcsWordBinaryReader
             uint length = U32(header, FibPairOffset + i * 8 + 4);
             if (length == 0)
                 continue;
-            if (native && IsNativeExternalSlot(i))
+            if (IsNativeExternalSlot(i))
             {
                 if (offset != 0 || length > OcsWordDocument.MaxStreamBytes)
                     throw Invalid($"invalid external FIB stream at slot {i}");
@@ -143,9 +127,8 @@ internal static partial class OcsWordBinaryReader
                 if (headerCharacters == 0)
                     throw Invalid($"unexpected header story data at slot {i}");
             }
-            else if (i is not (1 or SectionTable or CharacterPageTable or ParagraphPageTable or 15 or MainFieldsTable or
-                24 or DopSlot or 32 or PieceTable or 50 or 51 or 55 or 73 or 74 or 90 or 91 or 93 or
-                94 or 96 or 99 or 113 or 181 or 182))
+            else if (i is not (SectionTable or CharacterPageTable or ParagraphPageTable or MainFieldsTable or
+                24 or 32 or PieceTable or 50 or 51 or 55 or 73 or 74 or 90 or 91 or 93 or 94 or 96 or 99))
                 throw Invalid($"unsupported FIB data at slot {i}");
             if (offset > tableLength || length > tableLength - offset)
                 throw Invalid($"FIB data at slot {i} is outside 1Table");
@@ -166,15 +149,14 @@ internal static partial class OcsWordBinaryReader
                     throw Invalid($"missing FIB data at slot {i}");
                 continue;
             }
-            for (int j = 0; j < pairCount; j++)
+            for (int j = 0; j < pairs.Length; j++)
             {
-                if (j != i && pairs[j].Length > 0 && !(native && IsNativeExternalSlot(j)) &&
+                if (j != i && pairs[j].Length > 0 && !IsNativeExternalSlot(j) &&
                     pairs[i].Overlaps(pairs[j]))
                     throw Invalid($"overlapping FIB data at slots {i} and {j}");
             }
         }
-        return new((int)meaningfulLength, (int)characters, (int)totalCharacters, (int)headerCharacters, headerLength,
-            native);
+        return new((int)meaningfulLength, (int)characters, (int)totalCharacters, (int)headerCharacters, headerLength);
     }
 
     private static Piece[] ReadPieces(Stream table, Fib fib, Extent clx, CancellationToken ct)
@@ -189,7 +171,7 @@ internal static partial class OcsWordBinaryReader
 
         int plcStart = clx.Start + 5;
         int plcSize = (int)plcLength;
-        if (fib.Native && plcSize % 12 == 8)
+        if (plcSize % 12 == 8)
         {
             ReadAt(table, clx.End - 4, bytes[..4], clx.End);
             if (U32(bytes, 0) != 0)
@@ -492,7 +474,7 @@ internal static partial class OcsWordBinaryReader
     }
 
     private readonly record struct Fib(int WordLength, int Characters, int TotalCharacters, int HeaderCharacters,
-        int HeaderLength, bool Native);
+        int HeaderLength);
     private readonly record struct Piece(Extent Bytes, int Width, bool NoParagraphMark, int Cp);
     private readonly record struct FormatRange(int Start, int End, OcsWordStyle Style, OcsWordAlignment Alignment,
         bool Special, bool Separator, bool InTable, bool TableRowMark);

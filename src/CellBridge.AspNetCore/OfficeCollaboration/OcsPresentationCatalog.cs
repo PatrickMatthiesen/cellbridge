@@ -32,7 +32,7 @@ internal sealed class OcsPresentationCatalog(StorageProvider provider, OcsBlobBu
         string key = head.Package.ZipIndexSha256!;
         if (cache.TryGetValue(key, out Dictionary<string, string>? known) && known is not null) return known;
         if (zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries ||
-            zip.Entries.Any(e => e.FullName.Length > 512 ||
+            zip.Entries.Any(e => e.FullName.Length > OfficePackageValidation.MaxCollaborationPartName ||
                 OcsPresentation.IsMetadata(e.FullName) && e.UncompressedBytes > OcsPartBuffer.Limit))
             throw new OcsUnsupportedException();
 

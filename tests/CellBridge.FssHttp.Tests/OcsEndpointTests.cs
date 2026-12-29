@@ -345,6 +345,85 @@ public sealed partial class OcsEndpointTests
         await ReadReplyAsync(response);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Excel_omits_discovery_when_the_initial_dictionary_cannot_be_served(bool longName)
+    {
+        using var package = new MemoryStream();
+        package.Write(MinimalXlsx.Create());
+        using (var zip = new ZipArchive(package, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            if (longName) zip.CreateEntry("xl/" + new string('a', 510));
+            else
+                for (int i = zip.Entries.Count; i <= OfficePackageValidation.MaxCollaborationEntries; i++)
+                    zip.CreateEntry($"xl/data/{i}.bin");
+        }
+        await using var fixture = await Fixture.StartAsync(originalWorkbook: package.ToArray());
+        using var owner = fixture.Client("writer");
+        AssertDiscoveryOmitted(await fixture.DiscoverAsync(owner));
+    }
+
+    [Fact]
+    public async Task Rejoining_while_a_ticket_refreshes_preserves_both_participants_on_a_warm_peer()
+    {
+        var clock = new TicketClock();
+        await using var fixture = await Fixture.StartAsync(clock: clock);
+        await using var peer = await Fixture.StartAsync(shared: fixture, clock: clock);
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        using var remote = peer.Client();
+        var original = await fixture.GetTicketAsync(owner);
+        var first = await JoinAsync(ocs, original);
+        await GetRevisionAsync(remote, original, first);
+        clock.Now += TimeSpan.FromMinutes(1);
+        var fresh = await fixture.GetTicketAsync(owner);
+        using var request = RevisionRequest(fresh, first);
+        using var response = await ocs.SendAsync(request);
+        var renewed = first with { Token = ReadResponseHeader(response, SessionTokenHeader) };
+        var second = await JoinAsync(ocs, original, first.ClientId);
+        Assert.NotEqual(first.ParticipantId, second.ParticipantId);
+        await GetRevisionAsync(remote, fresh, renewed);
+        using var duplicate = RevisionRequest(fresh, second);
+        await AssertRejectedAsync(remote, duplicate, HttpStatusCode.Conflict);
+        Assert.Equal(second.ParticipantId, (await JoinAsync(remote, original, first.ClientId)).ParticipantId);
+        Assert.Equal(first.ParticipantId, (await JoinAsync(remote, fresh, first.ClientId)).ParticipantId);
+    }
+
+    [Fact]
+    public async Task A_lost_renewal_reply_can_only_replay_the_same_committed_update_until_confirmation()
+    {
+        var clock = new TicketClock();
+        await using var fixture = await Fixture.StartAsync(clock: clock);
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        await using var excel = await OpenExcelWriterAsync(owner);
+        var original = await fixture.GetTicketAsync(owner);
+        var writer = await JoinAsync(ocs, original, excel.ClientId.ToString("B"));
+        var (snapshot, _) = await GetRevisionAsync(ocs, original, writer);
+        var baseline = snapshot.GetProperty("NewRevisionId");
+        var parts = CreateRevisionParts();
+        await StageAsync(ocs, original, writer, parts);
+        clock.Now += TimeSpan.FromMinutes(1);
+        var fresh = await fixture.GetTicketAsync(owner);
+        var edit = UpdateControl(baseline, writer.ClientId, Guid.NewGuid(), 1, "renew", parts);
+        var accepted = AssertNextRevision(baseline, await AcceptUpdateAsync(ocs, fresh, writer, edit));
+
+        await using var peer = await Fixture.StartAsync(shared: fixture, clock: clock);
+        using var remote = peer.Client();
+        using var changed = SessionRequest(fresh, writer, "UPDATE", edit.Replace("\"renew\"", "\"different\""));
+        await AssertRejectedAsync(remote, changed, HttpStatusCode.Conflict);
+        using var retry = SessionRequest(fresh, writer, "UPDATE", edit);
+        using var response = await remote.SendAsync(retry);
+        var (replay, _) = await ReadReplyAsync(response);
+        Assert.True(replay.GetProperty("UpdateSkippedDueToReplay").GetBoolean());
+        Assert.True(JsonElement.DeepEquals(accepted, replay.GetProperty("NewRevisionId")));
+        var renewed = writer with { Token = ReadResponseHeader(response, SessionTokenHeader) };
+        await GetRevisionAsync(ocs, fresh, renewed);
+        using var superseded = SessionRequest(fresh, writer, "UPDATE", edit);
+        await AssertRejectedAsync(remote, superseded, HttpStatusCode.Conflict);
+    }
+
     [Fact]
     public async Task Excel_can_refresh_the_access_ticket_without_rejoining_or_reusing_the_previous_grant()
     {

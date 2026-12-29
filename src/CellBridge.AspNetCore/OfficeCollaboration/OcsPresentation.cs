@@ -90,13 +90,14 @@ internal sealed class OcsPresentation(IReadOnlyDictionary<string, string> hostTo
 
     internal OcsStoredPart? GetOverride(string key) => overrides.GetValueOrDefault(key);
 
-    internal void RestoreOverride(string key, OcsStoredPart part)
+    internal void RestoreOverride(string key, OcsStoredPart? part)
     {
         if (overrides.Remove(key, out var previous))
         {
             reservedBytes -= previous.Blob.ReservedBytes;
             previous.Blob.Dispose();
         }
+        if (part is null) return;
         overrides[key] = part with { Blob = part.Blob.Retain() };
         reservedBytes += part.Blob.ReservedBytes;
         if (reservedBytes > OcsBlobBudget.MaxRoomBytes) throw new OcsCapacityException();

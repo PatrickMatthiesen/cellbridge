@@ -19,7 +19,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
 {
     public async ValueTask<OcsReply> ExecuteAsync(OcsCommand command, CancellationToken ct)
     {
-        var (operation, ticket, client, session, participant, proof, control, _) = command;
+        var (operation, ticket, client, session, participant, _, control, _) = command;
         var json = control.RootElement;
         bool join = operation is "JOIN_SESSION" or "JOIN_EXISTING_SESSION";
         var offer = join ? ReadJoin(json, ticket.CanWrite) : null;
@@ -89,7 +89,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     {
                         keep = !room.Modified;
                         if (room.IsEmpty || session != room.Id || !room.Matches(head)) return new(410);
-                        if (!room.IsMember(client, session, participant, proof, time.GetUtcNow())) return new(409);
+                        if (!room.AdmitSession(command, time.GetUtcNow())) return new(409);
                         if (operation is "PUT_BLOBS" or "UPDATE" && (!ticket.CanWrite || !room.CanWrite(participant)))
                             return new(403);
                         keep = false;
@@ -176,7 +176,8 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
         }
 
         var rotated = proof == ticket.Id ? null : access.IssueSession(ticket, client, session, participant);
-        if (rotated is not null) room.Renew(participant, ticket);
+        if (rotated is not null && !room.TryRenew(participant, ticket,
+            operation == "UPDATE" ? OcsUpdate.FingerprintOf(control) : null)) return new(409);
         var reply = operation switch
         {
             "PUT_BLOBS" => upload!.Matches(json) ? room.Stage(participant, upload, time.GetUtcNow()) : new OcsReply(400),
@@ -361,7 +362,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
             flush |= synchronize.SequenceNumber > room.HostSequence;
         }
         if (room.Word is not null && room.Pending && room.CanWrite(command.Participant) &&
-            (flush || room.WordSaveDue(time.GetUtcNow(), idle: true)))
+            (flush || room.WordSaveDue(time.GetUtcNow(), idle: true) && OcsCheckpoint.IsWriter(admission, command.Client)))
         {
             var saved = await updates.SaveWordAsync(room, admission, command.Ticket, command.Client, serial, ct);
             if (saved is null) return new(409);

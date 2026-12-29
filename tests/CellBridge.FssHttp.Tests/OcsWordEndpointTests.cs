@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net;
 using System.Text;
@@ -18,6 +19,7 @@ public sealed partial class OcsEndpointTests
     private const string WordPath = "/shared/mini.docx";
     private const string WordFormat = "ocsb2";
     private const string WordDocumentPart = "word/document.xml";
+    private const string WordWireDocumentPart = "pkg/" + WordDocumentPart;
     private const string WordDocumentStream = "stg/WordDocument";
     private const string WordTableStream = "stg/1Table";
     private const string WordDataStream = "stg/Data";
@@ -147,9 +149,12 @@ public sealed partial class OcsEndpointTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Pending_Word_edit_survives_host_restart_and_checkpoints_through_the_native_writer(bool forceSync)
+    [InlineData("force", false)]
+    [InlineData("idle", false)]
+    [InlineData("leave", false)]
+    [InlineData("force", true)]
+    public async Task Pending_Word_edit_survives_host_restart_and_checkpoints_through_the_native_writer(
+        string checkpoint, bool explicitWireDocument)
     {
         var clock = new TicketClock();
         Fixture first;
@@ -159,7 +164,7 @@ public sealed partial class OcsEndpointTests
         JsonElement pending;
         UpdatePart[] parts;
         CollaborationState pendingState;
-        await using (first = await Fixture.StartAsync(originalWorkbook: MinimalDocx.Create(OriginalWordText),
+        await using (first = await Fixture.StartAsync(originalWorkbook: CreateWordPackageWithDirectFont(),
             documentPath: WordPath, clock: clock))
         {
             await first.SetEditorAccessAsync(DocumentAccess.Read | DocumentAccess.Write);
@@ -173,6 +178,14 @@ public sealed partial class OcsEndpointTests
             baseline = snapshot.GetProperty("NewRevisionId");
             var values = PresentationParts(snapshot);
             parts = CreateWordStreams(EditWord(ReadWordDocument(values, blobs)));
+            // The edit removes the direct font from the text but retains the existing font table.
+            const int fontTableLengthOffset = 154 + 15 * 8 + sizeof(int);
+            var body = parts[0].Payload;
+            BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(fontTableLengthOffset),
+                values["Sttbfffn"].GetProperty("BlobSize").GetInt32());
+            parts[0] = CreateWordRawPart(WordDocumentStream, body);
+            if (explicitWireDocument)
+                parts = [.. parts, CreatePart(WordWireDocumentPart, $"<w:document xmlns:w='{WordXml}'/>")];
             using var update = SessionRequestWithBlobs(ticket, departed, "UPDATE", WordUpdate(baseline, parts), parts);
             using var response = await ocs.SendAsync(update);
             var (accepted, returnedBlobs) = await ReadReplyAsync(response);
@@ -190,6 +203,7 @@ public sealed partial class OcsEndpointTests
         }
 
         await using var restarted = await Fixture.StartAsync(shared: first, clock: clock);
+        await using var peer = await Fixture.StartAsync(shared: restarted, clock: clock);
         var repository = restarted.Services.GetRequiredService<ICollaborationRepository>();
         var recoveredJournal = await repository.ReadCollaborationAsync(resource, after: null);
         Assert.Equal(pendingState, recoveredJournal.State);
@@ -197,6 +211,7 @@ public sealed partial class OcsEndpointTests
         using var externalClient = restarted.Client("editor");
         using var ownerAfterRestart = restarted.Client("writer");
         using var resumedOcs = restarted.Client();
+        using var peerOcs = peer.Client();
         await using (var external = await OpenWordWriterAsync(externalClient))
         {
             var unchanged = external.GetSnapshot();
@@ -212,20 +227,43 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(departed.SessionId, withoutLock.SessionId);
         var (overlay, overlayBlobs) = await GetRevisionAsync(resumedOcs, resumedTicket, withoutLock, WordPoll(baseline));
         AssertWordOverlay(pending, overlay, overlayBlobs, parts);
-        using (var noLock = RevisionRequest(resumedTicket, withoutLock, WordPoll(pending, synchronize: true)))
-            await AssertRejectedAsync(resumedOcs, noLock, HttpStatusCode.Conflict);
         Assert.Equal(first.Workbook, await ownerAfterRestart.GetByteArrayAsync(WordPath));
+        var (beforeSave, beforeBlobs) = await GetRevisionAsync(resumedOcs, resumedTicket, withoutLock, WordPoll());
+        AssertFullWordRevision(pending, beforeSave, beforeBlobs,
+            await GetRevisionAsync(peerOcs, resumedTicket, withoutLock, WordPoll()));
 
         await using (var nativeWriter = await OpenWordWriterAsync(ownerAfterRestart))
         {
             var resumed = await JoinWordAsync(resumedOcs, resumedTicket, nativeWriter.ClientId.ToString("B"));
             Assert.Equal(departed.SessionId, resumed.SessionId);
             Assert.NotEqual(departed.ParticipantId, resumed.ParticipantId);
-            if (!forceSync) clock.Now += TimeSpan.FromSeconds(3);
-            var (saved, savedBlobs) = await GetRevisionAsync(resumedOcs, resumedTicket, resumed,
-                WordPoll(pending, synchronize: forceSync));
-            AssertWordOverlay(pending, saved, savedBlobs, []);
-            var hostState = saved.GetProperty("LastKnownHostState");
+            if (checkpoint == "idle")
+            {
+                clock.Now += TimeSpan.FromSeconds(3);
+                var (polled, polledBlobs) = await GetRevisionAsync(resumedOcs, resumedTicket, withoutLock, WordPoll(pending));
+                AssertWordOverlay(pending, polled, polledBlobs, []);
+                Assert.True(JsonElement.DeepEquals(baseline, polled.GetProperty("LastKnownHostState").GetProperty("OCSRevisionId")));
+            }
+            using (var noLock = RevisionRequest(resumedTicket, withoutLock, WordPoll(pending, synchronize: true)))
+                await AssertRejectedAsync(resumedOcs, noLock, HttpStatusCode.Conflict);
+            Assert.Equal(first.Workbook, await ownerAfterRestart.GetByteArrayAsync(WordPath));
+
+            JsonElement hostState;
+            if (checkpoint == "leave")
+            {
+                using var leave = SessionRequest(resumedTicket, resumed, "LEAVE_SESSION", "{}");
+                using var response = await resumedOcs.SendAsync(leave);
+                var (saved, savedBlobs) = await ReadReplyAsync(response);
+                Assert.Empty(savedBlobs);
+                hostState = Assert.Single(saved.GetProperty("LastKnownHostState").EnumerateArray());
+            }
+            else
+            {
+                var (saved, savedBlobs) = await GetRevisionAsync(resumedOcs, resumedTicket, resumed,
+                    WordPoll(pending, synchronize: checkpoint == "force"));
+                AssertWordOverlay(pending, saved, savedBlobs, []);
+                hostState = saved.GetProperty("LastKnownHostState");
+            }
             Assert.True(JsonElement.DeepEquals(pending, hostState.GetProperty("OCSRevisionId")));
             var savedJournal = await repository.ReadCollaborationAsync(resource, pendingState.Cursor);
             Assert.NotNull(savedJournal.State);
@@ -233,6 +271,9 @@ public sealed partial class OcsEndpointTests
             Assert.Equal(pendingState.ContentVersion + 1, savedJournal.State.ContentVersion);
             Assert.Equal(pendingState.Cursor.Epoch, savedJournal.State.Cursor.Epoch);
             Assert.True(savedJournal.State.Cursor.Version > pendingState.Cursor.Version);
+            foreach (var host in new[] { resumedOcs, peerOcs })
+                AssertFullWordRevision(pending, beforeSave, beforeBlobs,
+                    await GetRevisionAsync(host, resumedTicket, withoutLock, WordPoll()));
         }
 
         var downloaded = await ownerAfterRestart.GetByteArrayAsync(WordPath);
@@ -556,6 +597,22 @@ public sealed partial class OcsEndpointTests
 
     private static UpdatePart CreateWordRawPart(string key, byte[] payload) => new(key, BlobChecksum(payload), "", payload);
 
+    private static byte[] CreateWordPackageWithDirectFont()
+    {
+        using var stream = new MemoryStream();
+        stream.Write(MinimalDocx.Create(OriginalWordText));
+        using (var zip = new ZipArchive(stream, ZipArchiveMode.Update, leaveOpen: true))
+        using (var entry = zip.GetEntry(WordDocumentPart)!.Open())
+        {
+            var document = XDocument.Load(entry);
+            Assert.Single(document.Descendants(WordXml + "r")).AddFirst(new XElement(WordXml + "rPr",
+                new XElement(WordXml + "rFonts", new XAttribute(WordXml + "ascii", "Courier New"))));
+            entry.SetLength(0);
+            document.Save(entry);
+        }
+        return stream.ToArray();
+    }
+
     private static MemoryStream ReadWordBlob(JsonElement value, List<Blob> blobs)
     {
         Assert.False(value.TryGetProperty("Attributes", out _));
@@ -578,10 +635,38 @@ public sealed partial class OcsEndpointTests
         {
             var value = values[part.Key];
             Assert.Equal(part.BlobReference, value.GetProperty("BlobReference").GetString());
-            using var stream = ReadWordBlob(value, blobs);
-            Assert.Equal(part.Payload, stream.ToArray());
+            Assert.Equal(part.Payload.Length, value.GetProperty("BlobSize").GetInt32());
+            Assert.Equal(part.Payload, Assert.Single(blobs, blob => blob.Reference == part.BlobReference).Payload.ToArray());
+            if (part.Key.StartsWith("pkg/", StringComparison.Ordinal))
+                Assert.Equal(part.Attributes, value.GetProperty("Attributes").GetString());
+            else
+                Assert.False(value.TryGetProperty("Attributes", out _));
         }
         Assert.Equal(parts.Length, blobs.Count);
+    }
+
+    private static void AssertFullWordRevision(JsonElement revision, JsonElement expected, List<Blob> expectedBlobs,
+        (JsonElement Control, List<Blob> Blobs) response)
+    {
+        var (control, blobs) = response;
+        Assert.Equal(WordFormat, control.GetProperty("RevisionFormat").GetString());
+        Assert.Equal(2, control.GetProperty("RevisionContentFormat").GetInt32());
+        Assert.True(JsonElement.DeepEquals(revision, control.GetProperty("NewRevisionId")));
+        var expectedValues = PresentationParts(expected);
+        var values = PresentationParts(control);
+        Assert.Equal(expectedValues.Keys.Order(), values.Keys.Order());
+        Assert.Equal(expectedBlobs.Count, blobs.Count);
+        foreach (var (key, previous) in expectedValues)
+        {
+            var value = values[key];
+            Assert.True(JsonElement.DeepEquals(previous, value), $"Wire value changed for {key}.");
+            var reference = value.GetProperty("BlobReference").GetString();
+            var blob = Assert.Single(blobs, item => item.Reference == reference);
+            var payload = blob.Payload.ToArray();
+            Assert.Equal(value.GetProperty("BlobSize").GetInt32(), payload.Length);
+            Assert.Equal(reference, BlobChecksum(payload));
+            Assert.Equal(Assert.Single(expectedBlobs, item => item.Reference == reference).Payload.ToArray(), payload);
+        }
     }
 
     private static void AssertJournaledWordStreams(CollaborationRead journal, UpdatePart[] parts)

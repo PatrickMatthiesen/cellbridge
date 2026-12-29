@@ -107,9 +107,11 @@ internal sealed partial class OcsRoom
     private readonly Dictionary<(Guid Ticket, string Client), string> participants = [];
     private readonly SortedSet<(DateTimeOffset Expires, string Participant)> deadlines = [];
     private sealed record HostTransition(long Sequence, string Fingerprint);
+    private sealed record Renewal(Guid PreviousTicket, string Fingerprint);
     private sealed record Member(Guid Ticket, string ClientId, DateTimeOffset Expires, bool CanWrite)
     {
         internal HostTransition? Transition { get; set; }
+        internal Renewal? Retry { get; set; }
         internal Dictionary<string, OcsBlob> Staged { get; } = new(StringComparer.Ordinal);
         internal Dictionary<(Guid Client, Guid Prefix), long> Clocks { get; } = [];
         internal Queue<Receipt> Receipts { get; } = new();
@@ -149,11 +151,14 @@ internal sealed partial class OcsRoom
     {
         if (members.TryGetValue(id, out var prior))
         {
-            participants.Remove((prior.Ticket, prior.ClientId));
+            // A peer may report the new owner of a ticket before the previous
+            // owner's renewal. Remove only this participant's old mapping.
+            var key = (prior.Ticket, prior.ClientId);
+            if (participants.GetValueOrDefault(key) == id) participants.Remove(key);
             deadlines.Remove((prior.Expires, id));
         }
         members[id] = member;
-        participants.Add((member.Ticket, member.ClientId), id);
+        participants[(member.Ticket, member.ClientId)] = id;
         deadlines.Add((member.Expires, id));
     }
 
@@ -267,9 +272,40 @@ internal sealed partial class OcsRoom
         session == Id && members.TryGetValue(participant, out var member) &&
         member.ClientId == client && member.Ticket == proofTicket && member.Expires > now;
 
-    internal void Renew(string participant, OcsTicket ticket)
+    internal bool AdmitSession(OcsCommand command, DateTimeOffset now)
     {
-        SetMember(participant, members[participant] with { Ticket = ticket.Id, Expires = ticket.ExpiresUtc });
+        var (operation, ticket, client, session, id, proof, control, _) = command;
+        if (IsMember(client, session, id, proof, now))
+        {
+            if (members[id].Retry is not null)
+            {
+                members[id].Retry = null;
+                RecordMember(id);
+            }
+            return true;
+        }
+
+        // The reply carrying the replacement proof may have been lost. The
+        // old proof must still be live and paired with the exact new grant.
+        // Only a committed receipt may be replayed, never a new edit.
+        return operation == "UPDATE" && IsMember(client, session, id, ticket.Id, now) &&
+            members[id].Retry is { } retry && retry.PreviousTicket == proof &&
+            retry.Fingerprint == OcsUpdate.FingerprintOf(control) &&
+            members[id].Receipts.Any(receipt => receipt.Fingerprint == retry.Fingerprint);
+    }
+
+    internal bool TryRenew(string participant, OcsTicket ticket, string? updateFingerprint = null)
+    {
+        var member = members[participant];
+        if (member.Ticket == ticket.Id) return true;
+        if (participants.ContainsKey((ticket.Id, member.ClientId))) return false;
+        SetMember(participant, member with
+        {
+            Ticket = ticket.Id,
+            Expires = ticket.ExpiresUtc,
+            Retry = updateFingerprint is null ? null : new(member.Ticket, updateFingerprint),
+        });
         RecordMember(participant);
+        return true;
     }
 }

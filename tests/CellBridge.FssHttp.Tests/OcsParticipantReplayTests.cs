@@ -108,7 +108,7 @@ public sealed class OcsParticipantReplayTests
         Assert.True(warmRoom.IsReplay(participant, requests[^1], out _));
 
         var renewed = NewTicket(head, now.AddMinutes(2));
-        room.Renew(participant, renewed);
+        Assert.True(room.TryRenew(participant, renewed));
         Assert.Equal("m:" + participant, Assert.Single((await CommitAsync(repository, head, room)).Records).Key);
 
         var restarted = new OcsRoom();

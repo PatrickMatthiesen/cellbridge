@@ -511,14 +511,16 @@ keeps them for the lifetime of the repository.
 
 - Excel shares compressed revision streams. A native Excel package update
   publishes the workbook. Later edits stay pending if the revision metadata
-  identifies the saved prefix. A forced save request returns HTTP 409 when
-  Excel still needs to send a package update.
+  identifies the saved prefix. An unrelated package change cannot clear
+  those edits. Excel must supply a checkpoint that covers them. A forced
+  save request returns HTTP 409 when Excel still needs to send a package update.
 - PowerPoint updates supply package changes. The host restores package names
   and content types before publishing the changes.
 - Word publishes on a writer poll after two seconds without edits or ten
   seconds with pending edits. Updates can publish after ten seconds of pending
   edits. A writer can also trigger a save with a force-save poll or by leaving.
-  These saves run in response to client requests.
+  These saves require the matching schema lease. A participant without the
+  lease can still poll for changes.
   When Word adds a recognized feature outside the text model, such as a
   table, CellBridge publishes any earlier accepted text and returns Word
   to MS-FSSHTTP to save the complete edit. It does not acknowledge the new
@@ -533,8 +535,10 @@ Each ticket lasts 20 minutes. Office can refresh early with a new
 `WopiAccessToken` for the same identity, access limit, policy, document
 generation and URLs. The service requests a refresh in the final minute.
 Use the replacement `MOCSI-SessionToken` from the successful response.
-The previous proof then stops working. A participant whose proof has
-expired must join again.
+If the response to a committed `UPDATE` was lost during renewal, Office can
+retry that update with the same new ticket and the previous proof. This
+works until Office uses the replacement proof or the previous proof expires.
+A participant whose only proof has expired must join again.
 
 The endpoint has a separate request admission pool that uses the configured
 protocol request limits. There is no dedicated per-room user count cap. A room

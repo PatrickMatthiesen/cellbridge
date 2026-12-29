@@ -29,6 +29,7 @@ internal static class OfficePackageValidation
     private const uint DataDescriptorSignature = 0x08074b50;
     private const int MaxZipEntries = 100_000;
     internal const int MaxCollaborationEntries = 4094;
+    internal const int MaxCollaborationPartName = 512;
     private const int StandardMetadataCacheSize = 512;
     private const string FormatMismatch = "The proposed package does not match the document's file type.";
 
@@ -188,7 +189,7 @@ internal static class OfficePackageValidation
         long totalExpanded = 0;
         var validated = new List<ValidatedZipEntry>(byLocal.Length);
         collectCollaborationIds = collectCollaborationIds && (requiredFormat?.Extension is ".xlsx" or ".pptx" or ".docx") &&
-            byLocal.Length <= MaxCollaborationEntries;
+            byLocal.Length <= MaxCollaborationEntries && byLocal.All(e => e.FullName.Length <= MaxCollaborationPartName);
         bool reuseCollaborationIds = collectCollaborationIds && parentPackage is not null &&
             parentIndex?.HasVerifiedCollaborationIds(parentPackage) == true;
         var localHeaderFixed = new byte[30];

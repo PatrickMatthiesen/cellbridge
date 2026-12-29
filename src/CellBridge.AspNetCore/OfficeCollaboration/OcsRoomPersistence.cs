@@ -16,7 +16,7 @@ internal sealed partial class OcsRoom
         long Sequence, long HostSequence, long? LastRevision,
         DateTimeOffset? PendingSince, DateTimeOffset? LastWordEdit, string[]? RemovedWordParts);
     private sealed record ParticipantData(Guid Ticket, string ClientId, DateTimeOffset Expires,
-        bool CanWrite, OcsClock[] Clocks, HostTransition? Transition);
+        bool CanWrite, OcsClock[] Clocks, HostTransition? Transition, Renewal? Retry);
     private sealed record PartData(string Name, OcsValue Value, uint? ExpandedBytes);
     private sealed record WirePart(OcsValue Value, OcsStoredPart? Override);
 
@@ -87,7 +87,8 @@ internal sealed partial class OcsRoom
 
         foreach (var key in history.Keys) Remove($"h:{key}");
         history.Clear();
-        foreach (var key in partNames.Keys) Remove(key);
+        foreach (var (key, name) in partNames)
+            if (key[0] == 'a' || wireChanges.ContainsKey(name)) Remove(key);
         partNames.Clear();
         ClearAlternates();
         foreach (var part in wireChanges.Values) part.Override?.Blob.Dispose();
@@ -108,7 +109,7 @@ internal sealed partial class OcsRoom
         var member = members[participant];
         Record("m:" + participant, new ParticipantData(member.Ticket, member.ClientId, member.Expires,
             member.CanWrite, member.Clocks.Select(c => new OcsClock(c.Key.Client, c.Key.Prefix, c.Value)).ToArray(),
-            member.Transition));
+            member.Transition, member.Retry));
     }
 
     private void RecordAlternate(string name, OcsStoredPart? part)
@@ -152,6 +153,10 @@ internal sealed partial class OcsRoom
             foreach (var name in removedWordParts) Main.Remove(name);
             foreach (var name in Alternate.Keys) Main.Remove(name);
         }
+        // A remote deletion carries only the record key, even when the
+        // removed slide has never changed since this manifest was opened.
+        if (Presentation is not null)
+            foreach (var name in Main.Keys) partNames[PartKey("w:", name)] = name;
         foreach (var (name, part) in wireChanges)
         {
             if (!Main.ContainsKey(name) || Presentation is null) throw Corrupt();
@@ -184,7 +189,9 @@ internal sealed partial class OcsRoom
         if (read.State?.Cursor == Cursor) return;
         if (read.IsSnapshot) Clear();
         if (read.State is not { } state) return;
-        if (state.ContentVersion != ContentVersion) ReleaseManifest();
+        // PowerPoint journals the wire values for every changed package
+        // entry. Apply them to a warm manifest without reopening other slides.
+        if (state.ContentVersion != ContentVersion && Presentation is null) ReleaseManifest();
         Generation = state.LifecycleGeneration;
         ContentVersion = state.ContentVersion;
         foreach (var key in read.Removed) Forget(key);
@@ -196,6 +203,11 @@ internal sealed partial class OcsRoom
             {
                 case "room":
                     var session = Decode<SessionData>(row);
+                    if (session.Id != Id && Presentation is not null)
+                    {
+                        ReleaseManifest();
+                        partNames.Clear();
+                    }
                     Id = session.Id;
                     Format = session.Format;
                     path = session.Path;
@@ -220,6 +232,7 @@ internal sealed partial class OcsRoom
                         : new Member(saved.Ticket, saved.ClientId, saved.Expires, saved.CanWrite);
                     if (member.ClientId != saved.ClientId || member.CanWrite != saved.CanWrite) throw Corrupt();
                     member.Transition = saved.Transition;
+                    member.Retry = saved.Retry;
                     member.Clocks.Clear();
                     foreach (var clock in saved.Clocks) member.Clocks.Add((clock.Client, clock.Prefix), clock.Value);
                     SetMember(participant, member);
@@ -263,7 +276,14 @@ internal sealed partial class OcsRoom
                     ? new(part.Value, RestoreBlob(row, part.Value.BlobReference, checked((int)part.Value.BlobSize), budget), expanded)
                     : null;
                 if (row.Key[0] == 'w')
+                {
                     wireChanges.Add(part.Name, new(part.Value, stored));
+                    if (Presentation is not null)
+                    {
+                        Main[part.Name] = part.Value;
+                        if (stored is not null) Presentation.RestoreOverride(part.Name, stored);
+                    }
+                }
                 else
                 {
                     if (stored is null) throw Corrupt();
@@ -272,7 +292,8 @@ internal sealed partial class OcsRoom
                 }
             }
         }
-        if (Id.Length == 0 || HostSequence < 1 || Sequence < HostSequence || state.Pending != Pending ||
+        if (participants.Count != members.Count || Id.Length == 0 || HostSequence < 1 ||
+            Sequence < HostSequence || state.Pending != Pending ||
             AlternateBytes > OcsBlobBudget.MaxRoomBytes || ExpandedBytes > OcsBlobBudget.MaxExpandedBytes ||
             stagedBytes > OcsBlobBudget.MaxRoomBytes || stagedCount > OcsBlobBudget.MaxBlobCount)
             throw Corrupt();
@@ -298,6 +319,8 @@ internal sealed partial class OcsRoom
                 if (key[0] == 'w')
                 {
                     if (wireChanges.Remove(name, out var wire)) wire.Override?.Blob.Dispose();
+                    Main.Remove(name);
+                    Presentation?.RestoreOverride(name, null);
                 }
                 else RemoveAlternate(name);
                 break;

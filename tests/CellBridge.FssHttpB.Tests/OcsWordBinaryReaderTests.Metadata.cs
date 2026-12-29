@@ -11,7 +11,7 @@ public sealed partial class OcsWordBinaryReaderTests
     [Fact]
     public void ReadsAllSevenNativeExternalStreamsAndDisposesOnlyThoseStreams()
     {
-        var streams = Simple(native: true);
+        var streams = Simple();
         var metadata = DeclareAllNativeMetadata(streams.Word);
         using var word = new MemoryStream(streams.Word, writable: false);
         using var table = new MemoryStream(streams.Table, writable: false);
@@ -26,7 +26,7 @@ public sealed partial class OcsWordBinaryReaderTests
 
         var paragraph = Assert.Single(document.Paragraphs);
         Assert.Equal("X", Assert.Single(paragraph.Runs).Text);
-        Assert.Equal(0x45678912u, document.DocumentId);
+        Assert.Equal(TestDocumentId, document.DocumentId);
         Assert.Equal(11, document.Defaults.CompatibilityMode);
         Assert.Equal(0x42u, paragraph.ParagraphId);
         Assert.Equal(0x71u, paragraph.TextId);
@@ -36,10 +36,28 @@ public sealed partial class OcsWordBinaryReaderTests
         Assert.True(table.CanRead);
     }
 
+    [Theory]
+    [InlineData(0x00C1, 93)]
+    [InlineData(0x00C1, 183)]
+    [InlineData(0x00C1, 200)]
+    [InlineData(0x0147, 183)]
+    public void RejectsUnsupportedFibLayouts(int version, int pairs)
+    {
+        var streams = Simple();
+        SetWord(streams.Word, 2, version);
+        SetWord(streams.Word, 152, pairs);
+        using var word = new MemoryStream(streams.Word, writable: false);
+        using var table = new MemoryStream(streams.Table, writable: false);
+
+        var error = Assert.Throws<InvalidDataException>(() =>
+            OcsWordBinaryReader.Read(word, table, CancellationToken.None, _ => throw new InvalidOperationException()));
+        Assert.Contains("unsupported file information block version", error.Message);
+    }
+
     [Fact]
     public void RejectsNativeFramesWithoutAnExternalResolver()
     {
-        var streams = Simple(native: true);
+        var streams = Simple();
         using var word = new MemoryStream(streams.Word, writable: false);
         using var table = new MemoryStream(streams.Table, writable: false);
 
@@ -58,7 +76,7 @@ public sealed partial class OcsWordBinaryReaderTests
     [InlineData("Parids")]
     public void RejectsEveryMissingAdvertisedNativeStream(string missing)
     {
-        var streams = Simple(native: true);
+        var streams = Simple();
         var metadata = DeclareAllNativeMetadata(streams.Word);
         using var word = new MemoryStream(streams.Word, writable: false);
         using var table = new MemoryStream(streams.Table, writable: false);
@@ -85,7 +103,7 @@ public sealed partial class OcsWordBinaryReaderTests
     [InlineData(1)]
     public void RejectsAndDisposesNativeStreamsWithMismatchedLengths(int difference)
     {
-        var streams = Simple(native: true);
+        var streams = Simple();
         byte[] stsh = RequiredNativeMetadata["Stsh"].Bytes;
         byte[] changed = new byte[stsh.Length + difference];
         stsh.AsSpan(0, Math.Min(stsh.Length, changed.Length)).CopyTo(changed);
@@ -102,9 +120,9 @@ public sealed partial class OcsWordBinaryReaderTests
     }
 
     [Fact]
-    public void RejectsUnadvertisedNativeMetadataAndPreservesOrdinaryCallers()
+    public void RejectsAndDisposesUnadvertisedNativeMetadata()
     {
-        var streams = Simple(native: true);
+        var streams = Simple();
         using var word = new MemoryStream(streams.Word, writable: false);
         using var table = new MemoryStream(streams.Table, writable: false);
         var undeclared = new MemoryStream([1], writable: false);
@@ -115,12 +133,6 @@ public sealed partial class OcsWordBinaryReaderTests
 
         Assert.Contains("undeclared OCSB2 external stream Rsid", error.Message);
         Assert.False(undeclared.CanRead);
-
-        var (ordinaryWord, ordinaryTable) = Simple();
-        using var embeddedWord = new MemoryStream(ordinaryWord, writable: false);
-        using var embeddedTable = new MemoryStream(ordinaryTable, writable: false);
-        Assert.Single(OcsWordBinaryReader.Read(embeddedWord, embeddedTable, CancellationToken.None,
-            _ => throw new InvalidOperationException()).Paragraphs);
     }
 
     [Theory]
@@ -130,7 +142,7 @@ public sealed partial class OcsWordBinaryReaderTests
     [InlineData(183, "Parids")]
     public void RejectsMissingRequiredNativeFibPairs(int slot, string name)
     {
-        var streams = Simple(native: true);
+        var streams = Simple();
         SetPair(streams.Word, slot, 0, 0);
 
         var error = Assert.Throws<InvalidDataException>(() => Read(streams));
@@ -141,18 +153,12 @@ public sealed partial class OcsWordBinaryReaderTests
     [Fact]
     public void IgnoresUndefinedStyleOriginalAndAbsentTableOffsetsAndReservedDopBit()
     {
-        var streams = Simple(native: true);
+        var streams = Simple();
         SetPair(streams.Word, 0, -1, -1); // Undefined StshfOrig.
         SetPair(streams.Word, 113, -1, 0);
         byte[] dop = (byte[])RequiredNativeMetadata["Dop"].Bytes.Clone();
         dop[6] |= 0x80; // An undefined bit set in several native captures.
-        using var word = new MemoryStream(streams.Word, writable: false);
-        using var table = new MemoryStream(streams.Table, writable: false);
-
-        var document = OcsWordBinaryReader.Read(word, table, CancellationToken.None,
-            name => name == "Dop" ? new MemoryStream(dop, writable: false) : OpenTestExternal(name));
-
-        Assert.Single(document.Paragraphs);
+        Assert.Single(ReadWithOverride(streams, "Dop", 31, dop).Paragraphs);
     }
 
     [Theory]
@@ -162,40 +168,18 @@ public sealed partial class OcsWordBinaryReaderTests
     [InlineData(6, 0x10)] // fLockAtn
     [InlineData(7, 0x02)] // fProtEnabled
     [InlineData(7, 0x40)] // fLockRev
-    public void AppliesDopFlagsToNativeAndEmbeddedStreams(int offset, byte flag)
+    public void RejectsUnsupportedDopFlags(int offset, byte flag)
     {
         byte[] dop = (byte[])RequiredNativeMetadata["Dop"].Bytes.Clone();
         dop[offset] |= flag;
-        var native = Simple(native: true);
-        using var word = new MemoryStream(native.Word, writable: false);
-        using var table = new MemoryStream(native.Table, writable: false);
-        Func<string, Stream?> resolver = name => name == "Dop"
-            ? new MemoryStream(dop, writable: false)
-            : OpenTestExternal(name);
-        var nativeError = Assert.Throws<InvalidDataException>(() =>
-            OcsWordBinaryReader.Read(word, table, CancellationToken.None, resolver));
-
-        var embedded = Simple();
-        SetPair(embedded.Word, 31, embedded.Table.Length, dop.Length);
-        var embeddedError = Assert.Throws<InvalidDataException>(() => Read((embedded.Word, [.. embedded.Table, .. dop])));
-
-        Assert.Contains("document protection", nativeError.Message);
-        Assert.Equal(nativeError.Message, embeddedError.Message);
+        var error = Assert.Throws<InvalidDataException>(() => ReadWithOverride(Simple(), "Dop", 31, dop));
+        Assert.Contains("document protection", error.Message);
     }
 
     [Fact]
     public void RejectsTruncatedNativeDopEvenWhenItsLengthMatches()
     {
-        var streams = Simple(native: true);
-        var dop = new byte[83];
-        SetPair(streams.Word, 31, 0, dop.Length);
-        using var word = new MemoryStream(streams.Word, writable: false);
-        using var table = new MemoryStream(streams.Table, writable: false);
-
-        var error = Assert.Throws<InvalidDataException>(() =>
-            OcsWordBinaryReader.Read(word, table, CancellationToken.None,
-                name => name == "Dop" ? new MemoryStream(dop, writable: false) : OpenTestExternal(name)));
-
+        var error = Assert.Throws<InvalidDataException>(() => ReadWithOverride(Simple(), "Dop", 31, new byte[83]));
         Assert.Contains("truncated DopBase", error.Message);
     }
 
@@ -207,28 +191,20 @@ public sealed partial class OcsWordBinaryReaderTests
     public void ChecksEnforcementInsteadOfRejectingInactiveDop2003Settings(
         byte styleFlags, byte protectionFlags, bool reject)
     {
-        var streams = Simple(native: true);
+        var streams = Simple();
         byte[] dop = (byte[])RequiredNativeMetadata["Dop"].Bytes.Clone();
         dop[594] = styleFlags;
         dop[598] = protectionFlags;
-        SetPair(streams.Word, 31, 0, dop.Length);
-        using var word = new MemoryStream(streams.Word, writable: false);
-        using var table = new MemoryStream(streams.Table, writable: false);
-        Func<string, Stream?> resolver = name => name == "Dop"
-            ? new MemoryStream(dop, writable: false)
-            : OpenTestExternal(name);
-
         if (reject)
-            Assert.Throws<InvalidDataException>(() =>
-                OcsWordBinaryReader.Read(word, table, CancellationToken.None, resolver));
+            Assert.Throws<InvalidDataException>(() => ReadWithOverride(streams, "Dop", 31, dop));
         else
-            Assert.Single(OcsWordBinaryReader.Read(word, table, CancellationToken.None, resolver).Paragraphs);
+            Assert.Single(ReadWithOverride(streams, "Dop", 31, dop).Paragraphs);
     }
 
     [Fact]
     public void RejectsAnAliasedExternalStreamAndLeavesInputsOpen()
     {
-        var streams = Simple(native: true);
+        var streams = Simple();
         using var word = new MemoryStream(streams.Word, writable: false);
         using var table = new MemoryStream(streams.Table, writable: false);
 
@@ -243,11 +219,11 @@ public sealed partial class OcsWordBinaryReaderTests
     private static MemoryStream? OpenTestExternal(string name) =>
         RequiredNativeMetadata.TryGetValue(name, out var part) ? new MemoryStream(part.Bytes, writable: false) : null;
 
-    private static OcsWordDocument ReadWithNativeParids((byte[] Word, byte[] Table) streams, params int[] marks)
+    private static OcsWordDocument ReadWithParids((byte[] Word, byte[] Table) streams, params int[] marks)
     {
         int characters = BinaryPrimitives.ReadInt32LittleEndian(streams.Word.AsSpan(76));
         byte[] parids = MakeTestParids(characters, marks);
-        return ReadWithOverride(streams, "Parids", 183, parids);
+        return ReadWithOverride(streams, "Parids", 183, parids, new());
     }
 
     private static OcsWordDocument ReadWithOverride((byte[] Word, byte[] Table) streams, string partName,
@@ -258,7 +234,7 @@ public sealed partial class OcsWordBinaryReaderTests
         using var table = new MemoryStream(streams.Table, writable: false);
         return OcsWordBinaryReader.Read(word, table, CancellationToken.None,
             name => name == partName ? new MemoryStream(part, writable: false) : OpenTestExternal(name),
-            expected, previousStyles: previousStyles);
+            expected, TestDocumentId, previousStyles);
     }
 
     private static byte[] MakeTestParids(int characters, params int[] marks)
@@ -287,7 +263,7 @@ public sealed partial class OcsWordBinaryReaderTests
     public void RejectsMalformedNativeParids(string change)
     {
         // The first paragraph contains a surrogate pair. Its mark is at CP 2.
-        var streams = MakeBinary(native: true, [(TextStart, "🙂\r\r", false)],
+        var streams = MakeBinary([(TextStart, "🙂\r\r", false)],
             [(TextStart, TextStart + 8, [])],
             [(TextStart, TextStart + 6, []), (TextStart + 6, TextStart + 8, [])]);
         byte[] parids = MakeTestParids(4, 2, 3);
@@ -319,7 +295,7 @@ public sealed partial class OcsWordBinaryReaderTests
     {
         byte[] dop = (byte[])RequiredNativeMetadata["Dop"].Bytes.Clone();
         SetDword(dop, 678, actual);
-        var streams = Simple(native: true);
+        var streams = Simple();
         var defaults = new OcsWordDefaults(CompatibilityMode: expected);
         if (reject)
         {
@@ -340,7 +316,7 @@ public sealed partial class OcsWordBinaryReaderTests
     {
         byte[] dop = (byte[])RequiredNativeMetadata["Dop"].Bytes.Clone();
         SetDword(dop, 674, id);
-        var error = Assert.Throws<InvalidDataException>(() => ReadWithOverride(Simple(native: true), "Dop", 31, dop));
+        var error = Assert.Throws<InvalidDataException>(() => ReadWithOverride(Simple(), "Dop", 31, dop));
         Assert.Contains("document ID", error.Message);
     }
 
@@ -365,7 +341,7 @@ public sealed partial class OcsWordBinaryReaderTests
         using var parids = new MemoryStream();
         var document = new OcsWordDocument([new([new("X")]) { ParagraphId = 0x42, TextId = 0x71 }])
         {
-            DocumentId = 0x45678912
+            DocumentId = TestDocumentId
         };
         var output = OcsWordOutput.Discard with
         {

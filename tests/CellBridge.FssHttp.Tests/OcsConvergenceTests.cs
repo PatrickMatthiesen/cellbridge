@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using CellBridge.Client.Excel;
 using CellBridge.Storage.Abstractions;
 
@@ -101,8 +102,11 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(ExcelCellValue.Boolean(true), Assert.Single(ExcelWorkbook.ReadRange(workbook, 1, "C3")).Value);
     }
 
-    [Fact]
-    public async Task Partial_native_checkpoint_leaves_the_suffix_pending_until_a_second_native_checkpoint()
+    [Theory]
+    [InlineData("absent")]
+    [InlineData("unparseable")]
+    [InlineData("removed")]
+    public async Task Partial_native_checkpoint_leaves_the_suffix_pending_until_a_second_native_checkpoint(string indexHint)
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
         using var owner = fixture.Client("writer");
@@ -113,10 +117,16 @@ public sealed partial class OcsEndpointTests
         var (baseline, _) = await GetRevisionAsync(ocs, ticket, writer);
         var prefix = Guid.NewGuid();
 
-        async Task<JsonElement> SendAsync(JsonElement previous, int clock, UpdatePart[] parts)
+        async Task<JsonElement> SendAsync(JsonElement previous, int clock, UpdatePart[] parts, bool removeIndex = false)
         {
             await StageAsync(ocs, ticket, writer, parts);
             var edit = UpdateControl(previous, writer.ClientId, prefix, clock, $"change-{clock}", parts);
+            if (removeIndex)
+            {
+                var control = JsonNode.Parse(edit)!;
+                control["UpdateDictionary"]!["Items"]!.AsArray().Add(new JsonObject { ["Key"] = RevisionIndexPart });
+                edit = control.ToJsonString();
+            }
             return await AcceptUpdateAsync(ocs, ticket, writer, edit);
         }
 
@@ -131,25 +141,38 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(ExcelWorkbook.ReadRange(before, 1, "B2")).Value);
         Assert.Equal(ExcelCellValue.Blank, Assert.Single(ExcelWorkbook.ReadRange(before, 1, "C3")).Value);
 
-        var force = JsonSerializer.Serialize(new { BaseRevisionId = new[] { partial }, ForceHostSaveBeforeReturn = true });
+        const string corePart = "docProps/core.xml";
+        var core = CreatePart("main/" + corePart, """
+            <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+              xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Updated title</dc:title></cp:coreProperties>
+            """);
+        UpdatePart[] unrelated = indexHint == "unparseable" ? [core, CreatePart(RevisionIndexPart, "<revHdrs")] : [core];
+        var updated = await SendAsync(partial, 4, unrelated, removeIndex: indexHint == "removed");
+        var metadataRevision = AssertNextRevision(partial, updated);
+        Assert.True(JsonElement.DeepEquals(first, SavedRevision(updated)));
+        var published = await owner.GetByteArrayAsync(WorkbookPath);
+        Assert.Equal(core.Payload, ReadZipMember(published, corePart).Payload.ToArray());
+        Assert.Equal(ExcelCellValue.Blank, Assert.Single(ExcelWorkbook.ReadRange(published, 1, "C3")).Value);
+
+        var force = JsonSerializer.Serialize(new { BaseRevisionId = new[] { metadataRevision }, ForceHostSaveBeforeReturn = true });
         using (var request = RevisionRequest(ticket, writer, force))
             await AssertRejectedAsync(ocs, request, HttpStatusCode.Conflict);
 
-        var condition = JsonSerializer.Serialize(new { BaseRevisionId = new[] { partial },
+        var condition = JsonSerializer.Serialize(new { BaseRevisionId = new[] { metadataRevision },
             ForceSynchronizeIfConditions = new[] { new { OcsRevisionNotOnHost = new[] { first } } } });
         var (covered, blobs) = await GetRevisionAsync(ocs, ticket, writer, condition);
-        AssertOverlay(partial, covered, []);
+        AssertOverlay(metadataRevision, covered, []);
         Assert.Empty(blobs);
         Assert.True(JsonElement.DeepEquals(first, covered.GetProperty("LastKnownHostState").GetProperty("OCSRevisionId")));
-        Assert.Equal(before, await owner.GetByteArrayAsync(WorkbookPath));
+        Assert.Equal(published, await owner.GetByteArrayAsync(WorkbookPath));
 
-        var indexOnly = await SendAsync(partial, 4, [CreateTwoEditRevisionIndex(saved: 2)]);
-        var reported = AssertNextRevision(partial, indexOnly);
+        var indexOnly = await SendAsync(metadataRevision, 5, [CreateTwoEditRevisionIndex(saved: 2)]);
+        var reported = AssertNextRevision(metadataRevision, indexOnly);
         Assert.True(JsonElement.DeepEquals(first, SavedRevision(indexOnly)));
-        Assert.Equal(before, await owner.GetByteArrayAsync(WorkbookPath));
+        Assert.Equal(published, await owner.GetByteArrayAsync(WorkbookPath));
 
         var main = CreateTwoEditCheckpoint().Where(part => part.Key.StartsWith("main/", StringComparison.Ordinal)).ToArray();
-        var completed = await SendAsync(reported, 5, main);
+        var completed = await SendAsync(reported, 6, main);
         Assert.True(JsonElement.DeepEquals(AssertNextRevision(reported, completed), SavedRevision(completed)));
         var after = await owner.GetByteArrayAsync(WorkbookPath);
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(ExcelWorkbook.ReadRange(after, 1, "B2")).Value);

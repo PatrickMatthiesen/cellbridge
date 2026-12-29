@@ -14,18 +14,19 @@ public sealed partial class OcsWordBinaryReaderTests
     private const int CharacterTable = 20;
     private const int ParagraphTable = 32;
     private const int Clx = 44;
+    private const uint TestDocumentId = 0x45678912;
 
     [Fact]
     public void ReadsNativeParagraphsAndIgnoresSaveIdentifiers()
     {
-        var streams = MakeBinary(native: true, [(TextStart, "Hi\t\v\u0093\r\r", true)],
+        var streams = MakeBinary([(TextStart, "Hi\t\v\u0093\r\r", true)],
             [(TextStart, TextStart + 5, [0x16, 0x68, 0x10, 0, 0, 0, 0x35, 0x08, 0x81]),
              (TextStart + 5, TextStart + 6, [0x36, 0x08, 1]),
              (TextStart + 6, TextStart + 7, [])],
             [(TextStart, TextStart + 6, [0, 1, 0, 0]),
              (TextStart + 6, TextStart + 7, [3, 0, 0, 0x61, 0x24, 3])]);
 
-        var document = ReadWithNativeParids(streams, 5, 6);
+        var document = ReadWithParids(streams, 5, 6);
 
         Assert.Collection(document.Paragraphs,
             paragraph =>
@@ -46,11 +47,11 @@ public sealed partial class OcsWordBinaryReaderTests
     public void ReadsReorderedPiecesAndKeepsFormattingInLogicalOrder()
     {
         const int boundary = TextStart + 2;
-        var streams = MakeBinary(native: false, [(boundary, "🙂\r", false), (TextStart, "X\r", true)],
+        var streams = MakeBinary([(boundary, "🙂\r", false), (TextStart, "X\r", true)],
             [(TextStart, boundary, []), (boundary, boundary + 6, [0x37, 0x08, 1])],
             [(TextStart, boundary, []), (boundary, boundary + 6, [3, 0, 0, 0x03, 0x24, 2])]);
 
-        var document = Read(streams);
+        var document = ReadWithParids(streams, 2, 4);
 
         Assert.Collection(document.Paragraphs,
             paragraph =>
@@ -163,7 +164,7 @@ public sealed partial class OcsWordBinaryReaderTests
     [InlineData("unpaired surrogate")]
     public void RejectsMalformedBinary(string change)
     {
-        var streams = Simple(native: true, sepx: [0x0B, 0x50, 0, 0]);
+        var streams = Simple(sepx: [0x0B, 0x50, 0, 0]);
         switch (change)
         {
             case "FIB story without matching pieces or PLC": SetDword(streams.Word, 84, 1); break;
@@ -207,11 +208,10 @@ public sealed partial class OcsWordBinaryReaderTests
     }
 
     [Fact]
-    public void RejectsRevisionsInvalidOperandsAndUnresolvedStyles()
+    public void RejectsRevisionsAndInvalidOperands()
     {
         Assert.Throws<InvalidDataException>(() => Read(Simple(chpx: [0x17, 0x68, 1, 0, 0, 0])));
         Assert.Throws<InvalidDataException>(() => Read(Simple(chpx: [0x43, 0x4A, 0x67, 0x06])));
-        Assert.Throws<InvalidDataException>(() => Read(Simple(papx: [0, 1, 1, 0]))); // No style catalog.
         Assert.Throws<InvalidDataException>(() => Read(Simple(papx: [3, 0, 0, 0x61, 0x24, 10])));
         Assert.Throws<InvalidDataException>(() => Read(Simple(sepx: [0x0B, 0x50, 44, 0])));
     }
@@ -268,7 +268,7 @@ public sealed partial class OcsWordBinaryReaderTests
     [Fact]
     public void ReadsScriptSpecificFontIndicesFromTheNativeFontTable()
     {
-        var document = Read(Simple(native: true, chpx:
+        var document = Read(Simple(chpx:
             [0x4F, 0x4A, 0, 0, 0x50, 0x4A, 0, 0, 0x6F, 0x28, 1]));
         var paragraph = Assert.Single(document.Paragraphs);
         var face = new OcsWordDefaults().FontName;
@@ -278,38 +278,37 @@ public sealed partial class OcsWordBinaryReaderTests
     }
 
     [Fact]
-    public void RejectsMissingFontsAndUnknownScriptHints()
+    public void RejectsInvalidFontIndicesAndUnknownScriptHints()
     {
-        Assert.Throws<InvalidDataException>(() => Read(Simple(native: true, chpx: [0x51, 0x4A, 1, 0])));
-        Assert.Throws<InvalidDataException>(() => Read(Simple(native: true, chpx: [0x6F, 0x28, 3])));
-        Assert.Throws<InvalidDataException>(() => Read(Simple(chpx: [0x4F, 0x4A, 0, 0])));
+        Assert.Throws<InvalidDataException>(() => Read(Simple(chpx: [0x51, 0x4A, 1, 0])));
+        Assert.Throws<InvalidDataException>(() => Read(Simple(chpx: [0x6F, 0x28, 3])));
     }
 
-    private static (byte[] Word, byte[] Table) Simple(bool native = false, byte[]? sepx = null,
+    private static (byte[] Word, byte[] Table) Simple(byte[]? sepx = null,
         byte[]? chpx = null, byte[]? papx = null) =>
-        MakeBinary(native, [(TextStart, "X\r", false)], [(TextStart, TextStart + 4, chpx ?? [])],
+        MakeBinary([(TextStart, "X\r", false)], [(TextStart, TextStart + 4, chpx ?? [])],
             [(TextStart, TextStart + 4, papx ?? [])], sepx);
 
     private static OcsWordDocument Read((byte[] Word, byte[] Table) streams)
     {
         using var word = new MemoryStream(streams.Word, writable: false);
         using var table = new MemoryStream(streams.Table, writable: false);
-        return OcsWordBinaryReader.Read(word, table, CancellationToken.None, OpenTestExternal);
+        return OcsWordBinaryReader.Read(word, table, CancellationToken.None, OpenTestExternal, new(), TestDocumentId);
     }
 
-    private static (byte[] Word, byte[] Table) MakeBinary(bool native,
+    private static (byte[] Word, byte[] Table) MakeBinary(
         (int Fc, string Text, bool Compressed)[] pieces,
         (int Start, int End, byte[] Data)[] characterRanges,
         (int Start, int End, byte[] Data)[] paragraphRanges, byte[]? sepx = null)
     {
         int ccpText = pieces.Sum(piece => piece.Text.Length);
-        int clxLength = 9 + pieces.Length * 12 + (native ? 4 : 0);
-        int pairs = native ? 200 : 93;
+        int clxLength = 13 + pieces.Length * 12;
+        const int pairs = 200;
         var word = new byte[ParagraphPage + 512];
         var table = new byte[Clx + clxLength];
 
         SetWord(word, 0, 0xA5EC);
-        SetWord(word, 2, native ? 0x0147 : 0x00C1);
+        SetWord(word, 2, 0x0147);
         SetWord(word, 10, 0x1200);
         SetWord(word, 12, 0x00BF);
         SetWord(word, 32, 14);
@@ -317,19 +316,16 @@ public sealed partial class OcsWordBinaryReaderTests
         SetDword(word, 64, word.Length);
         SetDword(word, 76, ccpText);
         SetWord(word, 152, pairs);
-        if (native)
-        {
-            SetWord(word, 154 + pairs * 8, 5);
-            SetWord(word, 156 + pairs * 8, 0x0147);
-            foreach (var (_, (slot, bytes)) in RequiredNativeMetadata)
-                SetPair(word, slot, 0, bytes.Length);
-        }
+        SetWord(word, 154 + pairs * 8, 5);
+        SetWord(word, 156 + pairs * 8, 0x0147);
+        foreach (var (_, (slot, bytes)) in RequiredNativeMetadata)
+            SetPair(word, slot, 0, bytes.Length);
 
         SetPair(word, 6, SectionTable, 20);
         SetPair(word, 12, CharacterTable, 12);
         SetPair(word, 13, ParagraphTable, 12);
         SetPair(word, 33, Clx, clxLength);
-        SetDword(table, SectionTable + 4, ccpText + (native ? 2 : 0));
+        SetDword(table, SectionTable + 4, ccpText + 2);
         SetDword(table, SectionTable + 10, sepx is null ? -1 : SectionStart);
         if (sepx is not null)
         {

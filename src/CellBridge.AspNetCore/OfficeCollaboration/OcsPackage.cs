@@ -44,7 +44,20 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
     {
         if (head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase)) return Documents.CanOpenAsync(head, ct);
         if (head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase)) return Presentations.CanOpenAsync(head, ct);
-        return ValueTask.FromResult(true);
+        // A new package gets collaboration IDs only if its directory fits the
+        // wire limits. Older packages need a metadata check before discovery.
+        return head.Package.ZipCollaborationIdsSha256 is not null ? ValueTask.FromResult(true) :
+            CanOpenWorkbookAsync(head, ct);
+    }
+
+    private async ValueTask<bool> CanOpenWorkbookAsync(DocumentHead head, CancellationToken ct)
+    {
+        var zip = await provider.Documents.ReadPackageIndexAsync(head.ResourceId, head.LifecycleGeneration,
+            head.Package.PackageDigest, ct);
+        if (zip is null || zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries ||
+            zip.Entries.Any(e => e.FullName.Length > OfficePackageValidation.MaxCollaborationPartName)) return false;
+        zip.ValidateFor(head.Package, provider.Limits.MaxDocumentBytes);
+        return true;
     }
 
     public void Dispose()
@@ -71,7 +84,7 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
         foreach (var entry in zip.Entries)
         {
             ct.ThrowIfCancellationRequested();
-            if (entry.FullName.Length > 512) throw new OcsUnsupportedException();
+            if (entry.FullName.Length > OfficePackageValidation.MaxCollaborationPartName) throw new OcsUnsupportedException();
             if (batchReads && (!useStoredIds || entry.CollaborationBlobId is null))
                 (missing ??= []).Add(PayloadRange(entry));
         }

@@ -61,9 +61,11 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
             clock = new(client, prefix, counter);
         }
         bool content = json.TryGetProperty("GetNewRevisionContent", out var requested) && requested.GetBoolean();
-        return new(requestId, revision, changes, clock, content,
-            Convert.ToHexString(SHA256.HashData(control.Utf8Bytes)));
+        return new(requestId, revision, changes, clock, content, FingerprintOf(control));
     }
+
+    internal static string FingerprintOf(OcsPipeCodec.ControlDocument control) =>
+        Convert.ToHexString(SHA256.HashData(control.Utf8Bytes));
 
     private static OcsChange[] ReadChanges(JsonElement json, string sessionFormat)
     {
@@ -84,7 +86,8 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
         int i = 0;
         foreach (var item in items.EnumerateArray())
         {
-            var key = word ? OcsWord.ReadKey(item) : OcsControl.String(item, "Key", 517);
+            var key = word ? OcsWord.ReadKey(item) : OcsControl.String(item, "Key",
+                OfficePackageValidation.MaxCollaborationPartName + "main/".Length);
             if (key.Contains('\\')) throw new InvalidDataException("Invalid OCS part name.");
             foreach (var range in key.AsSpan().Split('/'))
                 if (key.AsSpan(range) is "" or "." or "..")
@@ -93,7 +96,8 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
             bool hasValue = item.TryGetProperty("Value", out _);
             if (item.GetPropertyCount() != (hasValue ? 2 : 1) || !keys.Add(key))
                 throw new InvalidDataException("Invalid or duplicate OCS item.");
-            if (!word && (presentation ? key.Length > 512 || key.StartsWith("main/", StringComparison.Ordinal) ||
+            if (!word && (presentation ? key.Length > OfficePackageValidation.MaxCollaborationPartName ||
+                    key.StartsWith("main/", StringComparison.Ordinal) ||
                     key.StartsWith("alt/", StringComparison.Ordinal) :
                 !key.StartsWith("main/", StringComparison.Ordinal) && !key.StartsWith("alt/", StringComparison.Ordinal)))
                 throw new OcsUnsupportedException();

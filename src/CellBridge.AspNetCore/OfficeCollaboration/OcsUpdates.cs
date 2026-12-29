@@ -151,8 +151,11 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
             }
             // During continuous typing publish at most once per save interval.
             unchangedWordFile = projected is null;
-            if (projected is not null && room.WordSaveDue(now, idle: false))
-                main.Add(OcsWord.DocumentPath, projected);
+            if (projected is not null)
+            {
+                room.CheckWordCheckpointBudget(stored, expanded, alternate);
+                if (room.WordSaveDue(now, idle: false)) main.Add(OcsWord.DocumentPath, projected);
+            }
         }
 
         AcceptedSave? receipt = null;
@@ -166,7 +169,7 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
                 presentation?.Commit();
                 room.Apply(participant, update, alternate, metadata, workbookRevision,
                     checked(admission.Control.Head.ContentVersion + 1), keys.ToArray());
-                if (word is not null) room.WordSaved(room.ContentVersion);
+                if (word is not null) room.ApplyWordCheckpoint(room.ContentVersion);
                 return change = room.PrepareChange();
             }, ct);
             if (receipt is null) return new(409);
@@ -234,11 +237,12 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
             room.WordMatchesHost();
             return serial;
         }
+        room.CheckWordCheckpointBudget(room.AlternateBytes, room.ExpandedBytes);
         CellBridge.Storage.Abstractions.CollaborationChange? change = null;
         var receipt = await checkpoint.PublishAsync(admission, ticket, client,
             new(StringComparer.Ordinal) { [OcsWord.DocumentPath] = part }, null, () =>
             {
-                room.WordSaved(checked(admission.Control.Head.ContentVersion + 1));
+                room.ApplyWordCheckpoint(checked(admission.Control.Head.ContentVersion + 1));
                 return change = room.PrepareChange();
             }, ct);
         if (receipt is null) return null;

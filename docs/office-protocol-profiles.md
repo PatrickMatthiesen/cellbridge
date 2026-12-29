@@ -110,6 +110,9 @@ Office posts to `/_cellbridge/ocs` with `MOCSI-Override`, `MOCSI-WopiSrc`,
    acknowledges the earlier sequence without applying the change twice.
    An idle `UPDATE` at the current base returns `{}`.
 4. A successful request with a newer ticket rotates `MOCSI-SessionToken`.
+   Until the client uses the replacement proof, the server accepts the
+   unexpired previous proof with that ticket only to replay the same
+   committed `UPDATE`.
    In the last minute of ticket life the host returns
    `RenewAccessTokenSoon: True` and `MinimumAccessTokenExpiryInSeconds: 60`.
    `LEAVE_SESSION` removes the participant after any required Word save.
@@ -154,8 +157,10 @@ members. The `alt/` keys hold the live revision stream. CellBridge checks
 the uploaded bytes and ZIP attributes without interpreting worksheet
 operations. It reads optional `maxRev` and `savedRev` in
 `alt/xl/revisionEx/revIndex.xml` and `revIDLastSave` in the workbook
-pointer to recognize a partial checkpoint. It does not reconstruct
-worksheets from `revStreamN.xml`.
+pointer to recognize a partial checkpoint. Once it identifies unsaved
+revisions, it keeps them pending across package changes that lack a
+saved revision number. It does not reconstruct worksheets from
+`revStreamN.xml`.
 
 PowerPoint offers `ppt.wire-ooxml.2.0` and `ppt.wire-ooxml.1.0`. It
 uses bare package paths and can append a 16-byte merge hash to the ZIP
@@ -176,11 +181,13 @@ fail the save. See Microsoft's [PowerPoint revision information](https://learn.m
 
 Word negotiates `ocsb2` for supported single-section text and direct
 formatting. The host validates the Word streams before acknowledging
-an edit and uses them to update `word/document.xml` at checkpoint. Other
-Word documents use MS-FSSHTTP. See [desktop evidence](interoperability.md#office-collaboration).
+an edit and uses them to update `word/document.xml` at checkpoint. The
+checkpoint preserves the session's dictionary and blob bytes so another
+host can serve the same revision. Other Word documents use MS-FSSHTTP.
+See [desktop evidence](interoperability.md#office-collaboration).
 
-The Word reader distinguishes the standalone DOC layout from the native
-`ocsb2` layout. For example, [MS-DOC LVLF](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/500d1b05-cd15-46af-bc8f-03bc290d1bdd)
+The Word reader accepts the native `ocsb2` layout. Some fields differ
+from standalone DOC files. For example, [MS-DOC LVLF](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/500d1b05-cd15-46af-bc8f-03bc290d1bdd)
 describes two one-byte property lengths. Word sent four bytes per length
 in the observed `ocsb2` list updates. The reader also checks the list
 and style references in [DofrRglstsf](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/7c26c11a-060b-4dc0-a333-615fd861530c)
