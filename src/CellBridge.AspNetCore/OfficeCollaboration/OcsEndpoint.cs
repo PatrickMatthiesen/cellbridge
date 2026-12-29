@@ -11,7 +11,7 @@ using Microsoft.Extensions.Logging;
 
 namespace CellBridge.AspNetCore;
 
-internal sealed record OcsReply(int Status, object? Control = null, string? Session = null, string? Participant = null)
+internal sealed record OcsReply(int Status, object? Control = null, string? Session = null, string? Participant = null) : IAsyncDisposable
 {
     internal IReadOnlyList<OcsBlobSource> Blobs { get; init; } = [];
     internal OcsReadLease? Lease { get; init; }
@@ -20,6 +20,12 @@ internal sealed record OcsReply(int Status, object? Control = null, string? Sess
     internal bool ParticipantLeft { get; init; }
     internal OcsResponseControl? EncodedControl { get; private set; }
     internal long ContentLength { get; private set; }
+
+    public ValueTask DisposeAsync()
+    {
+        EncodedControl?.Dispose();
+        return Lease?.DisposeAsync() ?? ValueTask.CompletedTask;
+    }
 
     internal OcsResponseControl PrepareResponse(OcsFrameLimits limits)
     {
@@ -111,10 +117,9 @@ internal sealed class OcsEndpoint(OcsAccess access, CellBridgeOptions options, I
             using var upload = operation is "PUT_BLOBS" or "UPDATE" ? new OcsUpload(budget) : null;
             using var control = await OcsPipeCodec.ReadAsync(request.BodyReader,
                 upload is null ? RejectBlob : upload.ReceiveAsync, limits, 64 * 1024, ct);
-            var reply = await rooms.ExecuteAsync(new(operation, ticket, client, session, participant, proofTicket,
+            await using var reply = await rooms.ExecuteAsync(new(operation, ticket, client, session, participant, proofTicket,
                 control, upload), limits, ct);
-            await using var source = reply.Lease;
-            using var bytes = reply.Status == 200 ? reply.PrepareResponse(limits) : null;
+            var bytes = reply.Status == 200 ? reply.PrepareResponse(limits) : null;
             logger.LogDebug("Office collaboration {Operation} for {ResourceId} received {FieldCount} control fields and returned {Status} with {BlobCount} blobs.",
                 operation, ticket.ResourceId, control.RootElement.GetPropertyCount(), reply.Status, reply.Blobs.Count);
             response.StatusCode = reply.Status;

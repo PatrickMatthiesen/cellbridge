@@ -18,7 +18,7 @@ internal static class OuterDocumentOperations
 
     public static async Task ExecuteAsync(CellBridgeDocumentService service, Guid resourceId,
         FssHttpSubRequest request, FssHttpSubResponse response, string origin, CellBridgeActor actor,
-        CancellationToken cancellationToken, OfficeDocumentLibrary? library = null,
+        CancellationToken cancellationToken, CellBridgeOptions? options = null,
         IOfficeRealTimePropertiesProvider? realTimeProperties = null,
         IOfficeCollaborationPropertiesProvider? collaborationProperties = null)
     {
@@ -48,6 +48,7 @@ internal static class OuterDocumentOperations
                 switch (request.Type)
                 {
                     case SubRequestType.GetVersions:
+                        var library = options?.DocumentLibrary(origin);
                         if (library is null) { response.ErrorCode = "RequestNotSupported"; break; }
                         response.SubResponseXml = MetadataVersioningResponseBuilder.BuildGetVersions(await service.ListRevisionsAsync(resourceId, actor, cancellationToken), origin, library).SubResponseXml;
                         break;
@@ -59,7 +60,7 @@ internal static class OuterDocumentOperations
                         break;
                     case SubRequestType.Properties:
                         await PropertiesAsync(state, request, response, actor, origin, realTimeProperties,
-                            service.SupportsOfficeCollaboration(state) ? collaborationProperties : null, cancellationToken);
+                            options?.AllowsOfficeCollaboration(state) == true ? collaborationProperties : null, cancellationToken);
                         break;
                 }
 

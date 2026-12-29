@@ -49,8 +49,7 @@ public sealed partial class CellBridgeRequestProcessor(CellBridgeDocumentService
                 slash >= 0 && slash != publicOrigin.Length - 1))
             throw new ArgumentException("An HTTP(S) origin without credentials, path, query or fragment is required.", nameof(publicOrigin));
         var publicBase = publicOrigin.TrimEnd('/') + DocumentUrlPaths.ValidateMount(applicationPathBase);
-        var ocsProperties = options?.EnableOfficeCollaboration == true && allowOfficeCollaboration &&
-            origin.Scheme == "https" ? collaborationProperties : null;
+        var ocsProperties = allowOfficeCollaboration && origin.Scheme == "https" ? collaborationProperties : null;
         var log = logger ?? NullLogger<CellBridgeRequestProcessor>.Instance;
         var accepted = ImmutableArray.CreateBuilder<AcceptedSave>();
         bool hasAcceptedSave = false;
@@ -173,7 +172,7 @@ public sealed partial class CellBridgeRequestProcessor(CellBridgeDocumentService
                         }
                         else if (OuterDocumentOperations.Handles(subRequest.Type))
                             await OuterDocumentOperations.ExecuteAsync(service, doc.ResourceId, subRequest, subResponse,
-                                publicBase, operationActor, cancellationToken, options?.DocumentLibrary(publicBase),
+                                publicBase, operationActor, cancellationToken, options,
                                 realTimeProperties, ocsProperties);
                         else
                         {

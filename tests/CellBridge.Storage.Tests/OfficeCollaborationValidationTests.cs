@@ -164,7 +164,7 @@ public sealed class OfficeCollaborationValidationTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task WordPackagesWithPreviouslyCollectedIdsStillOpen()
+    public async Task WordPackagesWithPreviouslyCollectedIdsCanBeSavedWithoutBuildingNewIds()
     {
         var provider = StorageTestDocuments.Memory();
         var security = DocumentSecurity.Create(TestActor.Value.Identity);
@@ -172,7 +172,17 @@ public sealed class OfficeCollaborationValidationTests(ITestOutputHelper output)
             MinimalDocx.Create(), security, provider.Content, provider.Limits, default, collectCollaborationIds: true);
         var created = await provider.Documents.CreateAsync(legacy);
         Assert.True(created.Created);
-        await ReadVerifiedIndexAsync(provider, Assert.IsType<DocumentHead>(created.Current));
+        var head = Assert.IsType<DocumentHead>(created.Current);
+        await ReadVerifiedIndexAsync(provider, head);
+
+        var service = new CellBridgeDocumentService(provider) { OfficeCollaborationOptions = new() };
+        var replacement = MinimalDocx.Create("Saved after disabling Word OCS");
+        var request = await StorageTestDocuments.SaveRequestAsync(service, head, replacement);
+        var saved = await service.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, request,
+            new Dictionary<string, string>(), TestActor.Value);
+        Assert.Single(saved.AcceptedSaves);
+        Assert.Null(saved.State.Package.ZipCollaborationIdsSha256);
+        Assert.Equal(replacement, await StorageTestDocuments.PackageAsync(provider, saved.State.Package));
     }
 
     [Fact]

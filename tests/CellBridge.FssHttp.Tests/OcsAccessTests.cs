@@ -22,6 +22,43 @@ public sealed class OcsAccessTests
     private const string Ttl = "DocumentAccessTokenTtl";
     private const string RtcToken = "DocumentAccessToken";
 
+    [Theory]
+    [InlineData(".xlsx", false, true)]
+    [InlineData(".pptx", false, true)]
+    [InlineData(".docx", false, false)]
+    [InlineData(".docx", true, true)]
+    public async Task Direct_processor_uses_its_own_format_options_for_discovery(string extension, bool word, bool discover)
+    {
+        var documents = new CellBridgeDocumentService(TestStorage.Memory());
+        var path = "/shared/report" + extension;
+        var package = extension switch
+        {
+            ".xlsx" => MinimalXlsx.Create(),
+            ".pptx" => MinimalPptx.Create(),
+            _ => MinimalDocx.Create(),
+        };
+        await documents.CreateAsync(path, package, TestActor.Value);
+        var processor = new CellBridgeRequestProcessor(documents,
+            options: new() { EnableWordCollaboration = word }, collaborationProperties: new DirectProperties());
+        var enumerate = new FssHttpSubRequest { Type = SubRequestType.Properties, SubRequestToken = 1 };
+        enumerate.SubRequestDataAttributes.Add("Properties", "PropertyEnumerate");
+        var file = new FssHttpRequest { Url = Origin + path, SubRequests = [enumerate] };
+        var execution = await processor.ExecuteAsync(new() { Requests = [file] }, Origin, TestActor.Value);
+        var response = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+        Assert.Equal("Success", response.ErrorCode);
+        Assert.Equal(discover, XElement.Parse(response.SubResponseDataXml!).Elements()
+            .Any(property => (string?)property.Attribute("id") == Endpoint));
+    }
+
+    private sealed class DirectProperties : IOfficeCollaborationPropertiesProvider
+    {
+        public IReadOnlyCollection<string> PropertyNames => [Endpoint];
+        public ValueTask<bool> CanDiscoverAsync(DocumentHead document, CellBridgeActor actor, string publicBase,
+            CancellationToken cancellationToken) => ValueTask.FromResult(true);
+        public ValueTask<IReadOnlyDictionary<string, string>> GetPropertiesAsync(DocumentHead document, CellBridgeActor actor,
+            string publicBase, bool includeAccessToken, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
     [Fact]
     public async Task Discovery_is_enabled_by_default_and_requires_https()
     {

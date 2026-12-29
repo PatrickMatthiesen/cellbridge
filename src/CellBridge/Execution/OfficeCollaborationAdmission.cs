@@ -5,7 +5,8 @@ using CellBridge.Storage.Abstractions;
 namespace CellBridge.AspNetCore;
 
 internal sealed record OfficeCollaborationScope(Guid Resource, long Generation, uint ContentVersion,
-    DocumentAuthorizationBinding? Policy, string Path, DateTimeOffset Expires, CollaborationChange Change)
+    DocumentAuthorizationBinding? Policy, string Path, DateTimeOffset Expires, CollaborationChange Change,
+    Func<ulong, ValueTask<bool>> PrepareResponseAsync)
 {
     internal bool Permits(DocumentHead head, DateTimeOffset now) =>
         head.ResourceId == Resource && head.LifecycleGeneration == Generation && head.Path == Path &&
@@ -39,8 +40,7 @@ public sealed partial class CellBridgeDocumentService
     }
 
     internal bool SupportsOfficeCollaboration(DocumentHead head) =>
-        head.Package.HostFileExtension is null && head.Package.ZipIndexSha256 is not null &&
-        OfficeCollaborationOptions?.AllowsOfficeCollaboration(head.Path) == true;
+        OfficeCollaborationOptions?.AllowsOfficeCollaboration(head) == true;
 
     // Word OCS builds binary streams from XML and does not use compressed ZIP blob IDs.
     private bool CollectOfficeCollaborationIdsFor(string path) =>

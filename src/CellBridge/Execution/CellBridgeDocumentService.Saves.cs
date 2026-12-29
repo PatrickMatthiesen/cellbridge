@@ -112,6 +112,10 @@ public sealed partial class CellBridgeDocumentService
             if (!canAppend(prepared.Response.DataElementPackage))
                 return Wrap(Failure(requestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget."), head);
             var partitionAfter = publication.Partitions.Single(change => change.After.Kind == (int)kind).After;
+            // Only the prepared file graph has the exact knowledge serial that goes
+            // into the OCS response. Check it before publishing the file and room.
+            if (actor.CollaborationScope is { } scope && !await scope.PrepareResponseAsync(partitionAfter.Knowledge))
+                return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The collaboration response could not be prepared."), head);
             PublicationResult result;
             try { result = await PublishWithCollaborationFenceAsync(head, actor, stagingContent, publication, cancellationToken); }
             catch (Exception error) when (error is StorageUnavailableException || error is OperationCanceledException && cancellationToken.IsCancellationRequested)

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.Storage.Abstractions;
 using CellBridge.TestFixtures;
@@ -8,6 +9,71 @@ namespace CellBridge.FssHttp.Tests;
 
 public sealed partial class OcsEndpointTests
 {
+    [Fact]
+    public async Task Oversize_Word_checkpoint_poll_preserves_the_pending_edit_and_its_original_proof()
+    {
+        var clock = new TicketClock();
+        await using var first = await StartWordAsync(clock: clock);
+        using var owner = first.Client("writer");
+        using var ocs = first.Client();
+        await using var native = await OpenWordWriterAsync(owner);
+        var ticket = await first.GetTicketAsync(owner);
+        var writer = await JoinWordAsync(ocs, ticket, native.ClientId.ToString("B"));
+        var (snapshot, blobs) = await GetRevisionAsync(ocs, ticket, writer, WordPoll());
+        var baseline = snapshot.GetProperty("NewRevisionId");
+        var parts = CreateWordStreams(EditWord(ReadWordDocument(PresentationParts(snapshot), blobs)));
+        await StageAsync(ocs, ticket, writer, parts);
+        var pending = AssertNextRevision(baseline, await AcceptUpdateAsync(ocs, ticket, writer, WordUpdate(baseline, parts)));
+        var before = await first.FileKnowledgeAsync();
+        clock.Now += TimeSpan.FromSeconds(3);
+        var replacement = await first.GetTicketAsync(owner);
+        await using var limited = await Fixture.StartAsync(shared: first, clock: clock, configure: options =>
+        {
+            options.EnableWordCollaboration = true;
+            options.MaxRequestBytes = 1024;
+        });
+        using var remote = limited.Client();
+        using (var request = RevisionRequest(replacement, writer, WordPoll()))
+            await AssertRejectedAsync(remote, request, HttpStatusCode.RequestEntityTooLarge);
+        Assert.Equal(before, await first.FileKnowledgeAsync());
+        Assert.Equal(first.Workbook, await owner.GetByteArrayAsync(WordPath));
+
+        // The rejected poll never delivered a new proof. A smaller poll using
+        // the original proof must still be able to checkpoint the same edit.
+        using var retry = RevisionRequest(replacement, writer, WordPoll(pending, synchronize: true));
+        using var response = await remote.SendAsync(retry);
+        var (saved, returned) = await ReadReplyAsync(response);
+        Assert.NotEmpty(ReadResponseHeader(response, SessionTokenHeader));
+        Assert.Empty(returned);
+        Assert.True(JsonElement.DeepEquals(pending, saved.GetProperty("LastKnownHostState").GetProperty("OCSRevisionId")));
+        Assert.NotEqual(before, await first.FileKnowledgeAsync());
+    }
+
+    [Fact]
+    public async Task Oversize_UPDATE_acknowledgement_does_not_publish_a_checkpoint()
+    {
+        await using var first = await Fixture.StartAsync();
+        using var owner = first.Client("writer");
+        using var ocs = first.Client();
+        await using var native = await OpenExcelWriterAsync(owner);
+        var ticket = await first.GetTicketAsync(owner);
+        var writer = await JoinAsync(ocs, ticket, native.ClientId.ToString("B"));
+        var (snapshot, _) = await GetRevisionAsync(ocs, ticket, writer);
+        var baseline = snapshot.GetProperty("NewRevisionId");
+        UpdatePart[] changes = [CreateWorksheetPart()];
+        await StageAsync(ocs, ticket, writer, changes);
+        var edit = UpdateControl(baseline, writer.ClientId, Guid.NewGuid(), 1, "checkpoint", changes,
+            getNewRevisionContent: true);
+        await using var limited = await Fixture.StartAsync(shared: first,
+            configure: options => options.MaxRequestBytes = Frame(edit).Length);
+        using var remote = limited.Client();
+        using (var request = SessionRequest(ticket, writer, "UPDATE", edit))
+            await AssertRejectedAsync(remote, request, HttpStatusCode.RequestEntityTooLarge);
+        Assert.Equal(first.Workbook, await owner.GetByteArrayAsync(WorkbookPath));
+        var accepted = await AcceptUpdateAsync(ocs, ticket, writer, edit);
+        Assert.True(JsonElement.DeepEquals(AssertNextRevision(baseline, accepted), SavedRevision(accepted)));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

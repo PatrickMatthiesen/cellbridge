@@ -1,3 +1,5 @@
+using CellBridge.Storage.Abstractions;
+
 namespace CellBridge.AspNetCore;
 
 public sealed class CellBridgeOptions
@@ -13,8 +15,9 @@ public sealed class CellBridgeOptions
     /// <summary>Enables Word OCS when Office collaboration is enabled. Defaults to false.</summary>
     public bool EnableWordCollaboration { get; set; }
 
-    internal bool AllowsOfficeCollaboration(string path) => EnableOfficeCollaboration &&
-        (OfficeDocumentFormat.ForPath(path)?.Extension switch
+    internal bool AllowsOfficeCollaboration(DocumentHead head) => EnableOfficeCollaboration &&
+        head.Package.HostFileExtension is null && head.Package.ZipIndexSha256 is not null &&
+        (OfficeDocumentFormat.ForPath(head.Path)?.Extension switch
         {
             ".xlsx" or ".pptx" => true,
             ".docx" => EnableWordCollaboration,
