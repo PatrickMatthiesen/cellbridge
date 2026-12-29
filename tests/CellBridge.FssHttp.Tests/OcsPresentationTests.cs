@@ -251,6 +251,12 @@ public sealed partial class OcsEndpointTests
         AssertOverlay(next, overlay, changes);
         AssertBlobs(payloads, changes);
 
+        await using var reloaded = await Fixture.StartAsync(shared: fixture);
+        using var cold = reloaded.Client();
+        var (warm, warmBlobs) = await GetRevisionAsync(other, ticket, writer, PresentationPoll());
+        AssertFullRevision(next, warm, warmBlobs,
+            await GetRevisionAsync(cold, ticket, writer, PresentationPoll()));
+
         using var download = new MemoryStream(await owner.GetByteArrayAsync(PresentationPath));
         using var package = PresentationDocument.Open(download, false);
         var slides = package.PresentationPart!.SlideParts.ToArray();
@@ -271,7 +277,11 @@ public sealed partial class OcsEndpointTests
         await StageAsync(ocs, ticket, writer, remaining);
         var deleted = await AcceptUpdateAsync(ocs, ticket, writer, removal.ToJsonString());
         var (current, currentBlobs) = await GetRevisionAsync(other, ticket, writer, PresentationPoll());
-        Assert.True(JsonElement.DeepEquals(AssertNextRevision(next, deleted), current.GetProperty("NewRevisionId")));
+        var final = AssertNextRevision(next, deleted);
+        await using var afterDelete = await Fixture.StartAsync(shared: fixture);
+        using var fresh = afterDelete.Client();
+        AssertFullRevision(final, current, currentBlobs,
+            await GetRevisionAsync(fresh, ticket, writer, PresentationPoll()));
         var resultParts = PresentationParts(current);
         Assert.DoesNotContain(WireSlide, resultParts.Keys);
         Assert.DoesNotContain(firstLinks, resultParts.Keys);

@@ -169,6 +169,8 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
                 presentation?.Commit();
                 room.Apply(participant, update, alternate, metadata, workbookRevision,
                     checked(admission.Control.Head.ContentVersion + 1), keys.ToArray());
+                if (presentation is not null && main.ContainsKey(OcsPresentation.Manifest))
+                    room.PreservePresentationManifest();
                 if (word is not null) room.ApplyWordCheckpoint(room.ContentVersion);
                 return change = room.PrepareChange();
             }, ct);

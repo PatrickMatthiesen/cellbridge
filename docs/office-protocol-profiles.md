@@ -159,8 +159,9 @@ operations. It reads optional `maxRev` and `savedRev` in
 `alt/xl/revisionEx/revIndex.xml` and `revIDLastSave` in the workbook
 pointer to recognize a partial checkpoint. Once it identifies unsaved
 revisions, it keeps them pending across package changes that lack a
-saved revision number. It does not reconstruct worksheets from
-`revStreamN.xml`.
+saved revision number. If a changed revision stream arrives before its
+index, the host keeps it pending until the index advances and the package
+save covers it. It does not reconstruct worksheets from `revStreamN.xml`.
 
 PowerPoint offers `ppt.wire-ooxml.2.0` and `ppt.wire-ooxml.1.0`. It
 uses bare package paths and can append a 16-byte merge hash to the ZIP
@@ -174,8 +175,10 @@ CellBridge maps slide, layout and master names to the part
 ID and creation ID in hexadecimal. The theme follows the master. The
 mapping also covers relationship names, internal targets and content
 type overrides. A sparse uploaded manifest can omit types required by a
-standalone presentation. CellBridge combines the saved declarations and
-the upload, removes deleted overrides and restores supported part types
+standalone presentation. When a slide is added or removed without a new
+manifest, the session keeps the original wire manifest across restarts.
+CellBridge combines the saved declarations and the upload, removes
+deleted overrides and restores supported part types
 such as `ppt/revisionInfo.xml`. Conflicting or unknown required types
 fail the save. See Microsoft's [PowerPoint revision information](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-pptx/ca43e072-32cf-47db-99e2-f751fa624118).
 

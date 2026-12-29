@@ -229,7 +229,7 @@ public sealed partial class OcsEndpointTests
         AssertWordOverlay(pending, overlay, overlayBlobs, parts);
         Assert.Equal(first.Workbook, await ownerAfterRestart.GetByteArrayAsync(WordPath));
         var (beforeSave, beforeBlobs) = await GetRevisionAsync(resumedOcs, resumedTicket, withoutLock, WordPoll());
-        AssertFullWordRevision(pending, beforeSave, beforeBlobs,
+        AssertFullRevision(pending, beforeSave, beforeBlobs,
             await GetRevisionAsync(peerOcs, resumedTicket, withoutLock, WordPoll()));
 
         await using (var nativeWriter = await OpenWordWriterAsync(ownerAfterRestart))
@@ -272,7 +272,7 @@ public sealed partial class OcsEndpointTests
             Assert.Equal(pendingState.Cursor.Epoch, savedJournal.State.Cursor.Epoch);
             Assert.True(savedJournal.State.Cursor.Version > pendingState.Cursor.Version);
             foreach (var host in new[] { resumedOcs, peerOcs })
-                AssertFullWordRevision(pending, beforeSave, beforeBlobs,
+                AssertFullRevision(pending, beforeSave, beforeBlobs,
                     await GetRevisionAsync(host, resumedTicket, withoutLock, WordPoll()));
         }
 
@@ -645,11 +645,11 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(parts.Length, blobs.Count);
     }
 
-    private static void AssertFullWordRevision(JsonElement revision, JsonElement expected, List<Blob> expectedBlobs,
+    private static void AssertFullRevision(JsonElement revision, JsonElement expected, List<Blob> expectedBlobs,
         (JsonElement Control, List<Blob> Blobs) response)
     {
         var (control, blobs) = response;
-        Assert.Equal(WordFormat, control.GetProperty("RevisionFormat").GetString());
+        Assert.Equal(expected.GetProperty("RevisionFormat").GetString(), control.GetProperty("RevisionFormat").GetString());
         Assert.Equal(2, control.GetProperty("RevisionContentFormat").GetInt32());
         Assert.True(JsonElement.DeepEquals(revision, control.GetProperty("NewRevisionId")));
         var expectedValues = PresentationParts(expected);

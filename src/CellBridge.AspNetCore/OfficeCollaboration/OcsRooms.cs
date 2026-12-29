@@ -195,6 +195,7 @@ internal sealed partial class OcsRoom
         pendingSince = lastWordEdit = null;
         history.Clear();
         lastRevision = null;
+        unindexedStream = false;
         Sequence = HostSequence = 0;
         Id = "";
         Generation = ContentVersion = 0;

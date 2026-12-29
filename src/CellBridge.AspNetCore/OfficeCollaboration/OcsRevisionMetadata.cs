@@ -10,6 +10,7 @@ namespace CellBridge.AspNetCore;
 internal readonly record struct OcsRevisionMetadata(long Last, long Saved)
 {
     internal const string IndexPath = "alt/xl/revisionEx/revIndex.xml";
+    internal const string StreamPrefix = "alt/xl/revisionEx/revStream";
     private const int MaxMetadataBytes = 1024 * 1024;
     private const int BufferBytes = 16 * 1024;
     private const string RevisionNamespace = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";

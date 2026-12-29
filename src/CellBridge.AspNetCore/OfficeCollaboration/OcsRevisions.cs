@@ -24,6 +24,7 @@ internal sealed partial class OcsRoom
     internal int AlternateBytes { get; private set; }
     internal long ExpandedBytes { get; private set; }
     private long? lastRevision;
+    private bool unindexedStream;
     internal bool Pending => Sequence > HostSequence;
     internal long HostSequence { get; private set; }
     internal OcsRevision Revision => new(Sequence, Id);
@@ -158,22 +159,29 @@ internal sealed partial class OcsRoom
     {
         if (changedKeys.Length != 0)
         {
-            // A new pending sequence may use opaque alternate streams. Keep a known
-            // revision bound for the outstanding edits until they reach the host.
-            if (!Pending) lastRevision = null;
+            bool wasPending = Pending;
             Sequence++;
             if (wordEdit is { } now)
             {
                 pendingSince ??= now;
                 lastWordEdit = now;
             }
-            if (index is { } hint && (lastRevision is null || hint.Last > lastRevision))
+            // A stream can arrive ahead of its index. An older checkpoint
+            // covers at most the sequence before that stream arrived.
+            if (index is { } hint && (!wasPending || lastRevision is null || hint.Last > lastRevision))
+            {
                 lastRevision = hint.Last;
+                unindexedStream = false;
+            }
+            else if (index is null && Format == OcsFormats.Excel && alternate.Any(part =>
+                part.Value is not null && part.Key.StartsWith(OcsRevisionMetadata.StreamPrefix, StringComparison.Ordinal)))
+                unindexedStream = true;
             if (publishedVersion.HasValue || Presentation is not null)
             {
                 ContentVersion = publishedVersion ?? ContentVersion;
                 long? saved = index?.Saved ?? pointer;
-                if (lastRevision is null || saved >= lastRevision)
+                bool needsCoverage = wasPending || index.HasValue;
+                if (!unindexedStream && (!needsCoverage || lastRevision is null || saved >= lastRevision))
                     HostSequence = Sequence;
                 else if (saved.HasValue)
                     foreach (var delta in history.Values)
@@ -209,7 +217,7 @@ internal sealed partial class OcsRoom
                 }
                 RecordAlternate(key, Alternate.GetValueOrDefault(key));
             }
-            var next = new Delta(Sequence, changedKeys, lastRevision);
+            var next = new Delta(Sequence, changedKeys, unindexedStream ? null : lastRevision);
             history.Add(Sequence, next);
             Record($"h:{Sequence}", next);
             while (history.Count > MaxHistory || history.Values.Sum(d => d.ChangedKeys.Length) > MaxHistoryKeys)

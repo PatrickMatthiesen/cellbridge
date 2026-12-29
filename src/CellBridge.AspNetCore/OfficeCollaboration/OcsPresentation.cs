@@ -8,7 +8,7 @@ namespace CellBridge.AspNetCore;
 // names intact and retain wire bytes only where the two representations differ.
 internal sealed class OcsPresentation(IReadOnlyDictionary<string, string> hostToWire, OcsBlobBudget budget) : IDisposable
 {
-    private const string Manifest = "[Content_Types].xml";
+    internal const string Manifest = "[Content_Types].xml";
     private static readonly (string Id, OcsBlobSource Blob) Accepted = CreateAcceptedResponse();
     private readonly Dictionary<string, string> wireToHost =
         hostToWire.ToDictionary(pair => pair.Value, pair => pair.Key, StringComparer.Ordinal);

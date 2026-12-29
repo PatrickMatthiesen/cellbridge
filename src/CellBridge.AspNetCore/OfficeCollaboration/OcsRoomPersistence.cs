@@ -13,7 +13,7 @@ namespace CellBridge.AspNetCore;
 internal sealed partial class OcsRoom
 {
     private sealed record SessionData(string Id, string Format, string Path, DocumentAuthorizationBinding? Policy,
-        long Sequence, long HostSequence, long? LastRevision,
+        long Sequence, long HostSequence, long? LastRevision, bool UnindexedStream,
         DateTimeOffset? PendingSince, DateTimeOffset? LastWordEdit, string[]? RemovedWordParts);
     private sealed record ParticipantData(Guid Ticket, string ClientId, DateTimeOffset Expires,
         bool CanWrite, OcsClock[] Clocks, HostTransition? Transition, Renewal? Retry);
@@ -97,11 +97,12 @@ internal sealed partial class OcsRoom
         removedWordParts.Clear();
         pendingSince = lastWordEdit = null;
         lastRevision = null;
+        unindexedStream = false;
         Sequence = HostSequence = 1;
     }
 
     private void RecordSession() => Record("room", new SessionData(Id, Format, path!, policy, Sequence, HostSequence,
-        lastRevision, pendingSince, lastWordEdit,
+        lastRevision, unindexedStream, pendingSince, lastWordEdit,
         removedWordParts.Count == 0 ? null : removedWordParts.ToArray()));
 
     private void RecordMember(string participant)
@@ -141,6 +142,15 @@ internal sealed partial class OcsRoom
         part?.Blob.Retain();
         wireChanges[name] = new(value, part);
         Record(key, new PartData(name, value, part?.ExpandedBytes), part?.Blob);
+    }
+
+    internal void PreservePresentationManifest()
+    {
+        // Adding or removing a slide can rewrite the host's content types
+        // without a wire change. Keep the client's version for cold peers.
+        const string key = OcsPresentation.Manifest;
+        if (!wireChanges.ContainsKey(key))
+            RecordWirePart(key, Main[key], Presentation!.GetOverride(key));
     }
 
     internal void InstallManifest(OcsManifest manifest)
@@ -215,6 +225,7 @@ internal sealed partial class OcsRoom
                     Sequence = session.Sequence;
                     HostSequence = session.HostSequence;
                     lastRevision = session.LastRevision;
+                    unindexedStream = session.UnindexedStream;
                     pendingSince = session.PendingSince;
                     lastWordEdit = session.LastWordEdit;
                     removedWordParts.Clear();

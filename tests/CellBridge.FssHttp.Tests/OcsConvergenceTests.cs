@@ -106,11 +106,14 @@ public sealed partial class OcsEndpointTests
     [InlineData("absent")]
     [InlineData("unparseable")]
     [InlineData("removed")]
+    [InlineData("unindexed-stream")]
     public async Task Partial_native_checkpoint_leaves_the_suffix_pending_until_a_second_native_checkpoint(string indexHint)
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
+        await using var peer = await Fixture.StartAsync(shared: fixture);
         using var owner = fixture.Client("writer");
         using var ocs = fixture.Client();
+        using var remote = peer.Client();
         await using var excel = await OpenExcelWriterAsync(owner);
         var ticket = await fixture.GetTicketAsync(owner);
         var writer = await JoinAsync(ocs, ticket, excel.ClientId.ToString("B"));
@@ -127,14 +130,19 @@ public sealed partial class OcsEndpointTests
                 control["UpdateDictionary"]!["Items"]!.AsArray().Add(new JsonObject { ["Key"] = RevisionIndexPart });
                 edit = control.ToJsonString();
             }
-            return await AcceptUpdateAsync(ocs, ticket, writer, edit);
+            return await AcceptUpdateAsync(clock <= 2 ? ocs : remote, ticket, writer, edit);
         }
 
         var start = baseline.GetProperty("NewRevisionId");
         var first = AssertNextRevision(start, await SendAsync(start, 1, CreateRevisionParts()));
-        var second = AssertNextRevision(first, await SendAsync(first, 2, AppendSecondEdit()));
+        var unindexed = indexHint == "unindexed-stream";
+        var suffix = AppendSecondEdit();
+        if (unindexed) suffix = suffix.Where(part => part.Key != RevisionIndexPart).ToArray();
+        var second = AssertNextRevision(first, await SendAsync(first, 2, suffix));
+        // A checkpoint for the first edit may still carry the old index.
         var save = await SendAsync(second, 3,
-            [CreateTwoEditRevisionIndex(saved: 1), CreateWorksheetPart(), CreateSavedWorkbookPart()]);
+            [unindexed ? CreateRevisionIndex(saved: true) : CreateTwoEditRevisionIndex(saved: 1),
+                CreateWorksheetPart(), CreateSavedWorkbookPart()]);
         var partial = AssertNextRevision(second, save);
         Assert.True(JsonElement.DeepEquals(first, SavedRevision(save)));
         var before = await owner.GetByteArrayAsync(WorkbookPath);
