@@ -361,12 +361,14 @@ MS-FSSHTTP with RTC. Both changes survived a fresh PowerPoint open.
 
 Word offered `WPMv11`, `WPMv10` and `ocsb2`. CellBridge negotiates `ocsb2`
 for single-section documents with supported text and direct formatting.
-It generates the binary `stg/WordDocument` and `stg/1Table` streams and
-the other dictionary entries from the selected DOCX. The first native
-edit sent a format-1 update with 26 entries and 18 blob frames. Word's
-update included a skeletal ZIP with an empty document body. CellBridge
-reads the binary streams and updates the original `word/document.xml`,
-preserving other package parts.
+It generates the binary `stg/WordDocument` and `stg/1Table` streams from
+the selected DOCX. The initial revision contains seven binary streams
+and three ZIP entries. The ZIP entries describe an empty Word document.
+On a plain text insert, desktop Word sent a format-1 update with 17
+values and no deletions. CellBridge accepted the edit as revision 2.
+Both editors fetched that revision and observed its checkpoint.
+CellBridge reads the binary streams and updates `word/document.xml` in
+the original DOCX, preserving other package parts.
 
 Three native Word processes on two hosts changed separate paragraphs
 from the same revision. Word merged competing changes and retried. All

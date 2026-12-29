@@ -62,8 +62,15 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(WordFormat, snapshot.GetProperty("RevisionFormat").GetString());
         Assert.Equal(2, snapshot.GetProperty("RevisionContentFormat").GetInt32());
         var values = PresentationParts(snapshot);
-        var settingsXml = ReadPresentationBlob(values["pkg/word/settings.xml"], blobs);
-        Assert.Equal(WordXml + "settings", settingsXml.Root!.Name);
+        Assert.Equal(["pkg/[Content_Types].xml", "pkg/_rels/.rels", WordWireDocumentPart],
+            values.Keys.Where(key => key.StartsWith("pkg/", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
+        var wireDocument = ReadPresentationBlob(values[WordWireDocumentPart], blobs);
+        Assert.Equal(WordXml + "document", wireDocument.Root!.Name);
+        Assert.Empty(wireDocument.Root.Nodes());
+        AssertPresentationTarget(values, blobs, "pkg/_rels/.rels", "officeDocument", WordDocumentPart);
+        XNamespace types = "http://schemas.openxmlformats.org/package/2006/content-types";
+        var manifest = ReadPresentationBlob(values["pkg/[Content_Types].xml"], blobs);
+        Assert.Equal("/" + WordDocumentPart, (string?)Assert.Single(manifest.Descendants(types + "Override")).Attribute("PartName"));
         using var sessionFormat = ReadWordBlob(values["SessionFormat"], blobs);
         using var format = JsonDocument.Parse(Encoding.Unicode.GetString(sessionFormat.ToArray()).TrimEnd('\0'));
         Assert.Equal(WordFormat, format.RootElement.GetProperty("OcsFormat").GetString());
@@ -468,7 +475,8 @@ public sealed partial class OcsEndpointTests
         var before = await repository.ReadCollaborationAsync(resource, after: null);
         Assert.NotNull(before.State);
 
-        using var properties = ReadWordBlob(PresentationParts(snapshot)["Dop"], blobs);
+        var values = PresentationParts(snapshot);
+        using var properties = ReadWordBlob(values["Dop"], blobs);
         var changed = properties.ToArray();
         changed[674] ^= 0x40;
         var wrongDocument = CreateWordRawPart("Dop", changed);
@@ -493,12 +501,26 @@ public sealed partial class OcsEndpointTests
         using (var request = SessionRequestWithBlobs(ticket, writer, "UPDATE", control.ToJsonString(), [attributes]))
             await AssertRejectedAsync(ocs, request, HttpStatusCode.BadRequest);
 
+        // The physical settings part belongs to the DOCX. The empty document
+        // belongs to the wire package. Neither can be deleted by an OCS edit.
+        Assert.False(ReadZipMember(fixture.Workbook, "word/settings.xml").Payload.IsEmpty);
+        var edit = CreateWordStreams(EditWord(ReadWordDocument(values, blobs)));
+        foreach (var key in new[] { "pkg/word/settings.xml", WordWireDocumentPart })
+        foreach (var parts in new[] { Array.Empty<UpdatePart>(), edit })
+        {
+            var deletion = JsonNode.Parse(WordUpdate(baseline, parts))!;
+            deletion["UpdateDictionary"]!["Items"]!.AsArray().Add(new JsonObject { ["Key"] = key });
+            using var request = SessionRequestWithBlobs(ticket, writer, "UPDATE", deletion.ToJsonString(), parts);
+            await AssertRejectedAsync(ocs, request, HttpStatusCode.NotImplemented);
+        }
+
         var after = await repository.ReadCollaborationAsync(resource, before.State.Cursor);
         Assert.Equal(before.State, after.State);
         Assert.Empty(after.Records);
         Assert.Empty(after.Removed);
         var (unchanged, payloads) = await GetRevisionAsync(ocs, ticket, writer, WordPoll(baseline));
         AssertWordOverlay(baseline, unchanged, payloads, []);
+        AssertFullRevision(baseline, snapshot, blobs, await GetRevisionAsync(ocs, ticket, writer, WordPoll()));
         Assert.Equal(fixture.Workbook, await owner.GetByteArrayAsync(WordPath));
     }
 

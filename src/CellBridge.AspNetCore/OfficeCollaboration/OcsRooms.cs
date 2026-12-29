@@ -191,7 +191,6 @@ internal sealed partial class OcsRoom
         stagedBytes = stagedCount = 0;
         ClearAlternates();
         ReleaseManifest();
-        removedWordParts.Clear();
         pendingSince = lastWordEdit = null;
         history.Clear();
         lastRevision = indexSavedRevision = null;

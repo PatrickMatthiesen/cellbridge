@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.IO.Packaging;
 using System.Text.Json;
+using System.Xml.Linq;
 using CellBridge.AspNetCore;
 using CellBridge.Client;
 using CellBridge.FssHttp;
@@ -97,6 +98,46 @@ public sealed partial class OcsEndpointTests
             var original = ReadZipMember(scenario.Fixture.Workbook, MediaPart);
             expected.Append(original.Payload.Span);
             Assert.Equal(expected.Finish(), media.BlobReference);
+        }
+
+        [Fact]
+        public async Task Word_builds_its_wire_package_without_reading_unrelated_DOCX_parts()
+        {
+            const string relationships = "word/_rels/document.xml.rels";
+            // Small XML parts can share a storage handle. Put the relationships
+            // on their own chunk so a read of document.xml cannot count as one.
+            using var package = new MemoryStream();
+            package.Write(MinimalDocx.Create(OriginalWordText));
+            using (var zip = new ZipArchive(package, ZipArchiveMode.Update, leaveOpen: true))
+            {
+                var entry = zip.GetEntry(relationships)!;
+                XDocument links;
+                using (var input = entry.Open()) links = XDocument.Load(input);
+                entry.Delete();
+                links.Root!.Add(new XComment(new string('x', 128 * 1024)));
+                using var output = zip.CreateEntry(relationships, CompressionLevel.NoCompression).Open();
+                links.Save(output);
+            }
+            await using var scenario = await StartAsync(package.ToArray(), WordPath, relationships,
+                batched: true, legacyZipIndex: true);
+            Assert.Null(scenario.Head.Package.ZipCollaborationIdsSha256);
+
+            var first = await MeasureAsync(scenario, "First Word GET_REVISION, legacy ZIP index", () =>
+                GetRevisionAsync(scenario.Client, scenario.Ticket, scenario.Session, WordPoll()));
+            Assert.Equal(1, first.Cost.Reads);
+            Assert.Equal(0, first.Cost.MediaReads);
+            Assert.Equal(0, first.Cost.Writes);
+            var (snapshot, blobs) = first.Result;
+            var values = PresentationParts(snapshot);
+            Assert.DoesNotContain("pkg/" + relationships, values.Keys);
+            var document = ReadWordDocument(values, blobs);
+            Assert.Equal(OriginalWordText, Assert.Single(Assert.Single(document.Paragraphs).Runs).Text);
+
+            var repeat = await MeasureAsync(scenario, "Warm Word GET_REVISION with all blobs", () =>
+                GetRevisionAsync(scenario.Client, scenario.Ticket, scenario.Session, WordPoll()));
+            Assert.Equal(0, repeat.Cost.Reads);
+            Assert.Equal(0, repeat.Cost.Writes);
+            AssertFullRevision(snapshot.GetProperty("NewRevisionId"), snapshot, blobs, repeat.Result);
         }
 
         [Fact]
@@ -290,10 +331,10 @@ public sealed partial class OcsEndpointTests
             var result = await action();
             long allocations = GC.GetTotalAllocatedBytes(precise: true) - before;
             var cost = scenario.Content.Snapshot() - initial;
-            output.WriteLine($"{operation}, {scenario.Media.CompressedSize:N0} bytes of media: " +
+            output.WriteLine($"{operation}, {scenario.Media.FullName} ({scenario.Media.CompressedSize:N0} bytes): " +
                 $"{cost.Reads} reads / {cost.BytesRead:N0} bytes, " +
                 $"{cost.Writes} writes / {cost.BytesWritten:N0} bytes, " +
-                $"{cost.MediaReads} media reads / {cost.MediaBytesRead:N0} bytes, {allocations:N0} bytes allocated.");
+                $"{cost.MediaReads} tracked part reads / {cost.MediaBytesRead:N0} bytes, {allocations:N0} bytes allocated.");
             return new(result, cost, allocations);
         }
 
@@ -391,9 +432,12 @@ public sealed partial class OcsEndpointTests
                 var client = fixture.Client();
                 try
                 {
-                    var session = documentPath == PresentationPath
-                        ? await JoinPresentationAsync(client, ticket, clientId)
-                        : await JoinAsync(client, ticket, clientId);
+                    var session = documentPath switch
+                    {
+                        PresentationPath => await JoinPresentationAsync(client, ticket, clientId),
+                        WordPath => await JoinWordAsync(client, ticket, clientId),
+                        _ => await JoinAsync(client, ticket, clientId),
+                    };
                     return new(fixture, provider, content, head, media, client, ticket, session);
                 }
                 catch

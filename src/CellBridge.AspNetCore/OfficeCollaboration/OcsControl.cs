@@ -103,6 +103,7 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
                 throw new OcsUnsupportedException();
             if (!hasValue)
             {
+                if (word) OcsWord.ValidateRemoval(key);
                 changes[i++] = new(key, null, default);
                 continue;
             }

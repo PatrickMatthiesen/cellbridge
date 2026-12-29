@@ -190,10 +190,16 @@ such as `ppt/revisionInfo.xml`. Conflicting or unknown required types
 fail the save. See Microsoft's [PowerPoint revision information](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-pptx/ca43e072-32cf-47db-99e2-f751fa624118).
 
 Word negotiates `ocsb2` for supported single-section text and direct
-formatting. The host validates the Word streams before acknowledging
-an edit and uses them to update `word/document.xml` at checkpoint. The
-checkpoint preserves the session's dictionary and blob bytes so another
-host can serve the same revision. Other Word documents use MS-FSSHTTP.
+formatting. The binary streams carry the text. From the first revision,
+the session's ZIP contains only `[Content_Types].xml`, `_rels/.rels` and
+an empty `word/document.xml`. The host rejects updates that delete a
+`pkg/` entry, including deletions sent together with text edits.
+
+The host validates the Word streams before acknowledging an edit. At
+checkpoint it updates `word/document.xml` in the original DOCX and
+preserves the other parts. It retains the session's dictionary and blob
+bytes so another host can serve the same revision. Other Word documents
+use MS-FSSHTTP.
 See [desktop evidence](interoperability.md#office-collaboration).
 
 The Word reader accepts the native `ocsb2` layout. Some fields differ

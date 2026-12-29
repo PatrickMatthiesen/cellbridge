@@ -12,7 +12,28 @@ namespace CellBridge.AspNetCore;
 internal sealed class OcsWord : IDisposable
 {
     internal const string DocumentPath = "word/document.xml";
-    internal const string WireDocumentKey = "pkg/" + DocumentPath;
+    private const string WireDocumentKey = "pkg/" + DocumentPath;
+    private const string WireTypesKey = "pkg/[Content_Types].xml";
+    private const string WireRelsKey = "pkg/_rels/.rels";
+    private const string MainType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+    private const string RelsType = "application/vnd.openxmlformats-package.relationships+xml";
+    private const string OfficeRelationship = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+    private const string TypesNamespace = "http://schemas.openxmlformats.org/package/2006/content-types";
+    private const string RelsNamespace = "http://schemas.openxmlformats.org/package/2006/relationships";
+    private const string WordNamespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+    // Word replaces the ZIP with these three parts on first edit. Use the same
+    // shape from the start so the client never deletes parts of the saved DOCX.
+    private static readonly byte[] ShellTypes = Encoding.UTF8.GetBytes(
+        $"<Types xmlns='{TypesNamespace}'>" +
+        $"<Default Extension='rels' ContentType='{RelsType}'/>" +
+        "<Default Extension='xml' ContentType='application/xml'/>" +
+        $"<Override PartName='/{DocumentPath}' ContentType='{MainType}'/></Types>");
+    private static readonly byte[] ShellRels = Encoding.UTF8.GetBytes(
+        $"<Relationships xmlns='{RelsNamespace}'>" +
+        $"<Relationship Id='rId1' Type='{OfficeRelationship}' Target='{DocumentPath}'/></Relationships>");
+    private static readonly byte[] ShellDocument = Encoding.UTF8.GetBytes($"<w:document xmlns:w='{WordNamespace}'/>");
+
     internal const string Body = "stg/WordDocument";
     internal const string Table = "stg/1Table";
     internal const string Data = "stg/Data";
@@ -24,17 +45,20 @@ internal sealed class OcsWord : IDisposable
     private readonly OcsWordDefaults defaults;
     private readonly uint documentId;
     private OcsWordXml original;
-    private OcsStoredPart? originalPackagePart;
 
     private OcsWord(OcsWordXml xml, OcsWordDocument document, OcsBlobBudget budget) =>
         (original, defaults, documentId, this.budget) = (xml, document.Defaults, document.DocumentId, budget);
 
-    internal static OcsWord Create(OcsWordXml xml, OcsWordDocument document, Dictionary<string, OcsValue> entries,
-        OcsStoredPart packagePart, OcsBlobBudget budget, CancellationToken ct)
+    internal static OcsManifest CreateManifest(OcsWordXml xml, OcsWordDocument document, OcsBlobBudget budget,
+        CancellationToken ct)
     {
         var result = new OcsWord(xml, document, budget);
+        var entries = new Dictionary<string, OcsValue>(StringComparer.Ordinal);
         try
         {
+            AddShellPart(WireTypesKey, ShellTypes);
+            AddShellPart(WireRelsKey, ShellRels);
+            AddShellPart(WireDocumentKey, ShellDocument);
             using var body = new OcsPartBuffer(budget);
             using var table = new OcsPartBuffer(budget);
             using var styles = new OcsPartBuffer(budget);
@@ -51,9 +75,7 @@ internal sealed class OcsWord : IDisposable
             Add("Dop", properties);
             Add("Parids", paragraphs);
             Add("SessionFormat", session);
-            packagePart.Blob.Retain();
-            result.originalPackagePart = packagePart;
-            return result;
+            return new(entries, null, result);
         }
         catch
         {
@@ -61,9 +83,16 @@ internal sealed class OcsWord : IDisposable
             throw;
         }
 
-        void Add(string name, OcsPartBuffer source)
+        void AddShellPart(string name, ReadOnlySpan<byte> content)
         {
-            var part = source.Finish(raw: true);
+            using var buffer = new OcsPartBuffer(budget);
+            buffer.Write(content);
+            Add(name, buffer, raw: false);
+        }
+
+        void Add(string name, OcsPartBuffer source, bool raw = true)
+        {
+            var part = source.Finish(raw);
             result.generated.Add(name, part);
             entries.Add(name, part.Value);
         }
@@ -73,8 +102,6 @@ internal sealed class OcsWord : IDisposable
 
     internal IEnumerable<(string Key, OcsStoredPart Part)> CheckpointParts()
     {
-        if (originalPackagePart is not { } packagePart) yield break;
-        yield return (WireDocumentKey, packagePart);
         // These generated streams depend on document.xml. The stylesheet and
         // properties use unchanged settings, styles and the session's document ID.
         yield return (Body, generated[Body]);
@@ -121,15 +148,16 @@ internal sealed class OcsWord : IDisposable
         return new(key, new(id, size, null), new(0, 0, (uint)size, (uint)size));
     }
 
-    internal static void ValidatePart(string key, OcsStoredPart? part, OcsStoredPart? prior, CancellationToken ct)
+    internal static void ValidateRemoval(string key)
     {
-        if (part is null)
-        {
-            if (key is Body or Table or "Stsh" or "Sttbfffn" or "Dop" or "Parids" or "SessionFormat" or WireDocumentKey or "pkg/[Content_Types].xml"
-                or "pkg/_rels/.rels") throw new OcsUnsupportedException();
-            return;
-        }
+        // A checkpoint rewrites document.xml and preserves the other DOCX parts.
+        if (key.StartsWith("pkg/", StringComparison.Ordinal) ||
+            key is Body or Table or "Stsh" or "Sttbfffn" or "Dop" or "Parids" or "SessionFormat")
+            throw new OcsUnsupportedException();
+    }
 
+    internal static void ValidatePart(string key, OcsStoredPart part, OcsStoredPart? prior, CancellationToken ct)
+    {
         if (key.StartsWith("pkg/", StringComparison.Ordinal))
         {
             ValidateShell(key, part, ct);
@@ -168,12 +196,6 @@ internal sealed class OcsWord : IDisposable
             XmlResolver = null,
             MaxCharactersInDocument = 64 * 1024,
         });
-        const string main = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
-        const string rels = "application/vnd.openxmlformats-package.relationships+xml";
-        const string office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
-        const string types = "http://schemas.openxmlformats.org/package/2006/content-types";
-        const string relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
-        const string word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
         const string compatibility = "http://schemas.openxmlformats.org/markup-compatibility/2006";
         const string xmlns = "http://www.w3.org/2000/xmlns/";
         bool found = false;
@@ -196,26 +218,26 @@ internal sealed class OcsWord : IDisposable
             xml.MoveToElement();
             bool valid = (key, xml.Depth, xml.NamespaceURI, xml.LocalName, attributes) switch
             {
-                (WireDocumentKey, 0, word, "document", 0) => found = true,
-                ("pkg/_rels/.rels", 0, relationships, "Relationships", 0) => true,
-                ("pkg/_rels/.rels", 1, relationships, "Relationship", 3) when !found &&
+                (WireDocumentKey, 0, WordNamespace, "document", 0) => found = true,
+                (WireRelsKey, 0, RelsNamespace, "Relationships", 0) => true,
+                (WireRelsKey, 1, RelsNamespace, "Relationship", 3) when !found &&
                     xml.GetAttribute("Id") is { Length: > 0 } id && XmlConvert.VerifyNCName(id) == id &&
-                    xml.GetAttribute("Type") == office && xml.GetAttribute("Target") == DocumentPath => found = true,
-                ("pkg/[Content_Types].xml", 0, types, "Types", 0) => true,
-                ("pkg/[Content_Types].xml", 1, types, "Default", 2) =>
+                    xml.GetAttribute("Type") == OfficeRelationship && xml.GetAttribute("Target") == DocumentPath => found = true,
+                (WireTypesKey, 0, TypesNamespace, "Types", 0) => true,
+                (WireTypesKey, 1, TypesNamespace, "Default", 2) =>
                     (xml.GetAttribute("Extension"), xml.GetAttribute("ContentType")) switch
                     {
-                        ("rels", rels) when !defaultRels => defaultRels = true,
+                        ("rels", RelsType) when !defaultRels => defaultRels = true,
                         ("xml", "application/xml") when !defaultXml => defaultXml = true,
                         _ => false,
                     },
-                ("pkg/[Content_Types].xml", 1, types, "Override", 2) when !found &&
-                    xml.GetAttribute("PartName") == "/" + DocumentPath && xml.GetAttribute("ContentType") == main => found = true,
+                (WireTypesKey, 1, TypesNamespace, "Override", 2) when !found &&
+                    xml.GetAttribute("PartName") == "/" + DocumentPath && xml.GetAttribute("ContentType") == MainType => found = true,
                 _ => false,
             };
             if (!valid) throw new OcsUnsupportedException();
         }
-        if (!found || key == "pkg/[Content_Types].xml" && !defaultRels) throw new OcsUnsupportedException();
+        if (!found || key == WireTypesKey && !defaultRels) throw new OcsUnsupportedException();
     }
 
     // Only the most recent projection is useful. A peer can reconstruct it from
@@ -240,7 +262,7 @@ internal sealed class OcsWord : IDisposable
                 return false;
             }
             foreach (var (key, value) in changes)
-                ValidatePart(key, value, current.GetValueOrDefault(key), ct);
+                if (value is not null) ValidatePart(key, value, current.GetValueOrDefault(key), ct);
             part = Prepare(sequence, current, changes, ct);
             return true;
         }
@@ -291,8 +313,6 @@ internal sealed class OcsWord : IDisposable
     {
         if (projectedXml is not null) original = projectedXml;
         ClearProjection();
-        originalPackagePart?.Blob.Dispose();
-        originalPackagePart = null;
     }
 
     private void ClearProjection()
@@ -306,7 +326,6 @@ internal sealed class OcsWord : IDisposable
     public void Dispose()
     {
         ClearProjection();
-        originalPackagePart?.Blob.Dispose();
         foreach (var part in generated.Values) part.Blob.Dispose();
         generated.Clear();
     }

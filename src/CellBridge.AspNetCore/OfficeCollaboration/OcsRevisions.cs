@@ -16,7 +16,6 @@ internal sealed partial class OcsRoom
     internal Dictionary<string, OcsValue> Main { get; set; } = new(StringComparer.Ordinal);
     internal OcsPresentation? Presentation { get; set; }
     internal OcsWord? Word { get; private set; }
-    private readonly HashSet<string> removedWordParts = new(StringComparer.Ordinal);
     private DateTimeOffset? pendingSince;
     private DateTimeOffset? lastWordEdit;
     internal Dictionary<string, OcsStoredPart> Alternate { get; } = new(StringComparer.Ordinal);
@@ -214,14 +213,7 @@ internal sealed partial class OcsRoom
 
             foreach (var (key, part) in alternate)
             {
-                if (Word is not null)
-                {
-                    Main.Remove(key);
-                    // A deleted package key stays hidden when another host
-                    // rebuilds the dictionary from the saved DOCX.
-                    if (part is null && key.StartsWith("pkg/", StringComparison.Ordinal)) removedWordParts.Add(key);
-                    else removedWordParts.Remove(key);
-                }
+                if (Word is not null) Main.Remove(key);
                 RemoveAlternate(key);
                 if (part is not null)
                 {

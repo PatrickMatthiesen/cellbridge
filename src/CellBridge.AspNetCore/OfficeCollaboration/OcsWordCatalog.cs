@@ -21,8 +21,7 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget bud
         {
             await using var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
             if (selection is not ChunkMapStream { ZipIndex: { } zip } chunks) return false;
-            var (_, document, source, _) = await ReadAsync(head.ResourceId, chunks, zip, ct);
-            source.Dispose();
+            var (_, document) = await ReadAsync(head.ResourceId, chunks, zip, ct);
             OcsWordBinaryWriter.Write(document, OcsWordOutput.Discard, ct);
             supported = true;
         }
@@ -35,17 +34,14 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget bud
         return supported;
     }
 
-    internal async ValueTask<OcsWord> OpenAsync(Guid resourceId, ChunkMapStream chunks, ValidatedZipIndex zip,
-        Dictionary<string, OcsValue> entries, CancellationToken ct)
+    internal async ValueTask<OcsManifest> OpenAsync(Guid resourceId, ChunkMapStream chunks, ValidatedZipIndex zip,
+        CancellationToken ct)
     {
-        var (xml, document, source, expandedBytes) = await ReadAsync(resourceId, chunks, zip, ct);
-        using var sourceLease = source;
-        var value = entries[OcsWord.WireDocumentKey];
-        source.CompleteGenerated(value.BlobReference);
-        return OcsWord.Create(xml, document, entries, new(value, source, expandedBytes), budget, ct);
+        var (xml, document) = await ReadAsync(resourceId, chunks, zip, ct);
+        return OcsWord.CreateManifest(xml, document, budget, ct);
     }
 
-    private async ValueTask<(OcsWordXml Xml, OcsWordDocument Document, OcsBlob Source, uint ExpandedBytes)>
+    private async ValueTask<(OcsWordXml Xml, OcsWordDocument Document)>
         ReadAsync(Guid resourceId, ChunkMapStream chunks, ValidatedZipIndex zip, CancellationToken ct)
     {
         if (zip.Entries.Any(e => !OcsWord.IsPackagePart(e.FullName))) throw new OcsUnsupportedException();
@@ -79,8 +75,7 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget bud
                 documentId = Math.Max(1u, BinaryPrimitives.ReadUInt32LittleEndian(id) & int.MaxValue);
             }
             var document = xml.Document with { Defaults = defaults, DocumentId = documentId };
-            var sourcePart = data[OcsWord.DocumentPath];
-            return (xml, document, sourcePart.Blob.Retain(), (uint)sourcePart.Entry.UncompressedBytes);
+            return (xml, document);
         }
         finally
         {

@@ -14,7 +14,7 @@ internal sealed partial class OcsRoom
 {
     private sealed record SessionData(string Id, string Format, string Path, DocumentAuthorizationBinding? Policy,
         long Sequence, long HostSequence, long? LastRevision, long? IndexSavedRevision,
-        DateTimeOffset? PendingSince, DateTimeOffset? LastWordEdit, string[]? RemovedWordParts);
+        DateTimeOffset? PendingSince, DateTimeOffset? LastWordEdit);
     private sealed record ParticipantData(Guid Ticket, string ClientId, DateTimeOffset Expires,
         bool CanWrite, OcsClock[] Clocks, HostTransition? Transition, Renewal? Retry);
     private sealed record PartData(string Name, OcsValue Value, uint? ExpandedBytes);
@@ -94,15 +94,13 @@ internal sealed partial class OcsRoom
         foreach (var part in wireChanges.Values) part.Override?.Blob.Dispose();
         wireChanges.Clear();
         ReleaseManifest();
-        removedWordParts.Clear();
         pendingSince = lastWordEdit = null;
         lastRevision = indexSavedRevision = null;
         Sequence = HostSequence = 1;
     }
 
     private void RecordSession() => Record("room", new SessionData(Id, Format, path!, policy, Sequence, HostSequence,
-        lastRevision, indexSavedRevision, pendingSince, lastWordEdit,
-        removedWordParts.Count == 0 ? null : removedWordParts.ToArray()));
+        lastRevision, indexSavedRevision, pendingSince, lastWordEdit));
 
     private void RecordMember(string participant)
     {
@@ -166,10 +164,7 @@ internal sealed partial class OcsRoom
         Presentation = manifest.Presentation;
         Word = manifest.Word;
         if (Word is not null)
-        {
-            foreach (var name in removedWordParts) Main.Remove(name);
             foreach (var name in Alternate.Keys) Main.Remove(name);
-        }
         // A remote deletion carries only the record key, even when the
         // removed part has never changed since this manifest was opened.
         if (Presentation is not null)
@@ -238,12 +233,6 @@ internal sealed partial class OcsRoom
                     indexSavedRevision = session.IndexSavedRevision;
                     pendingSince = session.PendingSince;
                     lastWordEdit = session.LastWordEdit;
-                    removedWordParts.Clear();
-                    if (session.RemovedWordParts is { } removed)
-                    {
-                        removedWordParts.UnionWith(removed);
-                        foreach (var name in removed) Main.Remove(name);
-                    }
                     break;
                 case ['m', ':', ..]:
                     var participant = row.Key[2..];

@@ -73,9 +73,11 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
             zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries)
             throw new OcsUnsupportedException();
 
+        if (head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase))
+            return await Documents.OpenAsync(head.ResourceId, chunks, zip, ct);
+
         bool slides = head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase);
-        bool word = head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase);
-        string prefix = slides ? "" : word ? "pkg/" : "main/";
+        string prefix = slides ? "" : "main/";
         var entries = new Dictionary<string, OcsValue>(zip.Entries.Length, StringComparer.Ordinal);
         var digests = new Dictionary<string, string>(StringComparer.Ordinal);
         bool useStoredIds = zip.HasVerifiedCollaborationIds(head.Package);
@@ -105,7 +107,7 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
             var aliases = await Presentations.GetAsync(head, chunks, zip, ct);
             presentation = await OcsPresentation.CreateAsync(chunks, zip, entries, aliases, budget, ct);
         }
-        return new(entries, presentation, word ? await Documents.OpenAsync(head.ResourceId, chunks, zip, entries, ct) : null);
+        return new(entries, presentation);
     }
 
     internal async ValueTask<OcsReply> ReadAsync(OcsRoom room, DocumentHead head, List<OcsItem> items,
@@ -136,6 +138,8 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
                     continue;
                 }
 
+                // Every Word value comes from the binary session or its generated ZIP.
+                if (room.Word is not null) return new(409);
                 if (index is null)
                 {
                     lease.Source = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
@@ -143,7 +147,7 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
                     index = zip.Entries.ToDictionary(e => e.FullName, StringComparer.Ordinal);
                     if (provider.Content is IContentBatchReader) selected = [];
                 }
-                var path = room.Presentation?.HostName(item.Key) ?? item.Key[(room.Word is null ? 5 : 4)..];
+                var path = room.Presentation?.HostName(item.Key) ?? item.Key[5..];
                 if (!index.TryGetValue(path, out var entry) || entry.CompressedSize != value.BlobSize)
                     return new(409);
                 selected?.Add(PayloadRange(entry));
