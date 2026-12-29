@@ -30,6 +30,9 @@ internal static class OfficePackageValidation
     private const int MaxZipEntries = 100_000;
     internal const int MaxCollaborationEntries = 4094;
     internal const int MaxCollaborationPartName = 512;
+    // Validation and macro preservation buffer the directory, even for streamed ZIP64 packages.
+    // At the entry count limit this allows an average of 167 bytes per directory record.
+    private const int MaxCentralDirectoryBytes = 16 * 1024 * 1024;
     private const int StandardMetadataCacheSize = 512;
     private const string FormatMismatch = "The proposed package does not match the document's file type.";
 
@@ -271,7 +274,7 @@ internal static class OfficePackageValidation
                 {
                     descriptorLength = await ValidateDataDescriptorAsync(content, payloadEnd, nextBoundary, entry, cancellationToken);
                 }
-                int localRecordLength = checked((int)(localHeaderLength + entry.CompressedSize + descriptorLength));
+                long localRecordLength = checked(localHeaderLength + entry.CompressedSize + descriptorLength);
 
                 var collaborationHash = collectCollaborationIds ? new OcsBlobHash() : null;
                 var (uncompressedBytes, sha256, imageInfo) = await InflateAndVerifyEntryAsync(
@@ -402,9 +405,11 @@ internal static class OfficePackageValidation
                 throw new InvalidDataException("A single-disk ZIP archive is required.");
         }
 
-        if (cdOffset < 0 || cdSize < 0 || cdSize > int.MaxValue || cdSize > maxExpandedBytes ||
+        if (cdOffset < 0 || cdSize < 0 || cdSize > maxExpandedBytes ||
             cdOffset > cdLimit || cdSize != cdLimit - cdOffset || entryCount > cdSize / 46)
             throw new InvalidDataException("ZIP Central Directory bounds are invalid.");
+        if (cdSize > MaxCentralDirectoryBytes)
+            throw new InvalidDataException("The ZIP central directory exceeds the 16 MiB metadata limit.");
 
         return (cdOffset, cdSize, checked((int)entryCount), hasZip64Locator);
     }

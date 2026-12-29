@@ -52,51 +52,67 @@ public static class FileContentPartitionBuilder
         return graph.BuildResponse(requestId, knowledgeSequence, content.LongLength);
     }
 
+    /// <summary>
+    /// Awaits storage of each distinct chunk before reading the next one. When a sink is supplied,
+    /// the revision references those groups but the response retains only the root and manifests.
+    /// A single chunk keeps the complete legacy group in the response.
+    /// </summary>
     internal static async ValueTask<FsshttpbResponse> BuildChunkedQueryChangesResponseAsync(ulong requestId, Stream content,
         StorageManifestBuilder.StableIdentity identity, ulong knowledgeSequence, IReadOnlyList<int> validatedBoundaries,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<DataElement, CancellationToken, ValueTask>? emitChunk = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        int length = checked((int)content.Length);
-        var planned = ZipChunking.PlanChunks(length, validatedBoundaries);
-        var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(length, FsshttpdChunker.DefaultChunkSize));
+        long length = content.Length;
+        // Reject a root that the object-group reader cannot parse before staging any payloads.
+        var planned = ZipChunking.ChunkLengths(length, validatedBoundaries)
+            .Take(ObjectGroupDataElement.MaxObjectReferences + 1).ToArray();
+        if (planned.Length > ObjectGroupDataElement.MaxObjectReferences)
+            throw new InvalidDataException("Too many file chunks for one root object.");
+        var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(length, FsshttpdChunker.DefaultChunkSize));
         try
         {
             content.Position = 0;
-            if (planned.Count == 1)
+            if (planned.Length == 1)
             {
-                var bytes = buffer.AsMemory(0, planned[0].Length);
+                var bytes = buffer.AsMemory(0, planned[0]);
                 await content.ReadExactlyAsync(bytes, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 return BuildLegacyResponse(requestId, bytes, identity, knowledgeSequence);
             }
 
-            using var graph = new ChunkedFileGraph(identity, planned.Count);
-            foreach (var (_, count) in planned)
+            using var graph = new ChunkedFileGraph(identity, planned.Length, keepGroups: emitChunk is null);
+            foreach (int count in planned)
             {
                 var bytes = buffer.AsMemory(0, count);
                 await content.ReadExactlyAsync(bytes, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
-                graph.Add(bytes);
+                if (graph.Add(bytes) is { } group && emitChunk is not null)
+                    await emitChunk(group, cancellationToken);
             }
+            cancellationToken.ThrowIfCancellationRequested();
             return graph.BuildResponse(requestId, knowledgeSequence, length);
         }
         finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
-    private sealed class ChunkedFileGraph(StorageManifestBuilder.StableIdentity identity, int chunkCount) : IDisposable
+    private sealed class ChunkedFileGraph(StorageManifestBuilder.StableIdentity identity, int chunkCount,
+        bool keepGroups = true) : IDisposable
     {
-        private readonly List<DataElement> _groups = new(chunkCount);
+        private readonly List<DataElement>? _groups = keepGroups ? new(chunkCount) : null;
+        private readonly List<ExGuid> _groupIds = new(chunkCount);
         private readonly List<ExGuid> _leaves = new(chunkCount);
-        private readonly HashSet<ExGuid> _seen = [];
+        private readonly HashSet<Guid> _seen = [];
         private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
-        internal void Add(ReadOnlyMemory<byte> bytes)
+        internal DataElement? Add(ReadOnlyMemory<byte> bytes)
         {
             var chunk = IdentifyChunk(_hash, bytes.Span);
             _leaves.Add(chunk.Leaf);
-            if (_seen.Add(chunk.Group))
-                _groups.Add(chunk.CreateGroup(bytes, new(identity.SerialGuid, 5UL + (ulong)_groups.Count)));
+            if (!_seen.Add(chunk.Id)) return null;
+            var group = chunk.CreateGroup(bytes, new(identity.SerialGuid, 5UL + (ulong)_groupIds.Count));
+            _groupIds.Add(group.DataElementExtendedGuid);
+            _groups?.Add(group);
+            return group;
         }
 
         internal FsshttpbResponse BuildResponse(ulong requestId, ulong knowledgeSequence, long length)
@@ -105,7 +121,7 @@ public static class FileContentPartitionBuilder
             [
                 new(identity.ObjectGuid, FsshttpdNodeSerializer.SerializeSimpleRoot((ulong)length), _leaves),
             ]);
-            return StorageManifestBuilder.BuildResponse(requestId, identity, knowledgeSequence, root, _groups);
+            return StorageManifestBuilder.BuildResponse(requestId, identity, knowledgeSequence, root, _groupIds, _groups);
         }
 
         public void Dispose() => _hash.Dispose();

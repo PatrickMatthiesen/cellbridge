@@ -443,12 +443,21 @@ After provisioning an owner, supply the admin command with the same database
 connection and `Storage` configuration as the web host:
 
 ```sh
-dotnet run --project tools/CellBridge.Admin -- import-directory --directory /absolute/path/to/documents --owner local:operator
+dotnet run --project tools/CellBridge.Admin -- import-directory \
+  --directory /absolute/path/to/documents --owner local:operator
 ```
 
 Top-level files become `/shared/<filename>`. Subdirectories and Office
 `~$` lock files are skipped. Imports create missing files only, preserving
 existing saved content and ownership.
+
+For a restartable import, add `--resume-directory /private/import-checkpoints`.
+Choose a private persistent directory separate from the documents, then run
+the same command after an interruption. The command hashes files at existing
+paths only if the resume directory contains `.part` or `.blocks` files at
+startup, so it can clean up matching imports. The service rechecks the saved
+blocks locally and transfers only the missing suffix. See
+[large Office packages and storage limits](storage-providers.md#stream-large-office-packages).
 
 Saves update CellBridge storage and leave the import directory unchanged.
 Aspire uses persistent PostgreSQL storage. An explicitly configured in-memory

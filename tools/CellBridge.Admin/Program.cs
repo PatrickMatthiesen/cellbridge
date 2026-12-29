@@ -149,12 +149,13 @@ async Task RunAsync()
                 builder.Configuration.GetValue("Storage:SharedContent", false)),
             _ => throw new OperatorException("Unknown binary content provider."),
         };
-        var provider = new StorageProvider(new PostgreSqlStateStore(source, limits), content, limits);
+        var provider = new StorageProvider(new PostgreSqlStateStore(source, limits, validationContent: content), content, limits);
         await provider.CheckHealthAsync();
         try
         {
             var result = await DocumentImports.ImportDirectoryAsync(new CellBridgeDocumentService(provider), directory,
-                new SubjectIdentity(user.Subject, user.UserName!, user.DisplayName));
+                new SubjectIdentity(user.Subject, user.UserName!, user.DisplayName),
+                resumeDirectory: values.GetValueOrDefault("resume-directory"));
             Console.WriteLine($"Imported {result.Imported} documents; preserved {result.Skipped} existing paths. owner={subject}");
         }
         catch (StorageQuotaExceededException error)

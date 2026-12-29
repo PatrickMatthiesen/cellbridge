@@ -675,6 +675,83 @@ document lifecycle can share an index by package digest.
 document and object limits, and an optional ZIP index loader. A package
 descriptor is independent of the physical keys used by the provider.
 
+### Stream large Office packages
+
+Use `CellBridgeDocumentService.ImportStreamAsync` to create a document from
+the remaining bytes of a readable stream. It leaves the input open and
+preserves existing paths. Use `SaveWholeFileIfCurrentAsync` with the selected
+lifecycle, revision and lock to replace a package. The service spools the
+input to a private file for ZIP validation and graph verification. It keeps
+chunk descriptors in memory and writes distinct payloads in batches of up
+to 16 groups. Large replacements stage only new groups after checking graph,
+history, receipt and delivery limits. Existing groups keep their identities
+and serial numbers. ZIP64 packages use fixed-size chunks of up to 1 MiB.
+
+For example, these environment variables allow a 10 GiB package with room
+for a second, different version. Set the same limits for the admin tool and
+the host. Choose budgets for the actual number of retained versions and
+pending external deliveries.
+
+```sh
+export Storage__MaxDocumentBytes=10737418240
+export Storage__MaxGraphBytes=25769803776
+export Storage__MaxDocumentStoredBytes=34359738368
+export Storage__MaxPendingExternalBytes=21474836480
+```
+
+Streams for paths outside the supported Office package formats are also
+limited to `Array.MaxLength` bytes on both import and whole-file save.
+The document limit also applies to expanded ZIP bytes. The central directory
+has a separate 16 MiB limit and at most 100,000 entries. The existing VBA
+validation limits still apply. Use a disk-backed content store and allow space
+for the full private copy per active upload, plus any macro rewrite. Keep
+`MaxObjectBytes` large enough for the largest individual group or manifest.
+The in-memory content store keeps all stored bytes in the process.
+
+For resumable imports and conditional saves, pass a `ResumableFileTransfer`
+to `ImportResumableAsync` or `SaveResumableAsync`. The host supplies a private
+directory, stable transfer ID, length, whole-file SHA-256 and a callback
+that opens the same immutable source at an absolute byte offset. The returned
+stream must end at the declared length. CellBridge disposes it. Reuse the
+same actor, target and source details on retry. For a save, also reuse the
+operation key and version expectations. The normal lock and write checks
+apply when publication resumes.
+
+```csharp
+var transfer = new ResumableFileTransfer(stagingDirectory, transferId,
+    length, expectedSha256, openAtOffset);
+var result = await service.SaveResumableAsync(resourceId, transfer,
+    operationKey, actor, lifecycle, revision, lockToken, cancellationToken);
+```
+
+Each complete 4 MiB block and the final short block are flushed before their
+SHA-256 records. After interruption the service verifies the local prefix,
+discards the first damaged block and everything after it, then requests only
+the missing suffix. A complete staged file can retry publication without
+opening the source. A whole-file digest mismatch resets the transfer.
+Publication still validates the package and graph. An accepted save can
+replay from its receipt without fetching the source. If cleanup was interrupted,
+a matching receipt lets the retry remove its own checkpoints under the same
+exclusive lease. An import retry at an existing path removes its checkpoints
+only when the published length and SHA-256 match the transfer.
+
+Keep checkpoints outside web and import roots. Use trusted parent directories,
+owner-only permissions on Unix and a restricted parent ACL on Windows.
+Parent aliases are resolved before use. The checkpoint directory itself
+and its files must not be symbolic links or reparse points.
+Retries after a process restart need the same persistent files and exclusive
+file locking. A cleanup failure leaves the committed result intact.
+Limit concurrent transfers and expire abandoned files while writers are
+stopped. Their disk usage falls outside the document's storage quota.
+
+Keep protocol POSTs bounded by `MaxRequestBytes`. A large package can use
+small native `PutChanges` requests and paged `QueryChanges` responses. In-process
+callers should set `MaxDataElements` to a byte budget and carry the returned
+knowledge to the next page. For downloads, request a single byte range with
+`If-Range` and the original ETag. Check the host and proxy timeouts for slow
+connections. Resumable transfers are a host API. They do not add a partial
+or multi-request FSSHTTP upload operation or change desktop Office limits.
+
 ### Recovery contract
 
 `IIndexedRepositoryRecovery` includes whole-provider capture, receipt lookup and

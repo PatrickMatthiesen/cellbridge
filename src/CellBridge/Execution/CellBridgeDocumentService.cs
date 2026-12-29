@@ -101,8 +101,31 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
         return CreateOwnedAsync(escapedPath, bytes, DocumentSecurity.Create(owner, importer.Identity), cancellationToken, resourceId);
     }
 
-    private async ValueTask<DocumentHead?> CreateOwnedAsync(string escapedPath, byte[] bytes, DocumentSecurity security,
-        CancellationToken cancellationToken, Guid? resourceId = null, DocumentAuthorizationBinding? externalBinding = null)
+    /// <summary>Imports the remaining stream from its current position, leaving it open.</summary>
+    public ValueTask<DocumentHead?> ImportStreamAsync(string escapedPath, Stream content, SubjectIdentity owner,
+        CellBridgeActor importer, CancellationToken cancellationToken = default) =>
+        ImportStreamAsync(Guid.NewGuid(), escapedPath, content, owner, importer, cancellationToken);
+
+    /// <summary>Imports a private snapshot of the stream without replacing an existing document.</summary>
+    public ValueTask<DocumentHead?> ImportStreamAsync(Guid resourceId, string escapedPath, Stream content,
+        SubjectIdentity owner, CellBridgeActor importer, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        ArgumentNullException.ThrowIfNull(importer);
+        if (!importer.CanCreate) throw new UnauthorizedAccessException("Document import denied.");
+        return CreateOwnedAsync(escapedPath, DocumentSecurity.Create(owner, importer.Identity), cancellationToken,
+            resourceId, null, (id, path, security, collectIds) => IndexedDocumentPublicationBuilder.CreateFromStreamAsync(
+                id, path, content, security, provider.Content, provider.Limits, cancellationToken, collectIds));
+    }
+
+    private ValueTask<DocumentHead?> CreateOwnedAsync(string escapedPath, byte[] bytes, DocumentSecurity security,
+        CancellationToken cancellationToken, Guid? resourceId = null, DocumentAuthorizationBinding? externalBinding = null) =>
+        CreateOwnedAsync(escapedPath, security, cancellationToken, resourceId, externalBinding, (id, path, bound, collectIds) =>
+            IndexedDocumentPublicationBuilder.CreateAsync(id, path, bytes, bound, provider.Content, provider.Limits, cancellationToken, collectIds));
+
+    private async ValueTask<DocumentHead?> CreateOwnedAsync(string escapedPath, DocumentSecurity security,
+        CancellationToken cancellationToken, Guid? resourceId, DocumentAuthorizationBinding? externalBinding,
+        Func<Guid, string, DocumentSecurity, bool, ValueTask<PreparedDocumentCreate>> prepare)
     {
         var id = resourceId ?? Guid.NewGuid();
         if (id == Guid.Empty) throw new ArgumentException("A resource identifier is required.", nameof(resourceId));
@@ -112,8 +135,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
         var binding = externalBinding ?? (_externalAuthorization is null ? _policy.BindNewDocument(id) :
             throw new InvalidOperationException("External documents require an explicit trusted scope."));
         security = security with { AuthorizationPolicy = binding };
-        var prepared = await IndexedDocumentPublicationBuilder.CreateAsync(id, path, bytes, security,
-            provider.Content, provider.Limits, cancellationToken, CollectOfficeCollaborationIdsFor(path));
+        var prepared = await prepare(id, path, security, CollectOfficeCollaborationIdsFor(path));
         if (externalBinding is null && ResolvePolicy(prepared.Head) is null)
             throw new UnauthorizedAccessException("Document authorization could not be initialized.");
         var result = await provider.Documents.CreateAsync(prepared, cancellationToken);

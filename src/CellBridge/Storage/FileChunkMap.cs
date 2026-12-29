@@ -79,7 +79,7 @@ public sealed class FileChunkMap
 
     // Compare the entire record without allocating a new slice array for each
     // unchanged ZIP entry. A matching prefix, or different chunking, is insufficient.
-    internal bool MatchesCoveringSlices(long offset, int length, ImmutableArray<ValidatedChunkSlice> expected)
+    internal bool MatchesCoveringSlices(long offset, long length, ImmutableArray<ValidatedChunkSlice> expected)
     {
         int index = FindSliceIndex(offset);
         if (index < 0 || expected.IsDefaultOrEmpty || expected.Length > Slices.Length - index) return false;
@@ -87,7 +87,7 @@ public sealed class FileChunkMap
         foreach (var previous in expected)
         {
             var slice = Slices[index++];
-            int take = Math.Min(length, slice.Length - local);
+            long take = Math.Min(length, slice.Length - local);
             if (take <= 0 || previous.OffsetInChunk != local || previous.Length != take || previous.ChunkKey != slice.DataSha256)
                 return false;
             length -= take;

@@ -61,8 +61,9 @@ public sealed class CompressedPackageEditTests
         Assert.Empty(ReadPart(archive, "test-empty.bin"));
         Assert.Equal("unchanged"u8.ToArray(), ReadPart(archive, Retained));
         var newOffset = (int)(retained.LocalHeaderOffset - retainedRange.SourceOffset);
-        Assert.Equal(original.AsSpan((int)retained.LocalHeaderOffset, retained.LocalRecordLength).ToArray(),
-            bytes.AsSpan(newOffset, retained.LocalRecordLength).ToArray());
+        int retainedLength = checked((int)retained.LocalRecordLength);
+        Assert.Equal(original.AsSpan((int)retained.LocalHeaderOffset, retainedLength).ToArray(),
+            bytes.AsSpan(newOffset, retainedLength).ToArray());
         Assert.NotNull(await service.CreateAsync("/combined.xlsx", bytes, Owner));
     }
 
@@ -142,6 +143,36 @@ public sealed class CompressedPackageEditTests
             {
                 [Replacement] = new((ushort)method, [new byte[packedLength]], 0, unpackedLength),
             }, Limit, default).AsTask());
+        Assert.Empty(store.Opened);
+    }
+
+    [Theory]
+    [InlineData(1L << 31)]
+    [InlineData((1L << 32) + 128)] // An unchecked conversion would admit a 128-byte record.
+    public async Task RejectsRetainedZip64RecordBeforeNarrowingItsLength(long recordLength)
+    {
+        const int chunk = 1 << 20;
+        const long total = 5L << 30;
+        var store = new RecordingStore();
+        var hash = new string('a', 64);
+        var id = new ExtendedId(1, Guid.NewGuid());
+        var leaf = new FileChunkSlice(0, chunk, new(hash, chunk, hash), 0, hash, id, id);
+        var map = new FileChunkMap(total, [.. Enumerable.Range(0, (int)(total / chunk))
+            .Select(i => leaf with { StartOffset = (long)i * chunk })]);
+        var entry = new ValidatedZipEntry(Retained, 8, 0, 0, recordLength - 64, 1, hash, 0, 64,
+            recordLength, map.GetCoveringSlices(0, recordLength));
+        var index = new ValidatedZipIndex(ValidatedZipIndex.CurrentFormatVersion, map.PackageDigest, total, 1, [entry]);
+        var resource = Guid.NewGuid();
+        var root = new DocumentPackageRoot(new(resource, 1, 0), id, new(id, id), id, id);
+        var package = new DocumentPackage(resource, 1, 1, DocumentPackage.CurrentReconstructionVersion, root,
+            total, map.PackageDigest) { ZipIndexSha256 = index.ComputeDigest() };
+        var reader = new GraphDocumentPackageReader((_, _) => ValueTask.FromResult(map), store, total, chunk,
+            (_, _) => ValueTask.FromResult<ValidatedZipIndex?>(index));
+        using var source = Assert.IsType<ChunkMapStream>(await reader.OpenReadAsync(package));
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => CompressedPackageEdit.CreateAsync(source,
+            new Dictionary<string, CompressedPackagePart?>(), total, default).AsTask());
+        Assert.Contains("package size", error.Message);
         Assert.Empty(store.Opened);
     }
 

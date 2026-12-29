@@ -42,7 +42,7 @@ public sealed record ValidatedZipEntry(
     [property: JsonPropertyName("sha256")] string UncompressedSha256,
     [property: JsonPropertyName("start")] long LocalHeaderOffset,
     [property: JsonPropertyName("header")] int LocalHeaderLength,
-    [property: JsonPropertyName("length")] int LocalRecordLength,
+    [property: JsonPropertyName("length")] long LocalRecordLength,
     [property: JsonPropertyName("slices")] ImmutableArray<ValidatedChunkSlice> LocalRecordSlices)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -211,7 +211,7 @@ public sealed record ValidatedZipIndex(
                 !DocumentPackage.IsValidSha256(entry.UncompressedSha256) || entry.LocalRecordSlices.IsDefaultOrEmpty)
                 throw new StorageCorruptionException("Invalid persisted ZIP validation entry.");
             ValidateMacroEntry(entry, ref relationshipBudget, ref hasMain);
-            int remaining = entry.LocalRecordLength;
+            long remaining = entry.LocalRecordLength;
             foreach (var slice in entry.LocalRecordSlices)
             {
                 if (!DocumentPackage.IsValidSha256(slice.ChunkKey) || slice.OffsetInChunk < 0 ||

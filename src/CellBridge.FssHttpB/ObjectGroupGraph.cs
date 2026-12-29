@@ -59,6 +59,8 @@ internal readonly record struct ObjectGroupObjectView(
 /// <summary>One parsed ObjectGroupDataElementData payload.</summary>
 public sealed class ObjectGroupDataElement
 {
+    internal const int MaxObjectReferences = 100_000;
+
     private ObjectGroupDataElement(
         ExGuid dataElementGuid,
         SerialNumber serialNumber,
@@ -268,7 +270,7 @@ public sealed class ObjectGroupDataElement
     private static IReadOnlyList<ExGuid> ReadExtendedGuids(BinaryReaderEx reader, string field, ObjectGroupParsingBudget? budget)
     {
         var count = Compact64bitInt.ReadValue(reader);
-        if (count > 100_000 || count > (ulong)reader.Remaining)
+        if (count > MaxObjectReferences || count > (ulong)reader.Remaining)
             throw new InvalidDataException($"{field} count {count} exceeds the supported buffer size.");
         budget?.References((int)count);
         var result = new List<ExGuid>();

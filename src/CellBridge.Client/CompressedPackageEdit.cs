@@ -62,21 +62,21 @@ internal static class CompressedPackageEdit
 
             var name = entry.FullName;
             int nameLength = GetNameLength(name);
-            int offset = ReserveRecord(nameLength, entry.LocalRecordLength, entry.UncompressedBytes);
+            var (offset, recordLength) = ReserveRecord(nameLength, entry.LocalRecordLength, entry.UncompressedBytes);
             var encodedName = WriteDirectoryRecord(name, nameLength, offset, entry.Flags,
                 entry.CompressionMethod, entry.Crc32, entry.CompressedSize, entry.UncompressedBytes);
-            bool packXml = CanPackXml(encodedName, entry.LocalRecordLength);
+            bool packXml = CanPackXml(encodedName, recordLength);
             // A parent leaf can cover multiple adjacent records. Retain the
             // entire range so the graph writer can also retain that leaf.
             if (segments.Count > 0 && segments[^1] is { IsSource: true } previous &&
                 previous.SourceOffset + previous.Length == entry.LocalHeaderOffset)
                 segments[^1] = previous with
                 {
-                    Length = previous.Length + entry.LocalRecordLength,
+                    Length = checked(previous.Length + recordLength),
                     CanPackXml = previous.CanPackXml && packXml,
                 };
             else
-                segments.Add(ZipSegment.FromParent(entry.LocalHeaderOffset, entry.LocalRecordLength) with
+                segments.Add(ZipSegment.FromParent(entry.LocalHeaderOffset, recordLength) with
                 {
                     CanPackXml = packXml,
                 });
@@ -106,8 +106,7 @@ internal static class CompressedPackageEdit
                 (part.Method == 0 ? packedLength != part.UncompressedBytes : packedLength < 2))
                 throw new InvalidDataException("The ZIP edit contains an unsupported method or invalid payload size.");
 
-            int recordLength = headerLength + (int)packedLength;
-            int offset = ReserveRecord(nameLength, recordLength, part.UncompressedBytes);
+            var (offset, recordLength) = ReserveRecord(nameLength, headerLength + packedLength, part.UncompressedBytes);
             var encodedName = WriteDirectoryRecord(name, nameLength, offset, Utf8Flag,
                 part.Method, part.Crc32, packedLength, part.UncompressedBytes);
             var header = new byte[headerLength];
@@ -137,7 +136,7 @@ internal static class CompressedPackageEdit
         return ValueTask.FromResult(new CompositePackageStream(parent, segments.ToArray(),
             localLength + directoryLength + EndRecordSize, projected));
 
-        int ReserveRecord(int nameLength, int recordLength, long uncompressedBytes)
+        (int Offset, int Length) ReserveRecord(int nameLength, long recordLength, long uncompressedBytes)
         {
             if (++entryCount >= ushort.MaxValue || uncompressedBytes is < 0 or >= uint.MaxValue)
                 throw new InvalidDataException("The ZIP edit exceeds ZIP32 entry limits.");
@@ -145,11 +144,12 @@ internal static class CompressedPackageEdit
             if (expanded > maxDocumentBytes)
                 throw new InvalidDataException("The ZIP edit exceeds the expanded size limit.");
             int centralLength = CentralHeaderSize + nameLength;
-            CheckPackageSize((long)localLength + recordLength + directoryLength + centralLength + EndRecordSize, packageLimit);
+            CheckPackageSize(recordLength, packageLimit - localLength - directoryLength - centralLength - EndRecordSize);
             int offset = localLength;
-            localLength += recordLength;
+            int length = checked((int)recordLength);
+            localLength += length;
             directoryLength += centralLength;
-            return offset;
+            return (offset, length);
         }
 
         ReadOnlySpan<byte> WriteDirectoryRecord(string name, int nameLength, int offset,
@@ -222,7 +222,7 @@ internal static class CompressedPackageEdit
 
     private static void CheckPackageSize(long size, long limit)
     {
-        if (size > limit)
+        if (size < 0 || size > limit)
             throw new InvalidDataException("The ZIP edit exceeds the package size limit.");
     }
 }

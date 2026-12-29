@@ -33,7 +33,7 @@ internal sealed record PreservedMacroFile(
         if (map.TotalLength != head.Package.Length || map.PackageDigest != head.Package.PackageDigest)
             throw new StorageCorruptionException("The selected graph disagrees with the stored macro-enabled package.");
         await using var original = new ChunkMapStream(map, content, limits.MaxObjectBytes);
-        long maximum = Math.Min(limits.MaxDocumentBytes, Array.MaxLength);
+        long maximum = limits.MaxDocumentBytes;
 
         // Delta saves backed by a ChunkMapStream plan raw segments so untouched media chunks
         // are reused directly by their existing graph leaves without reading or rewriting them.

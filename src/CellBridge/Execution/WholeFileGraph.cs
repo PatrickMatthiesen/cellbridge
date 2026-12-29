@@ -24,7 +24,8 @@ internal sealed class WholeFileGraph(IndexedCellId cell)
         CancellationToken ct)
     {
         var imported = await FileContentPartitionBuilder.BuildChunkedQueryChangesResponseAsync(requestId, bytes,
-            identity, knowledge, file.ValidatedZip?.ChunkBoundaries ?? [], ct);
+            identity, knowledge, file.ValidatedZip?.ChunkBoundaries ?? [], ct,
+            file.Streamed is null ? null : file.Streamed.AddAsync);
         var index = ((QueryChangesSubResponseData)imported.SubResponses[0].Data!).StorageIndexExtendedGuid;
         var operation = new FsshttpbCellSubRequest(RequestTypes.PutChanges)
         { RequestId = requestId, Data = new PutChangesSubRequestData { StorageIndex = index } };
@@ -215,7 +216,7 @@ internal sealed class WholeFileGraph(IndexedCellId cell)
                 continue;
             }
 
-            int consumed = 0;
+            long consumed = 0;
             while (consumed < segment.Length)
             {
                 ct.ThrowIfCancellationRequested();
