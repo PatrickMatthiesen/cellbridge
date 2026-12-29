@@ -145,11 +145,23 @@ public sealed class OfficeCollaborationValidationTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task NonExcelCreationDoesNotBuildCollaborationIndex()
+    public async Task WordAndPowerPointCreationPersistVerifiedCompressedIds()
     {
         var provider = StorageTestDocuments.Memory();
         var service = new CellBridgeDocumentService(provider) { CollectOfficeCollaborationIds = true };
-        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/document.docx", MinimalDocx.Create(), TestActor.Value));
+        var word = await service.CreateAsync("/document.docx", MinimalDocx.Create(), TestActor.Value);
+        var slides = await service.CreateAsync("/slides.pptx", MinimalPptx.Create(), TestActor.Value);
+        await ReadVerifiedIndexAsync(provider, Assert.IsType<DocumentHead>(word));
+        await ReadVerifiedIndexAsync(provider, Assert.IsType<DocumentHead>(slides));
+    }
+
+    [Fact]
+    public async Task MacroEnabledCreationDoesNotBuildCollaborationIndex()
+    {
+        var provider = StorageTestDocuments.Memory();
+        var service = new CellBridgeDocumentService(provider) { CollectOfficeCollaborationIds = true };
+        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/document.docm",
+            InertMacroOfficePackage.Create(".docm"), TestActor.Value));
         Assert.Null(head.Package.ZipCollaborationIdsSha256);
         var index = Assert.IsType<ValidatedZipIndex>(await provider.Documents.ReadPackageIndexAsync(
             head.ResourceId, head.LifecycleGeneration, head.Package.PackageDigest));
