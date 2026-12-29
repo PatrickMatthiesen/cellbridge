@@ -39,15 +39,17 @@ public sealed record CollaborationChange(CollaborationCursor? Expected, Collabor
             current is not null && (current.LifecycleGeneration != head.LifecycleGeneration ||
                                     current.ContentVersion != head.ContentVersion))
             return false;
+        // A final writer may close the room in the same commit that publishes
+        // its edits. A membership change alone must never discard pending edits.
+        if (current is { Pending: true } && Next is not { Pending: true } &&
+            nextContentVersion <= head.ContentVersion && !RestoresPublishedContent)
+            return false;
         if (Next is null)
-            return current is { Pending: false } && Records.Count == 0 && Removed.Count == 0;
+            return current is not null && Records.Count == 0 && Removed.Count == 0;
         if (Next.Cursor.Epoch == Guid.Empty || Next.LifecycleGeneration != head.LifecycleGeneration ||
             Next.ContentVersion != nextContentVersion || Next.ExpiresUtc is { Kind: not DateTimeKind.Utc } ||
             (current is null ? Next.Cursor.Version != 1 :
                 Next.Cursor.Epoch != current.Cursor.Epoch || Next.Cursor.Version != checked(current.Cursor.Version + 1)))
-            return false;
-        if (current is { Pending: true } && !Next.Pending && nextContentVersion == head.ContentVersion &&
-            !RestoresPublishedContent)
             return false;
 
         var keys = new HashSet<string>(StringComparer.Ordinal);

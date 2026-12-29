@@ -112,7 +112,7 @@ public sealed class PackageConsumerTests
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         TestActor.Register(builder.Services);
-        builder.Services.AddCellBridge(provider, requireDurability: false);
+        builder.Services.AddCellBridge(provider, requireDurability: false, configure: options => options.EnableOfficeRealTime = false);
 
         await using var app = builder.Build();
         app.UseAuthentication();
@@ -131,6 +131,9 @@ public sealed class PackageConsumerTests
         using var discovery = await client.SendAsync(new(HttpMethod.Options, "/shared"));
         Assert.Equal(HttpStatusCode.OK, discovery.StatusCode);
         Assert.True(discovery.Headers.Contains("X-MSFSSHTTP"));
+        Assert.False(discovery.Headers.Contains("MS-Storage"));
+        Assert.False(discovery.Headers.Contains("X-MSNSERVER"));
+        Assert.DoesNotContain("PROPFIND", discovery.Content.Headers.Allow);
 
         Assert.Equal(bytes, await client.GetByteArrayAsync("/shared/example.bin"));
 

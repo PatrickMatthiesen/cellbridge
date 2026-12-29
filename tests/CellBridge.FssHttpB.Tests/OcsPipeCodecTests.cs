@@ -26,12 +26,13 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
         var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
         byte[] json = "{\"format\":\"révision \\ud83d\\ude80\"}"u8.ToArray();
         byte[] payload = [0x00, 0xff, 0x80];
-        byte[] wire = OcsFrameCodec.Write(
+        byte[] wire =
         [
-            new(OcsFrameType.Json, string.Empty, json),
-            new(OcsFrameType.Blob, "🚀", payload),
-            new(OcsFrameType.Blob, "empty", ReadOnlyMemory<byte>.Empty),
-        ]);
+            .. Header(3, 0, (ulong)json.Length), .. json,
+            .. Header(2, 4, 3), .. "🚀"u8, .. payload,
+            .. Header(2, 5, 0), .. "empty"u8,
+            .. Terminator,
+        ];
         var byteValues = new List<byte>();
         int emptyCallbacks = 0;
         Task<ControlDocument> read = ReadAndCompleteAsync(pipe.Reader, async (name, length, chunk, token) =>
@@ -69,7 +70,7 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task WritesTheSameWireBytesAsTheOfflineCodecAtExactLimits()
+    public async Task WritesExpectedFrameBytesAtExactLimits()
     {
         const string name = "é";
         var source = new GeneratedBlobStream(3, maximumRead: 1);
@@ -79,12 +80,14 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
             new(name, 3, _ => ValueTask.FromResult<Stream>(source)),
             new(name, 0, _ => ValueTask.FromResult<Stream>(empty)),
         };
-        byte[] expected = OcsFrameCodec.Write(
+        const byte value = GeneratedBlobStream.Value;
+        byte[] expected =
         [
-            new(OcsFrameType.Json, string.Empty, EmptyControl),
-            new(OcsFrameType.Blob, name, new[] { GeneratedBlobStream.Value, GeneratedBlobStream.Value, GeneratedBlobStream.Value }),
-            new(OcsFrameType.Blob, name, ReadOnlyMemory<byte>.Empty),
-        ]);
+            .. ControlFrame,
+            .. Header(2, 2, 3), .. "é"u8, value, value, value,
+            .. Header(2, 2, 0), .. "é"u8,
+            .. Terminator,
+        ];
         var limits = new OcsFrameLimits(expected.Length, 4, 2, 3);
         Assert.Equal(expected.LongLength, OcsPipeCodec.MeasureResponse(EmptyControl.Length, blobs, limits));
 
@@ -113,11 +116,12 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
 
         byte[] payload = [0x00, 0xff, 0x80];
         const string name = "é";
-        byte[] expected = OcsFrameCodec.Write(
+        byte[] expected =
         [
-            new(OcsFrameType.Json, string.Empty, expectedJson),
-            new(OcsFrameType.Blob, name, payload),
-        ]);
+            .. Header(3, 0, (ulong)expectedJson.Length), .. expectedJson,
+            .. Header(2, 2, 3), .. "é"u8, .. payload,
+            .. Terminator,
+        ];
         var limits = new OcsFrameLimits(expected.Length, 3, 2, expectedJson.Length);
         OcsBlobSource[] blobs = [new(name, payload.Length, _ => ValueTask.FromResult<Stream>(new MemoryStream(payload)))];
         Assert.Equal(expected.LongLength, OcsPipeCodec.MeasureResponse(control.Length, blobs, limits));
@@ -299,6 +303,7 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
 
     [Theory]
     [InlineData(3U, 0U, 9UL, 128, 3, 4, 8, 8, "frame payload")]
+    [InlineData(3U, 0U, 1UL << 32, 128, 3, 4, 8, 8, "frame payload")]
     [InlineData(3U, 0U, 9UL, 128, 3, 4, 16, 8, "control JSON")]
     [InlineData(2U, 5U, 0UL, 128, 3, 4, 8, 8, "frame name")]
     [InlineData(2U, 1U, 0UL, 128, 2, 4, 8, 8, "frame limit")]
@@ -345,6 +350,7 @@ public sealed class OcsPipeCodecTests(ITestOutputHelper output)
             [.. ControlFrame, .. Header(2, 1, 2), (byte)'b', (byte)1],
             [.. ControlFrame, .. Header(1, 1, 0), (byte)'b'],
             [.. ControlFrame, .. Header(1, 0, 1), (byte)1],
+            [.. ControlFrame, .. Terminator, 0],
             [.. ControlFrame, .. Terminator, .. Terminator],
         ];
 

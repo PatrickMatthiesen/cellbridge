@@ -28,6 +28,8 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
         DocumentHead? source = null;
         string? checkedIndex = null;
         (long Head, CollaborationCursor? Room)? rejected = null;
+        bool retriedHeadMismatch = false;
+        bool retriedManifest = false;
         int collisions = 0;
         try
         {
@@ -59,8 +61,9 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                         stored.ContentVersion != head.ContentVersion))
                     {
                         // A file publication raced these two reads. Re-select once.
-                        if (collisions++ == 0) continue;
-                        return new(409);
+                        if (retriedHeadMismatch) return new(409);
+                        retriedHeadMismatch = true;
+                        continue;
                     }
                     room.Refresh(read, budget, ct);
                     room.Expire(time.GetUtcNow());
@@ -98,17 +101,24 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                         if (room.Main.Count == 0 && room.Word is null && (leavingWithEdits ||
                             operation is not ("PUT_BLOBS" or "LEAVE_SESSION")))
                         {
-                            if (manifest is null)
+                            if (manifest is null || !room.Matches(source!))
                             {
+                                // The same live session can publish a checkpoint during this read.
+                                if (manifest is not null && retriedManifest) return new(409);
                                 // Read the immutable package outside the gate.
-                                source = head;
                                 if (room.Modified) room.Clear();
                                 keep = true;
                                 lease.Dispose();
+                                if (manifest is not null)
+                                {
+                                    manifest.Dispose();
+                                    manifest = null;
+                                    retriedManifest = true;
+                                }
+                                source = head;
                                 manifest = await package.ReadManifestAsync(head, ct);
                                 continue;
                             }
-                            if (!room.Matches(source!)) return new(410);
                             var selected = manifest;
                             manifest = null;
                             room.InstallManifest(selected);

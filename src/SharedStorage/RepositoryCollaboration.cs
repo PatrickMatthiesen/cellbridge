@@ -114,7 +114,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> : ICollabor
         var rooms = db.Set<RepositoryCollaborationRow>();
         if (change.Next is not { } next)
         {
-            // Matches requires a current, clean room when closing it.
+            // Matches checked the current cursor and any pending checkpoint.
             return await AtCursor(current!.Cursor).ExecuteDeleteAsync(ct) == 1;
         }
         if (current is not null)

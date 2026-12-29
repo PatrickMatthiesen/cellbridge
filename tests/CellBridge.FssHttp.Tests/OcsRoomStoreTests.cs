@@ -220,7 +220,8 @@ public sealed class OcsRoomStoreTests
     {
         string id = $"update-{room.Sequence}";
         room.Apply(participant, new(id, room.Revision, [], null, false, id),
-            new() { [OcsRevisionMetadata.IndexPath] = null }, new(last, saved), null, published?.ContentVersion,
+            new() { [OcsRevisionMetadata.IndexPath] = null }, new(last, saved), published is null ? null : saved,
+            published?.ContentVersion,
             [OcsRevisionMetadata.IndexPath]);
     }
 

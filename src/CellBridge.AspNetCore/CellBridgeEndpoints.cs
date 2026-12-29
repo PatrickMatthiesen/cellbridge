@@ -65,6 +65,8 @@ public static class CellBridgeEndpoints
         provider.Require(requireDurability, multipleInstances);
         var options = new CellBridgeOptions { EnableOfficeRealTime = !external };
         configure?.Invoke(options);
+        // Discovery and RTC must advertise only the services this repository can host.
+        options.EnableOfficeCollaboration &= provider.Documents is ICollaborationRepository;
         if (external && options.EnableOfficeRealTime)
             throw new ArgumentException("Office RTC requires stored grants or an immutable versioned policy. Disable RTC with ordinary external authorization.",
                 nameof(CellBridgeOptions.EnableOfficeRealTime));
@@ -83,9 +85,9 @@ public static class CellBridgeEndpoints
         services.AddSingleton(provider);
         services.AddAuthorization();
         services.TryAddSingleton<ICellBridgeAuthorizationPolicy, StoredGrantAuthorizationPolicy>();
-        if (options.EnableOfficeCollaboration && provider.Documents is ICollaborationRepository rooms)
+        if (options.EnableOfficeCollaboration)
         {
-            services.AddSingleton(rooms);
+            services.AddSingleton((ICollaborationRepository)provider.Documents);
             services.AddOfficeCollaboration();
             services.AddSingleton(sp =>
             {

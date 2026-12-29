@@ -148,6 +148,36 @@ public sealed partial class OcsEndpointTests
         }
     }
 
+    [Fact]
+    public async Task Last_Word_writer_can_close_a_pending_room_only_with_its_checkpoint()
+    {
+        await using var fixture = await Fixture.StartAsync(originalWorkbook: MinimalDocx.Create(OriginalWordText),
+            documentPath: WordPath);
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        await using var native = await OpenWordWriterAsync(owner);
+        var ticket = await fixture.GetTicketAsync(owner);
+        var writer = await JoinWordAsync(ocs, ticket, native.ClientId.ToString("B"));
+        var (snapshot, blobs) = await GetRevisionAsync(ocs, ticket, writer, WordPoll());
+        var baseline = snapshot.GetProperty("NewRevisionId");
+        var parts = CreateWordStreams(EditWord(ReadWordDocument(PresentationParts(snapshot), blobs)));
+        await StageAsync(ocs, ticket, writer, parts);
+        var accepted = await AcceptUpdateAsync(ocs, ticket, writer, WordUpdate(baseline, parts));
+        var pending = AssertNextRevision(baseline, accepted);
+
+        var repository = fixture.Services.GetRequiredService<ICollaborationRepository>();
+        Assert.True(Guid.TryParse(native.ResourceId, out var resource));
+        var before = await repository.ReadCollaborationAsync(resource, after: null);
+        Assert.True(before.State!.Pending);
+        Assert.Equal(fixture.Workbook, await owner.GetByteArrayAsync(WordPath));
+        using var leave = SessionRequest(ticket, writer, "LEAVE_SESSION", "{}");
+        using var response = await ocs.SendAsync(leave);
+        var (saved, _) = await ReadReplyAsync(response);
+        Assert.True(JsonElement.DeepEquals(pending, SavedRevision(saved)));
+        Assert.Null((await repository.ReadCollaborationAsync(resource, after: null)).State);
+        AssertSavedWordPackage(fixture.Workbook, await owner.GetByteArrayAsync(WordPath));
+    }
+
     [Theory]
     [InlineData("force", false)]
     [InlineData("idle", false)]
@@ -251,11 +281,16 @@ public sealed partial class OcsEndpointTests
             JsonElement hostState;
             if (checkpoint == "leave")
             {
+                var beforeLeave = await repository.ReadCollaborationAsync(resource, after: null);
                 using var leave = SessionRequest(resumedTicket, resumed, "LEAVE_SESSION", "{}");
                 using var response = await resumedOcs.SendAsync(leave);
                 var (saved, savedBlobs) = await ReadReplyAsync(response);
                 Assert.Empty(savedBlobs);
                 hostState = Assert.Single(saved.GetProperty("LastKnownHostState").EnumerateArray());
+                var departure = await repository.ReadCollaborationAsync(resource, beforeLeave.State!.Cursor);
+                Assert.Equal(beforeLeave.State.Cursor.Version + 1, departure.State!.Cursor.Version);
+                Assert.False(departure.State.Pending);
+                Assert.Contains("m:" + resumed.ParticipantId, departure.Removed);
             }
             else
             {

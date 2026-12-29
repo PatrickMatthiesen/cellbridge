@@ -155,13 +155,17 @@ optimization. The server never executes client-supplied regular expressions.
 Excel negotiates `revStream`. The `main/` keys refer to workbook ZIP
 members. The `alt/` keys hold the live revision stream. CellBridge checks
 the uploaded bytes and ZIP attributes without interpreting worksheet
-operations. It reads optional `maxRev` and `savedRev` in
-`alt/xl/revisionEx/revIndex.xml` and `revIDLastSave` in the workbook
-pointer to recognize a partial checkpoint. Once it identifies unsaved
-revisions, it keeps them pending across package changes that lack a
-saved revision number. If a changed revision stream arrives before its
-index, the host keeps it pending until the index advances and the package
-save covers it. It does not reconstruct worksheets from `revStreamN.xml`.
+operations. For each changed `revStreamN.xml`, it reads the revision number
+on each top-level `xrr` element. It rejects a stream if it cannot identify
+the revisions. The highest revision in the streams or in the index's
+`maxRev` stays pending until Excel publishes a workbook that covers it.
+
+The `revIDLastSave` value in the workbook's `revisionPtr` identifies the
+saved revision. If the same update includes a lower `savedRev` in
+`alt/xl/revisionEx/revIndex.xml`, CellBridge uses the lower number. A
+partial checkpoint advances only the saved prefix. A new index alone or
+a package change without a workbook pointer leaves pending edits in the
+room. CellBridge does not reconstruct worksheets from revision streams.
 
 PowerPoint offers `ppt.wire-ooxml.2.0` and `ppt.wire-ooxml.1.0`. It
 uses bare package paths and can append a 16-byte merge hash to the ZIP

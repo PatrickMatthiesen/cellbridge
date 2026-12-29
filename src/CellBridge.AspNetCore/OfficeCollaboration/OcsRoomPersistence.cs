@@ -13,7 +13,7 @@ namespace CellBridge.AspNetCore;
 internal sealed partial class OcsRoom
 {
     private sealed record SessionData(string Id, string Format, string Path, DocumentAuthorizationBinding? Policy,
-        long Sequence, long HostSequence, long? LastRevision, bool UnindexedStream,
+        long Sequence, long HostSequence, long? LastRevision,
         DateTimeOffset? PendingSince, DateTimeOffset? LastWordEdit, string[]? RemovedWordParts);
     private sealed record ParticipantData(Guid Ticket, string ClientId, DateTimeOffset Expires,
         bool CanWrite, OcsClock[] Clocks, HostTransition? Transition, Renewal? Retry);
@@ -88,7 +88,7 @@ internal sealed partial class OcsRoom
         foreach (var key in history.Keys) Remove($"h:{key}");
         history.Clear();
         foreach (var (key, name) in partNames)
-            if (key[0] == 'a' || wireChanges.ContainsKey(name)) Remove(key);
+            if (key[0] == 'a' || key[0] == 'w' && wireChanges.ContainsKey(name)) Remove(key);
         partNames.Clear();
         ClearAlternates();
         foreach (var part in wireChanges.Values) part.Override?.Blob.Dispose();
@@ -97,12 +97,11 @@ internal sealed partial class OcsRoom
         removedWordParts.Clear();
         pendingSince = lastWordEdit = null;
         lastRevision = null;
-        unindexedStream = false;
         Sequence = HostSequence = 1;
     }
 
     private void RecordSession() => Record("room", new SessionData(Id, Format, path!, policy, Sequence, HostSequence,
-        lastRevision, unindexedStream, pendingSince, lastWordEdit,
+        lastRevision, pendingSince, lastWordEdit,
         removedWordParts.Count == 0 ? null : removedWordParts.ToArray()));
 
     private void RecordMember(string participant)
@@ -136,6 +135,14 @@ internal sealed partial class OcsRoom
         {
             partNames.Remove(key);
             Remove(key);
+            if (Presentation!.RemoveSlideAlias(name))
+            {
+                // A peer can receive the restored wire record without seeing its removal.
+                // Keep the alias removal under its own key so it survives that refresh.
+                var aliasKey = PartKey("p:", name);
+                partNames.Remove(aliasKey);
+                Remove(aliasKey);
+            }
             return;
         }
         partNames[key] = name;
@@ -166,7 +173,10 @@ internal sealed partial class OcsRoom
         // A remote deletion carries only the record key, even when the
         // removed slide has never changed since this manifest was opened.
         if (Presentation is not null)
+        {
             foreach (var name in Main.Keys) partNames[PartKey("w:", name)] = name;
+            foreach (var name in Presentation.AliasedSlides) partNames[PartKey("p:", name)] = name;
+        }
         foreach (var (name, part) in wireChanges)
         {
             if (!Main.ContainsKey(name) || Presentation is null) throw Corrupt();
@@ -177,7 +187,7 @@ internal sealed partial class OcsRoom
 
     internal CollaborationChange PrepareChange()
     {
-        if (IsEmpty) return new(Cursor, null, [], []);
+        if (IsEmpty) return new(Cursor, null, [], []) { RestoresPublishedContent = restoresPublishedContent };
         var cursor = new CollaborationCursor(Cursor?.Epoch ?? Guid.NewGuid(), checked((Cursor?.Version ?? 0) + 1));
         var state = new CollaborationState(cursor, Generation, ContentVersion, Pending ? null : deadlines.Max.Expires.UtcDateTime);
         return new(Cursor, state, writes.Values.ToArray(), removals.ToArray())
@@ -225,7 +235,6 @@ internal sealed partial class OcsRoom
                     Sequence = session.Sequence;
                     HostSequence = session.HostSequence;
                     lastRevision = session.LastRevision;
-                    unindexedStream = session.UnindexedStream;
                     pendingSince = session.PendingSince;
                     lastWordEdit = session.LastWordEdit;
                     removedWordParts.Clear();
@@ -334,6 +343,9 @@ internal sealed partial class OcsRoom
                     Presentation?.RestoreOverride(name, null);
                 }
                 else RemoveAlternate(name);
+                break;
+            case ['p', ':', ..]:
+                if (partNames.Remove(key, out var slide)) Presentation?.RemoveSlideAlias(slide);
                 break;
             case ['r', ':', ..]:
                 if (members.TryGetValue(key[2..], out var receiptOwner)) receiptOwner.Receipts.Clear();

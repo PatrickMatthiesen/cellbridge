@@ -107,6 +107,10 @@ public sealed partial class OcsEndpointTests
     [InlineData("unparseable")]
     [InlineData("removed")]
     [InlineData("unindexed-stream")]
+    [InlineData("both-streams-unindexed")]
+    [InlineData("index-ahead-of-workbook")]
+    [InlineData("index-without-workbook")]
+    [InlineData("index-behind-stream")]
     public async Task Partial_native_checkpoint_leaves_the_suffix_pending_until_a_second_native_checkpoint(string indexHint)
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
@@ -134,14 +138,19 @@ public sealed partial class OcsEndpointTests
         }
 
         var start = baseline.GetProperty("NewRevisionId");
-        var first = AssertNextRevision(start, await SendAsync(start, 1, CreateRevisionParts()));
-        var unindexed = indexHint == "unindexed-stream";
+        var firstEdit = CreateRevisionParts();
+        if (indexHint is "both-streams-unindexed" or "index-behind-stream")
+            firstEdit = firstEdit.Where(part => part.Key != RevisionIndexPart).ToArray();
+        var first = AssertNextRevision(start, await SendAsync(start, 1, firstEdit));
+        var unindexed = indexHint is "unindexed-stream" or "both-streams-unindexed";
         var suffix = AppendSecondEdit();
         if (unindexed) suffix = suffix.Where(part => part.Key != RevisionIndexPart).ToArray();
+        if (indexHint == "index-behind-stream") suffix[0] = CreateRevisionIndex(saved: false);
         var second = AssertNextRevision(first, await SendAsync(first, 2, suffix));
         // A checkpoint for the first edit may still carry the old index.
         var save = await SendAsync(second, 3,
-            [unindexed ? CreateRevisionIndex(saved: true) : CreateTwoEditRevisionIndex(saved: 1),
+            [unindexed || indexHint == "index-behind-stream" ? CreateRevisionIndex(saved: true) :
+                CreateTwoEditRevisionIndex(saved: indexHint == "index-ahead-of-workbook" ? 2 : 1),
                 CreateWorksheetPart(), CreateSavedWorkbookPart()]);
         var partial = AssertNextRevision(second, save);
         Assert.True(JsonElement.DeepEquals(first, SavedRevision(save)));
@@ -154,7 +163,12 @@ public sealed partial class OcsEndpointTests
             <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
               xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Updated title</dc:title></cp:coreProperties>
             """);
-        UpdatePart[] unrelated = indexHint == "unparseable" ? [core, CreatePart(RevisionIndexPart, "<revHdrs")] : [core];
+        UpdatePart[] unrelated = indexHint switch
+        {
+            "unparseable" => [core, CreatePart(RevisionIndexPart, "<revHdrs")],
+            "index-without-workbook" => [core, CreateTwoEditRevisionIndex(saved: 2)],
+            _ => [core],
+        };
         var updated = await SendAsync(partial, 4, unrelated, removeIndex: indexHint == "removed");
         var metadataRevision = AssertNextRevision(partial, updated);
         Assert.True(JsonElement.DeepEquals(first, SavedRevision(updated)));
@@ -175,7 +189,8 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(published, await owner.GetByteArrayAsync(WorkbookPath));
 
         var indexOnly = await SendAsync(metadataRevision, 5, [CreateTwoEditRevisionIndex(saved: 2)]);
-        var reported = AssertNextRevision(metadataRevision, indexOnly);
+        var reported = indexHint is "index-without-workbook" or "index-ahead-of-workbook"
+            ? metadataRevision : AssertNextRevision(metadataRevision, indexOnly);
         Assert.True(JsonElement.DeepEquals(first, SavedRevision(indexOnly)));
         Assert.Equal(published, await owner.GetByteArrayAsync(WorkbookPath));
 
@@ -185,6 +200,34 @@ public sealed partial class OcsEndpointTests
         var after = await owner.GetByteArrayAsync(WorkbookPath);
         Assert.Equal(ExcelCellValue.Number(42), Assert.Single(ExcelWorkbook.ReadRange(after, 1, "B2")).Value);
         Assert.Equal(ExcelCellValue.Boolean(true), Assert.Single(ExcelWorkbook.ReadRange(after, 1, "C3")).Value);
+    }
+
+    [Fact]
+    public async Task Reject_ambiguous_revision_stream_without_advancing_the_pending_edit()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        await using var excel = await OpenExcelWriterAsync(owner);
+        var ticket = await fixture.GetTicketAsync(owner);
+        var writer = await JoinAsync(ocs, ticket, excel.ClientId.ToString("B"));
+        var (snapshot, _) = await GetRevisionAsync(ocs, ticket, writer);
+        var baseline = snapshot.GetProperty("NewRevisionId");
+        var parts = CreateRevisionParts();
+        var prefix = Guid.NewGuid();
+        await StageAsync(ocs, ticket, writer, parts);
+        var accepted = await AcceptUpdateAsync(ocs, ticket, writer,
+            UpdateControl(baseline, writer.ClientId, prefix, 1, "edit", parts));
+        var pending = AssertNextRevision(baseline, accepted);
+        var unknown = CreatePart(RevisionStreamPart, $"""
+            <revStream xmlns="{RevisionNamespace}"><xrr rev="2"/><xrr/></revStream>
+            """);
+        var edit = UpdateControl(pending, writer.ClientId, prefix, 2, "unknown", [unknown]);
+        using var request = SessionRequestWithBlobs(ticket, writer, "UPDATE", edit, [unknown]);
+        await AssertRejectedAsync(ocs, request, HttpStatusCode.NotImplemented);
+        var (overlay, blobs) = await GetRevisionAsync(ocs, ticket, writer, PollControl(baseline));
+        AssertOverlay(pending, overlay, parts);
+        AssertBlobs(blobs, parts);
     }
 
     private static UpdatePart[] CreateTwoEditCheckpoint() =>

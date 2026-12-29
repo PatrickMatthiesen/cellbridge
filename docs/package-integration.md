@@ -543,8 +543,9 @@ A participant whose only proof has expired must join again.
 The endpoint has a separate request admission pool that uses the configured
 protocol request limits. There is no dedicated per-room user count cap. A room
 keeps up to 64 changes and 4,096 changed names. A client with a base older than
-the retained history receives a full dictionary. Control JSON is limited to
-64 KiB on requests and 4 MiB on responses. The upload and room staging limits
+the retained history receives a full dictionary. `MaxRequestBytes` limits
+incoming requests. A framed response can be up to 128 MiB. Control JSON is
+limited to 64 KiB on requests and 4 MiB on responses. The upload and room staging limits
 are 1,024 blobs and 16 MiB each. Retained alternate parts are limited to 16 MiB of
 pooled storage and 64 MiB expanded. PowerPoint relationship and content type
 XML is limited to 1 MiB per part. Word stream updates are limited to 1 MiB per

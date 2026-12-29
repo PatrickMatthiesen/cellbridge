@@ -24,7 +24,6 @@ internal sealed partial class OcsRoom
     internal int AlternateBytes { get; private set; }
     internal long ExpandedBytes { get; private set; }
     private long? lastRevision;
-    private bool unindexedStream;
     internal bool Pending => Sequence > HostSequence;
     internal long HostSequence { get; private set; }
     internal OcsRevision Revision => new(Sequence, Id);
@@ -151,42 +150,52 @@ internal sealed partial class OcsRoom
         ExpandedBytes = 0;
     }
 
-    // Excel supplies a checkpoint as changed main/ entries. The optional index only
-    // identifies the prefix covered by that save. Never interpret the operations.
+    private void MarkPublishedSequence(bool wasPending, long? pointer, long? savedIndex)
+    {
+        if (Format != OcsFormats.Excel || (!wasPending && lastRevision is null))
+        {
+            HostSequence = Sequence;
+            return;
+        }
+
+        // An alternate index can travel with unrelated package metadata.
+        // Only the workbook pointer establishes which edits reached the file.
+        if (pointer is not { } saved) return;
+        if (savedIndex is { } index) saved = Math.Min(saved, index);
+        if (lastRevision is null || lastRevision <= saved)
+        {
+            HostSequence = Sequence;
+            return;
+        }
+
+        foreach (var delta in history.Values)
+        {
+            if (delta.Sequence <= HostSequence) continue;
+            if (delta.LastRevision is null || delta.LastRevision > saved) break;
+            HostSequence = delta.Sequence;
+        }
+    }
+
     internal void Apply(string participant, OcsUpdate update, Dictionary<string, OcsStoredPart?> alternate,
-        OcsRevisionMetadata? index, long? pointer, uint? publishedVersion, string[] changedKeys,
+        OcsRevisionMetadata? revisions, long? pointer, uint? publishedVersion, string[] changedKeys,
         DateTimeOffset? wordEdit = null)
     {
         if (changedKeys.Length != 0)
         {
             bool wasPending = Pending;
+            if (!wasPending) lastRevision = null;
             Sequence++;
             if (wordEdit is { } now)
             {
                 pendingSince ??= now;
                 lastWordEdit = now;
             }
-            // A stream can arrive ahead of its index. An older checkpoint
-            // covers at most the sequence before that stream arrived.
-            if (index is { } hint && (!wasPending || lastRevision is null || hint.Last > lastRevision))
-            {
+            if (revisions is { } hint && (lastRevision is null || hint.Last > lastRevision))
                 lastRevision = hint.Last;
-                unindexedStream = false;
-            }
-            else if (index is null && Format == OcsFormats.Excel && alternate.Any(part =>
-                part.Value is not null && part.Key.StartsWith(OcsRevisionMetadata.StreamPrefix, StringComparison.Ordinal)))
-                unindexedStream = true;
             if (publishedVersion.HasValue || Presentation is not null)
             {
                 ContentVersion = publishedVersion ?? ContentVersion;
-                long? saved = index?.Saved ?? pointer;
-                bool needsCoverage = wasPending || index.HasValue;
-                if (!unindexedStream && (!needsCoverage || lastRevision is null || saved >= lastRevision))
-                    HostSequence = Sequence;
-                else if (saved.HasValue)
-                    foreach (var delta in history.Values)
-                        if (delta.LastRevision <= saved && delta.Sequence > HostSequence)
-                            HostSequence = delta.Sequence;
+                MarkPublishedSequence(wasPending, pointer, revisions?.Saved);
 
                 foreach (var change in update.Changes)
                 {
@@ -217,7 +226,7 @@ internal sealed partial class OcsRoom
                 }
                 RecordAlternate(key, Alternate.GetValueOrDefault(key));
             }
-            var next = new Delta(Sequence, changedKeys, unindexedStream ? null : lastRevision);
+            var next = new Delta(Sequence, changedKeys, lastRevision);
             history.Add(Sequence, next);
             Record($"h:{Sequence}", next);
             while (history.Count > MaxHistory || history.Values.Sum(d => d.ChangedKeys.Length) > MaxHistoryKeys)

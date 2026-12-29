@@ -141,15 +141,19 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
         Assert.True(JsonElement.DeepEquals(accepted, Revision(replay.Control)));
         Assert.Equal(pendingRoom, await RoomStateAsync(restarted.Services, head));
 
-        var checkpointPart = proposals[winner].WorkbookPart;
-        var checkpoint = await SendAsync(recovery, members[winner], "UPDATE", Update(accepted, checkpointPart), checkpointPart);
+        var revisionIndex = Part.Stored("alt/xl/revisionEx/revIndex.xml", "R+ClBX0XGQx9gfKo6ok7dw==",
+            """<revHdrs xmlns="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" minRev="1" maxRev="1" savedRev="1"/>""");
+        var workbookPart = Part.Stored("main/xl/workbook.xml", "BISK8J2ZDc4ptjfmJz290w==",
+            """<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xr:revisionPtr xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" revIDLastSave="1"/><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>""");
+        Part[] checkpointParts = [proposals[winner].WorksheetPart, revisionIndex, workbookPart];
+        var checkpoint = await SendAsync(recovery, members[winner], "UPDATE", Update(accepted, checkpointParts), checkpointParts);
         Assert.True(ChangeAccepted(checkpoint.Control));
         var saved = AssertNextRevision(accepted, checkpoint.Control);
         var checkpointState = Assert.Single(checkpoint.Control.GetProperty("LastKnownHostState").EnumerateArray());
         Assert.True(JsonElement.DeepEquals(saved, checkpointState.GetProperty("OCSRevisionId")));
 
         var peerCheckpoint = await SendAsync(peer, members[1 - winner], "GET_REVISION", Poll(accepted));
-        AssertOverlay(peerCheckpoint, saved, checkpointPart);
+        AssertOverlay(peerCheckpoint, saved, checkpointParts);
         Assert.True(JsonElement.DeepEquals(saved, SavedRevision(peerCheckpoint.Control)));
         var published = await RoomStateAsync(restartedPeer.Services, head);
         Assert.False(published.Pending);
@@ -294,18 +298,18 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
 
     private static string Poll(JsonElement revision) => JsonSerializer.Serialize(new { BaseRevisionId = new[] { revision } });
 
-    private static string Update(JsonElement revision, Part part) => JsonSerializer.Serialize(new
+    private static string Update(JsonElement revision, params Part[] parts) => JsonSerializer.Serialize(new
     {
         RequestId = Guid.NewGuid().ToString("N"),
         BaseRevisionId = new[] { revision },
         UpdateDictionaryFormat = 1,
         UpdateDictionary = new
         {
-            Items = new[] { new
+            Items = parts.Select(part => new
             {
                 part.Key,
                 Value = new[] { new { part.BlobReference, BlobSize = part.Payload.Length, part.Attributes } },
-            } },
+            }),
         },
     });
 
@@ -322,24 +326,28 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
         return next;
     }
 
-    private static void AssertOverlay(Reply overlay, JsonElement expected, Part part)
+    private static void AssertOverlay(Reply overlay, JsonElement expected, params Part[] parts)
     {
         Assert.True(JsonElement.DeepEquals(expected, Revision(overlay.Control)));
         Assert.Equal(1, overlay.Control.GetProperty("RevisionContentFormat").GetInt32());
-        var item = Assert.Single(overlay.Control.GetProperty("RevisionContent").GetProperty("Items").EnumerateArray());
-        Assert.Equal(part.Key, item.GetProperty("Key").GetString());
-        var value = Assert.Single(item.GetProperty("Value").EnumerateArray());
-        Assert.Equal(part.BlobReference, value.GetProperty("BlobReference").GetString());
-        var blob = Assert.Single(overlay.Blobs);
-        Assert.Equal(part.BlobReference, blob.Key);
-        Assert.Equal(part.Payload, blob.Value);
+        var items = overlay.Control.GetProperty("RevisionContent").GetProperty("Items");
+        Assert.Equal(parts.Length, items.GetArrayLength());
+        Assert.Equal(parts.Length, overlay.Blobs.Count);
+        foreach (var part in parts)
+        {
+            var item = Assert.Single(items.EnumerateArray(), entry => entry.GetProperty("Key").GetString() == part.Key);
+            var value = Assert.Single(item.GetProperty("Value").EnumerateArray());
+            Assert.Equal(part.BlobReference, value.GetProperty("BlobReference").GetString());
+            Assert.True(overlay.Blobs.TryGetValue(part.BlobReference, out var payload));
+            Assert.Equal(part.Payload, payload);
+        }
     }
 
-    private static async Task<Reply> SendAsync(HttpClient client, Member member, string operation, string control, Part? part = null)
+    private static async Task<Reply> SendAsync(HttpClient client, Member member, string operation, string control, params Part[] parts)
     {
         using var bytes = new MemoryStream();
         WriteFrame(bytes, JsonFrame, [], Encoding.UTF8.GetBytes(control));
-        if (part is not null)
+        foreach (var part in parts)
             WriteFrame(bytes, BlobFrame, Encoding.UTF8.GetBytes($$"""{"BlobId":"{{part.BlobReference}}"}"""), part.Payload);
         WriteFrame(bytes, TerminatorFrame, [], []);
         using var request = new HttpRequestMessage(HttpMethod.Post, member.Ticket.Endpoint) { Content = new ByteArrayContent(bytes.ToArray()) };
@@ -419,7 +427,7 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
         public Part RevisionPart => Part.Stored("alt/xl/revisionEx/revStream1.xml", RevisionBlobId,
             $$"""<revStream xmlns="http://schemas.microsoft.com/office/spreadsheetml/2014/revision"><xrr rev="1" uid="{11111111-1111-1111-1111-111111111111}" sh="{00000000-0000-0000-0000-000000000000}" genVer="47" genBld="16.0.0.0" author="Example" time="2026-01-02T03:04:05"><c r="B2"><c><v>{{Value}}</v></c></c></xrr></revStream>""");
 
-        public Part WorkbookPart => Part.Stored("main/xl/worksheets/sheet1.xml", WorkbookBlobId,
+        public Part WorksheetPart => Part.Stored("main/xl/worksheets/sheet1.xml", WorkbookBlobId,
             $"""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2"><c r="B2"><v>{Value}</v></c></row></sheetData></worksheet>""");
     }
 

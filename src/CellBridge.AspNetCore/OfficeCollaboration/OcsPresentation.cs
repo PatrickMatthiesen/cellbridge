@@ -9,7 +9,9 @@ namespace CellBridge.AspNetCore;
 internal sealed class OcsPresentation(IReadOnlyDictionary<string, string> hostToWire, OcsBlobBudget budget) : IDisposable
 {
     internal const string Manifest = "[Content_Types].xml";
+    private const string SlidesDirectory = "ppt/slides/";
     private static readonly (string Id, OcsBlobSource Blob) Accepted = CreateAcceptedResponse();
+    private readonly HashSet<string> shadowedNames = new(hostToWire.Keys, StringComparer.Ordinal);
     private readonly Dictionary<string, string> wireToHost =
         hostToWire.ToDictionary(pair => pair.Value, pair => pair.Key, StringComparer.Ordinal);
     private readonly Dictionary<string, OcsStoredPart> overrides = new(StringComparer.Ordinal);
@@ -105,10 +107,26 @@ internal sealed class OcsPresentation(IReadOnlyDictionary<string, string> hostTo
 
     internal string HostName(string key)
     {
-        if (hostToWire.ContainsKey(key))
+        if (shadowedNames.Contains(key))
             throw new InvalidDataException("A PowerPoint update used a shadowed package name.");
         return wireToHost.GetValueOrDefault(key, key);
     }
+
+    internal IEnumerable<string> AliasedSlides => wireToHost.Keys.Where(IsSlide);
+
+    internal bool RemoveSlideAlias(string key)
+    {
+        if (!IsSlide(key) || !wireToHost.Remove(key, out var host)) return false;
+        shadowedNames.Remove(host);
+        // The relationship alias follows its slide, even if the package has no .rels yet.
+        wireToHost.Remove(SlideRelationships(key));
+        shadowedNames.Remove(SlideRelationships(host));
+        return true;
+    }
+
+    private static bool IsSlide(string key) => key.StartsWith(SlidesDirectory + "slide", StringComparison.Ordinal);
+
+    private static string SlideRelationships(string slide) => SlidesDirectory + "_rels/" + slide[SlidesDirectory.Length..] + ".rels";
 
     public void Dispose()
     {

@@ -198,8 +198,10 @@ public sealed partial class OcsEndpointTests
         Assert.True(JsonElement.DeepEquals(PresentationParts(overlay)[WireSlide], PresentationParts(snapshot)[WireSlide]));
     }
 
-    [Fact]
-    public async Task PowerPoint_peers_reuse_slide_relationships_and_drop_removed_parts()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PowerPoint_peers_reuse_slide_relationships_and_restore_a_deleted_slide(bool restoreOnColdHost)
     {
         await using var fixture = await Fixture.StartAsync(enabled: true, originalWorkbook: CreateOcsPresentation(),
             documentPath: PresentationPath);
@@ -252,10 +254,18 @@ public sealed partial class OcsEndpointTests
         AssertBlobs(payloads, changes);
 
         await using var reloaded = await Fixture.StartAsync(shared: fixture);
-        using var cold = reloaded.Client();
+        using var skipsDeletion = reloaded.Client();
         var (warm, warmBlobs) = await GetRevisionAsync(other, ticket, writer, PresentationPoll());
         AssertFullRevision(next, warm, warmBlobs,
-            await GetRevisionAsync(cold, ticket, writer, PresentationPoll()));
+            await GetRevisionAsync(skipsDeletion, ticket, writer, PresentationPoll()));
+        var beforeDelete = PresentationParts(warm);
+        UpdatePart[] undo = new[] { main, links, WireSlide, firstLinks }.Select(key =>
+        {
+            var value = beforeDelete[key];
+            var reference = value.GetProperty("BlobReference").GetString()!;
+            return new UpdatePart(key, reference, value.GetProperty("Attributes").GetString()!,
+                Assert.Single(warmBlobs, blob => blob.Reference == reference).Payload.ToArray());
+        }).ToArray();
 
         using var download = new MemoryStream(await owner.GetByteArrayAsync(PresentationPath));
         using var package = PresentationDocument.Open(download, false);
@@ -277,10 +287,10 @@ public sealed partial class OcsEndpointTests
         await StageAsync(ocs, ticket, writer, remaining);
         var deleted = await AcceptUpdateAsync(ocs, ticket, writer, removal.ToJsonString());
         var (current, currentBlobs) = await GetRevisionAsync(other, ticket, writer, PresentationPoll());
-        var final = AssertNextRevision(next, deleted);
+        var deletedRevision = AssertNextRevision(next, deleted);
         await using var afterDelete = await Fixture.StartAsync(shared: fixture);
         using var fresh = afterDelete.Client();
-        AssertFullRevision(final, current, currentBlobs,
+        AssertFullRevision(deletedRevision, current, currentBlobs,
             await GetRevisionAsync(fresh, ticket, writer, PresentationPoll()));
         var resultParts = PresentationParts(current);
         Assert.DoesNotContain(WireSlide, resultParts.Keys);
@@ -288,6 +298,31 @@ public sealed partial class OcsEndpointTests
         AssertPresentationTarget(resultParts, currentBlobs, links, "slide", second["ppt/".Length..]);
         Assert.Equal(UpdatedTitle, Assert.Single(ReadPresentationBlob(resultParts[second], currentBlobs)
             .Descendants(DrawingXml + "t")).Value);
+
+        var restoring = restoreOnColdHost ? fresh : other;
+        await StageAsync(restoring, ticket, writer, undo);
+        var restored = await AcceptUpdateAsync(restoring, ticket, writer,
+            PresentationUpdate(deletedRevision, undo, "undo-slide-deletion"));
+        var restoredRevision = AssertNextRevision(deletedRevision, restored);
+        var (restoredSnapshot, restoredBlobs) = await GetRevisionAsync(restoring, ticket, writer, PresentationPoll());
+        Assert.True(JsonElement.DeepEquals(restoredRevision, restoredSnapshot.GetProperty("NewRevisionId")));
+        foreach (var host in new[] { ocs, other, fresh, skipsDeletion }.Where(host => host != restoring))
+            AssertFullRevision(restoredRevision, restoredSnapshot, restoredBlobs,
+                await GetRevisionAsync(host, ticket, writer, PresentationPoll()));
+        var restoredParts = PresentationParts(restoredSnapshot);
+        Assert.Equal(InitialTitle, Assert.Single(ReadPresentationBlob(restoredParts[WireSlide], restoredBlobs)
+            .Descendants(DrawingXml + "t")).Value);
+        AssertPresentationTarget(restoredParts, restoredBlobs, firstLinks, "slideLayout", "../" + WireLayout["ppt/".Length..]);
+        foreach (var part in undo)
+            Assert.Equal(part.Payload, Assert.Single(restoredBlobs, blob => blob.Reference == part.BlobReference).Payload.ToArray());
+
+        using var restoredDownload = new MemoryStream(await owner.GetByteArrayAsync(PresentationPath));
+        using var restoredPackage = PresentationDocument.Open(restoredDownload, false);
+        var restoredSlides = restoredPackage.PresentationPart!.SlideParts.ToArray();
+        Assert.Equal(2, restoredSlides.Length);
+        var originalSlide = Assert.Single(restoredSlides, part => part.Uri.OriginalString == "/" + WireSlide);
+        Assert.Equal(InitialTitle, Assert.Single(originalSlide.Slide!.Descendants<A.Text>()).Text);
+        Assert.NotNull(originalSlide.SlideLayoutPart?.SlideMasterPart?.ThemePart);
     }
 
     [Theory]

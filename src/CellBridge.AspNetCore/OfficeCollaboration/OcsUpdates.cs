@@ -117,11 +117,8 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
                 validationBytes += attr.UncompressedBytes;
                 if (validationBytes > OcsBlobBudget.MaxExpandedBytes) return new(413);
                 var part = new OcsStoredPart(value, blob, attr.UncompressedBytes);
-                if (word is null)
-                {
-                    var hint = OcsRevisionMetadata.ValidateAlternate(key, attr, blob, ct);
-                    if (key == OcsRevisionMetadata.IndexPath) metadata = hint;
-                }
+                if (word is null && OcsRevisionMetadata.ValidateAlternate(key, attr, blob, ct) is { } hint)
+                    metadata = new(Math.Max(metadata?.Last ?? 0, hint.Last), hint.Saved ?? metadata?.Saved);
                 alternate.Add(key, part);
             }
         }
@@ -218,12 +215,14 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
         var writer = room.CanWrite(participant);
         var index = admission.Control.Partitions.FirstOrDefault(p => p.Kind == 0)?.Knowledge;
         if (index is null) return new(409);
+        // Include the departure in the Word checkpoint's room change. A failed
+        // publication discards this provisional state along with the save.
+        room.Leave(participant);
         if (writer && room.Pending && room.Word is not null)
         {
             index = await SaveWordAsync(room, admission, ticket, client, index.Value, ct);
             if (index is null) return new(409);
         }
-        room.Leave(participant);
         if (writer && room.Pending && room.Count == 0) return new(409) { ParticipantLeft = true };
         return new(200, new { LastKnownHostState = new[] { room.HostState(index.Value) } });
     }

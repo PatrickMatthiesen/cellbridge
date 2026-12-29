@@ -6,7 +6,7 @@ public sealed class CellBridgeOptions
     /// <remarks>Requires stored grants or an immutable versioned policy, without an ordinary async provider or legacy access evaluator.</remarks>
     public bool EnableOfficeRealTime { get; set; } = true;
 
-    /// <summary>Allows Office clients to join a shared editing session over HTTPS. Enabled by default.</summary>
+    /// <summary>Allows Office clients to join a shared editing session over HTTPS. Enabled by default for repositories that implement ICollaborationRepository.</summary>
     public bool EnableOfficeCollaboration { get; set; } = true;
 
     /// <summary>Discover notebooks by their readable Open Notebook.onetoc2 and accept an initial
