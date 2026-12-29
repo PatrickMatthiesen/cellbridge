@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Xml;
 using CellBridge.FssHttpB;
+using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
@@ -27,6 +28,8 @@ internal static class OfficePackageValidation
     private const uint LocalHeaderSignature = 0x04034b50;
     private const uint DataDescriptorSignature = 0x08074b50;
     private const int MaxZipEntries = 100_000;
+    internal const int MaxCollaborationEntries = 4094;
+    internal const int MaxCollaborationPartName = 512;
     private const int StandardMetadataCacheSize = 512;
     private const string FormatMismatch = "The proposed package does not match the document's file type.";
 
@@ -51,10 +54,12 @@ internal static class OfficePackageValidation
         string documentUrl,
         long maxExpandedBytes,
         ValidatedZipIndex? parentIndex,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool collectCollaborationIds = false,
+        DocumentPackage? parentPackage = null)
     {
         var result = await ValidateCoreAsync(content, content.ChunkMap, DocumentExtension(documentUrl), maxExpandedBytes,
-            parentIndex, cancellationToken);
+            parentIndex, cancellationToken, collectCollaborationIds, parentPackage);
         return result.ToIndex(content.ChunkMap);
     }
 
@@ -70,10 +75,11 @@ internal static class OfficePackageValidation
         Stream content,
         string documentUrl,
         long maxExpandedBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool collectCollaborationIds = false)
     {
         return await ValidateCoreAsync(content, chunkMap: null, DocumentExtension(documentUrl), maxExpandedBytes,
-            parentIndex: null, cancellationToken);
+            parentIndex: null, cancellationToken, collectCollaborationIds);
     }
 
     private static string DocumentExtension(string documentUrl) => Path.GetExtension(documentUrl);
@@ -81,12 +87,14 @@ internal static class OfficePackageValidation
     // Whole-file uploads are validated before the FSSHTTPD graph is built.
     // Bind new records to their final leaf slices only after resolving the graph.
     internal sealed class ValidatedDocumentResult(long totalExpandedBytes, List<ValidatedZipEntry> entries,
-        IReadOnlyList<int> chunkBoundaries, ValidatedMacroPackage? macroPackage, string? macroRelationshipScope)
+        IReadOnlyList<int> chunkBoundaries, ValidatedMacroPackage? macroPackage, string? macroRelationshipScope,
+        bool collectsCollaborationIds)
     {
         internal IReadOnlyList<int> ChunkBoundaries => chunkBoundaries;
         internal ValidatedMacroPackage? MacroPackage => macroPackage;
         internal IReadOnlyList<ValidatedZipEntry> Entries => entries;
         internal string? MacroRelationshipScope => macroRelationshipScope;
+        internal bool CollectsCollaborationIds => collectsCollaborationIds;
 
         internal ValidatedZipIndex ToIndex(FileChunkMap chunkMap)
         {
@@ -122,11 +130,14 @@ internal static class OfficePackageValidation
         string? requiredExtension,
         long maxExpandedBytes,
         ValidatedZipIndex? parentIndex,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool collectCollaborationIds = false,
+        DocumentPackage? parentPackage = null)
     {
         try
         {
-            return await InspectAsync(content, chunkMap, requiredExtension, maxExpandedBytes, parentIndex, cancellationToken);
+            return await InspectAsync(content, chunkMap, requiredExtension, maxExpandedBytes, parentIndex, cancellationToken,
+                collectCollaborationIds, parentPackage);
         }
         catch (Exception error) when (error is OverflowException or DecoderFallbackException)
         {
@@ -135,7 +146,8 @@ internal static class OfficePackageValidation
     }
 
     private static async ValueTask<ValidatedDocumentResult> InspectAsync(Stream content, FileChunkMap? chunkMap,
-        string? requiredExtension, long maxExpandedBytes, ValidatedZipIndex? parentIndex, CancellationToken cancellationToken)
+        string? requiredExtension, long maxExpandedBytes, ValidatedZipIndex? parentIndex, CancellationToken cancellationToken,
+        bool collectCollaborationIds, DocumentPackage? parentPackage)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!content.CanSeek)
@@ -176,6 +188,10 @@ internal static class OfficePackageValidation
         var parent = parentIndex?.Entries.ToDictionary(e => e.FullName, StringComparer.Ordinal);
         long totalExpanded = 0;
         var validated = new List<ValidatedZipEntry>(byLocal.Length);
+        collectCollaborationIds = collectCollaborationIds && (requiredFormat?.Extension is ".xlsx" or ".pptx" or ".docx") &&
+            byLocal.Length <= MaxCollaborationEntries && byLocal.All(e => e.FullName.Length <= MaxCollaborationPartName);
+        bool reuseCollaborationIds = collectCollaborationIds && parentPackage is not null &&
+            parentIndex?.HasVerifiedCollaborationIds(parentPackage) == true;
         var localHeaderFixed = new byte[30];
         var crc = new Crc32();
         var copyBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
@@ -203,8 +219,12 @@ internal static class OfficePackageValidation
                     chunkMap.MatchesCoveringSlices(entry.LocalHeaderOffset, previous.LocalRecordLength, previous.LocalRecordSlices))
                 {
                     totalExpanded += previous.UncompressedBytes;
-                    validated.Add(entry.LocalHeaderOffset == previous.LocalHeaderOffset ? previous :
-                        previous with { LocalHeaderOffset = entry.LocalHeaderOffset });
+                    validated.Add(entry.LocalHeaderOffset == previous.LocalHeaderOffset &&
+                        (reuseCollaborationIds || previous.CollaborationBlobId is null) ? previous : previous with
+                        {
+                            LocalHeaderOffset = entry.LocalHeaderOffset,
+                            CollaborationBlobId = reuseCollaborationIds ? previous.CollaborationBlobId : null,
+                        });
                     continue;
                 }
 
@@ -253,8 +273,10 @@ internal static class OfficePackageValidation
                 }
                 int localRecordLength = checked((int)(localHeaderLength + entry.CompressedSize + descriptorLength));
 
+                var collaborationHash = collectCollaborationIds ? new OcsBlobHash() : null;
                 var (uncompressedBytes, sha256, imageInfo) = await InflateAndVerifyEntryAsync(
-                    content, payloadOffset, entry, maxExpandedBytes, totalExpanded, copyBuffer, crc, cancellationToken);
+                    content, payloadOffset, entry, maxExpandedBytes, totalExpanded, copyBuffer, crc,
+                    collaborationHash, cancellationToken);
                 totalExpanded = checked(totalExpanded + uncompressedBytes);
 
                 validated.Add(new ValidatedZipEntry(
@@ -268,7 +290,7 @@ internal static class OfficePackageValidation
                     entry.LocalHeaderOffset,
                     localHeaderLength,
                     localRecordLength,
-                    LocalRecordSlices: default) { Image = imageInfo });
+                    LocalRecordSlices: default) { Image = imageInfo, CollaborationBlobId = collaborationHash?.Finish() });
             }
         }
         finally
@@ -279,7 +301,7 @@ internal static class OfficePackageValidation
         var (macroPackage, macroScope) = await ValidateOfficeMetadataAsync(content, validated, requiredFormat,
             parent, parentIndex?.MacroRelationshipScopeSha256, maxExpandedBytes, cancellationToken);
         return new ValidatedDocumentResult(totalExpanded, validated,
-            boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage, macroScope);
+            boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage, macroScope, collectCollaborationIds);
     }
 
     internal static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(
@@ -525,9 +547,10 @@ internal static class OfficePackageValidation
 
     private static async ValueTask<(long UncompressedBytes, string Sha256, ValidatedImageInfo? Image)> InflateAndVerifyEntryAsync(
         Stream content, long payloadOffset, CdEntry entry, long maxExpandedBytes, long alreadyExpanded,
-        byte[] buffer, Crc32 crc, CancellationToken ct)
+        byte[] buffer, Crc32 crc, OcsBlobHash? collaborationHash, CancellationToken ct)
     {
-        using var subStream = new BoundedSubStream(content, payloadOffset, entry.CompressedSize, requireDeflateEnd: entry.CompressionMethod == 8);
+        using var subStream = new BoundedSubStream(content, payloadOffset, entry.CompressedSize,
+            requireDeflateEnd: entry.CompressionMethod == 8, collaborationHash: collaborationHash);
         using Stream reader = entry.CompressionMethod == 8
             ? new DeflateStream(subStream, CompressionMode.Decompress, leaveOpen: true)
             : subStream;
@@ -560,6 +583,7 @@ internal static class OfficePackageValidation
 
             // DeflateStream returns unused input to a seekable source. Desktop
             // Office pads some compressed document properties with zero bytes.
+            subStream.SkipHashedPadding();
             while (subStream.Position < subStream.Length)
             {
                 int read = await subStream.ReadAsync(buffer.AsMemory(), ct);
@@ -802,9 +826,12 @@ internal static class OfficePackageValidation
         }
     }
 
-    internal sealed class BoundedSubStream(Stream source, long start, long length, bool requireDeflateEnd = false) : Stream
+    internal sealed class BoundedSubStream(Stream source, long start, long length, bool requireDeflateEnd = false,
+        OcsBlobHash? collaborationHash = null) : Stream
     {
         private long _position;
+        private long _hashedLength;
+        private long _lastNonZeroEnd;
         public override bool CanRead => true;
         public override bool CanSeek => true;
         public override bool CanWrite => false;
@@ -839,6 +866,27 @@ internal static class OfficePackageValidation
             return (int)Math.Min(requested, remaining);
         }
 
+        internal void SkipHashedPadding()
+        {
+            if (_position >= _hashedLength) return;
+            // The inflater rewound into bytes already read. Validate that
+            // portion of the padding from the observed bytes before advancing.
+            if (_lastNonZeroEnd > _position)
+                throw new InvalidDataException("Invalid padding after a compressed ZIP entry.");
+            _position = _hashedLength;
+        }
+
+        private void HashRead(ReadOnlySpan<byte> bytes, OcsBlobHash hash)
+        {
+            if (_position <= _hashedLength) return;
+            var unread = bytes[^(int)(_position - _hashedLength)..];
+            hash.Append(unread);
+            int lastNonZero = unread.LastIndexOfAnyExcept((byte)0);
+            if (lastNonZero >= 0)
+                _lastNonZeroEnd = _hashedLength + lastNonZero + 1;
+            _hashedLength = _position;
+        }
+
         public override int Read(byte[] buffer, int offset, int count)
         {
             ValidateBufferArguments(buffer, offset, count);
@@ -847,6 +895,8 @@ internal static class OfficePackageValidation
             source.Position = start + _position;
             int read = source.Read(buffer, offset, toRead);
             _position += read;
+            if (collaborationHash is not null)
+                HashRead(buffer.AsSpan(offset, read), collaborationHash);
             return read;
         }
 
@@ -861,6 +911,8 @@ internal static class OfficePackageValidation
             source.Position = start + _position;
             int read = await source.ReadAsync(buffer[..toRead], cancellationToken);
             _position += read;
+            if (collaborationHash is not null)
+                HashRead(buffer.Span[..read], collaborationHash);
             return read;
         }
     }

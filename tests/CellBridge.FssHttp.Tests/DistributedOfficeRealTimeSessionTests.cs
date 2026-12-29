@@ -373,10 +373,12 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
     private sealed class AllowAllAuthorizer : IOfficeRealTimeAuthorizer
     {
         internal Func<IReadOnlyList<OfficeRealTimeTicketCheck>, Task<bool[]>>? Batch { get; init; }
+        internal Func<OfficeRealTimeTicket, DocumentAccess, bool>? Check { get; init; }
         public ValueTask<bool> AuthorizeAsync(OfficeRealTimeTicket ticket, DocumentAccess access,
-            bool requireOwnedClient, CancellationToken cancellationToken) => ValueTask.FromResult(true);
+            bool requireOwnedClient, CancellationToken cancellationToken) => ValueTask.FromResult(Check?.Invoke(ticket, access) ?? true);
         public ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
-            CancellationToken cancellationToken) => Batch is { } batch ? new(batch(checks)) : ValueTask.FromResult(checks.Select(_ => true).ToArray());
+            CancellationToken cancellationToken) => Batch is { } batch ? new(batch(checks)) :
+                ValueTask.FromResult(checks.Select(check => Check?.Invoke(check.Ticket, check.RequiredAccess) ?? true).ToArray());
     }
 
     private sealed class FakeBackplane : IOfficeRealTimeBackplane, IOfficeRealTimeBackplaneWakeSource
@@ -446,6 +448,17 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
             return Task.FromResult(new OfficeRealTimeBackplaneMembersResult(
                 OfficeRealTimeBackplaneStatus.Ok, Epoch, _members.Values.Where(x => x.Room == room).ToArray(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
         }
+
+        public async Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,
+            IReadOnlyList<string> connectionIds, CancellationToken cancellationToken)
+        {
+            var observed = await ObserveMembersAsync(room, cancellationToken);
+            return observed with { Members = observed.Members.Where(member => connectionIds.Contains(member.ConnectionId)).ToArray() };
+        }
+
+        public Task<OfficeRealTimeBackplaneMembersResult> ReapExpiredAsync(OfficeRealTimeRoomKey room,
+            CancellationToken cancellationToken) => Task.FromResult(new OfficeRealTimeBackplaneMembersResult(
+                OfficeRealTimeBackplaneStatus.Ok, Epoch, [], DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
 
         public Task<OfficeRealTimeBackplaneMutationResult> MutateAsync(OfficeRealTimeBackplaneMember member,
             string epoch, string eventId, string kind, string clientKey, string method, string payloadJson,

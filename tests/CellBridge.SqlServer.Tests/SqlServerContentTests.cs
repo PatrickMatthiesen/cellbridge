@@ -95,7 +95,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task VersionOneWithoutNormalizedStorageRejectsSetupAndHealthBeforeWrites()
+    public async Task MissingNormalizedTableRejectsSetupAndHealthBeforeWrites()
     {
         var documents = await SqlServerDocuments.CreateAsync(fixture);
         var options = documents.Options(admin: true);
@@ -106,12 +106,12 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         await Assert.ThrowsAsync<StorageUnavailableException>(() => new SqlServerStorageMigrator(options).MigrateAsync());
         var provider = documents.Provider();
         await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.CheckHealthAsync().AsTask());
-        Assert.Single(await admin.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(admin.Database.GetMigrations(), await admin.Database.GetAppliedMigrationsAsync());
         Assert.Equal(0, await ScalarAsync<int>(documents.Admin, "SELECT COUNT(*) FROM cellbridge_documents.objects"));
     }
 
     [Theory]
-    [InlineData("UPDATE cellbridge_documents.schema_version SET Version = 2")]
+    [InlineData("UPDATE cellbridge_documents.schema_version SET Version = 3")]
     [InlineData("DELETE FROM cellbridge_documents.schema_version")]
     [InlineData("DROP INDEX IX_repository_references_pending ON cellbridge_documents.repository_references")]
     [InlineData("ALTER TABLE cellbridge_documents.objects DROP CONSTRAINT objects_length")]
@@ -145,7 +145,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         await Assert.ThrowsAsync<StorageUnavailableException>(() => new SqlServerStorageMigrator(options).MigrateAsync());
         Assert.Equal(0, await ScalarAsync<int>(documents.Admin,
             "SELECT CAST(snapshot_isolation_state AS int) FROM sys.databases WHERE database_id = DB_ID()"));
-        Assert.Single(await admin.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(admin.Database.GetMigrations(), await admin.Database.GetAppliedMigrationsAsync());
         Assert.Equal(0, await ScalarAsync<int>(documents.Admin, "SELECT COUNT(*) FROM cellbridge_documents.objects"));
     }
 

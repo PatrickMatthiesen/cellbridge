@@ -10,13 +10,17 @@ namespace CellBridge.AspNetCore;
 
 internal static class OuterDocumentOperations
 {
+    private const string AccessTokenTtl = "DocumentAccessTokenTtl";
+    private const string WopiAccessToken = "WopiAccessToken";
+
     public static bool Handles(SubRequestType type) => type is SubRequestType.GetVersions or
         SubRequestType.Versioning or SubRequestType.FileOperation or SubRequestType.Properties;
 
     public static async Task ExecuteAsync(CellBridgeDocumentService service, Guid resourceId,
         FssHttpSubRequest request, FssHttpSubResponse response, string origin, CellBridgeActor actor,
         CancellationToken cancellationToken, OfficeDocumentLibrary? library = null,
-        IOfficeRealTimePropertiesProvider? realTimeProperties = null)
+        IOfficeRealTimePropertiesProvider? realTimeProperties = null,
+        IOfficeCollaborationPropertiesProvider? collaborationProperties = null)
     {
         var attributes = request.SubRequestDataAttributes;
         try
@@ -54,7 +58,8 @@ internal static class OuterDocumentOperations
                             await service.ListRevisionsAsync(resourceId, actor, cancellationToken));
                         break;
                     case SubRequestType.Properties:
-                        await PropertiesAsync(state, request, response, actor, origin, realTimeProperties, cancellationToken);
+                        await PropertiesAsync(state, request, response, actor, origin, realTimeProperties,
+                            collaborationProperties, cancellationToken);
                         break;
                 }
 
@@ -114,7 +119,8 @@ internal static class OuterDocumentOperations
 
     private static async ValueTask PropertiesAsync(DocumentHead state, FssHttpSubRequest request,
         FssHttpSubResponse response, CellBridgeActor actor, string publicBase,
-        IOfficeRealTimePropertiesProvider? realTimeProperties, CancellationToken cancellationToken)
+        IOfficeRealTimePropertiesProvider? realTimeProperties, IOfficeCollaborationPropertiesProvider? collaborationProperties,
+        CancellationToken cancellationToken)
     {
         var props = MetadataVersioningResponseBuilder.GetDocumentProperties(state);
         XElement result;
@@ -123,6 +129,9 @@ internal static class OuterDocumentOperations
             case "PropertyEnumerate":
                 if (realTimeProperties is not null)
                     foreach (var name in realTimeProperties.PropertyNames) props.TryAdd(name, "");
+                if (collaborationProperties is not null &&
+                    await collaborationProperties.CanDiscoverAsync(state, actor, publicBase, cancellationToken))
+                    foreach (var name in collaborationProperties.PropertyNames) props.TryAdd(name, "");
                 result = new("PropertyIds", props.Keys.Select(id => new XElement("PropertyId", new XAttribute("id", id))));
                 break;
             case "PropertyGet":
@@ -130,11 +139,29 @@ internal static class OuterDocumentOperations
                 try { ids = request.ReadPropertyIds(); }
                 catch (XmlException) { response.ErrorCode = "InvalidArgument"; return; }
                 if (ids is null) { response.ErrorCode = "InvalidArgument"; return; }
-                if (realTimeProperties is not null && ids.Any(id => realTimeProperties.PropertyNames.Contains(id, StringComparer.Ordinal)))
+                if (collaborationProperties is not null && ids.Any(id => (id != AccessTokenTtl || realTimeProperties is null) &&
+                    collaborationProperties.PropertyNames.Contains(id, StringComparer.Ordinal)))
+                {
+                    var extra = await collaborationProperties.GetPropertiesAsync(state, actor, publicBase,
+                        ids.Contains(WopiAccessToken, StringComparer.Ordinal), cancellationToken);
+                    foreach (var pair in extra)
+                        if (collaborationProperties.PropertyNames.Contains(pair.Key, StringComparer.Ordinal))
+                            props.TryAdd(pair.Key, pair.Value);
+                }
+                if (realTimeProperties is not null && ids.Any(id => (id != AccessTokenTtl || !props.ContainsKey(id)) &&
+                    realTimeProperties.PropertyNames.Contains(id, StringComparer.Ordinal)))
                 {
                     var extra = await realTimeProperties.GetPropertiesAsync(state.ResourceId, actor, publicBase, cancellationToken);
                     foreach (var pair in extra)
-                        if (realTimeProperties.PropertyNames.Contains(pair.Key, StringComparer.Ordinal)) props.TryAdd(pair.Key, pair.Value);
+                    {
+                        if (!realTimeProperties.PropertyNames.Contains(pair.Key, StringComparer.Ordinal)) continue;
+                        // Mixed requests share one TTL. Use the deadline that applies to both tickets.
+                        if (!props.TryAdd(pair.Key, pair.Value) && pair.Key == AccessTokenTtl &&
+                            long.TryParse(pair.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var rtcExpiry) &&
+                            long.TryParse(props[AccessTokenTtl], NumberStyles.None, CultureInfo.InvariantCulture, out var ocsExpiry) &&
+                            rtcExpiry < ocsExpiry)
+                            props[AccessTokenTtl] = pair.Value;
+                    }
                 }
                 result = new("PropertyValues", ids.Where(props.ContainsKey)
                     .Select(id => new XElement("PropertyValue", new XAttribute("id", id), new XAttribute("value", props[id]))));

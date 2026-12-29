@@ -33,8 +33,12 @@ public sealed class EfPostgreSqlModelTests
                 .Concat(entity.GetCheckConstraints().Select(check =>
                     new SchemaConstraint(table, check.Name!, "c", "")))
                 .Concat(entity.GetForeignKeys().Select(foreignKey =>
-                    new SchemaConstraint(table, foreignKey.GetConstraintName()!, "f",
-                        foreignKey.DeleteBehavior == DeleteBehavior.NoAction ? "a" : foreignKey.DeleteBehavior.ToString())));
+                    new SchemaConstraint(table, foreignKey.GetConstraintName()!, "f", foreignKey.DeleteBehavior switch
+                    {
+                        DeleteBehavior.NoAction => "a",
+                        DeleteBehavior.Cascade => "c",
+                        _ => foreignKey.DeleteBehavior.ToString(),
+                    })));
         }).OrderBy(constraint => constraint.Table).ThenBy(constraint => constraint.Name).ToArray();
 
         var tables = entities.Select(entity => entity.GetTableName()!).Distinct().ToArray();
@@ -336,7 +340,7 @@ public sealed class EfPostgreSqlModelTests
                 await using var reader = await check.ExecuteReaderAsync();
                 Assert.True(await reader.ReadAsync());
                 Assert.Equal(versions, reader.GetFieldValue<int[]>(0));
-                Assert.Equal(new[] { 1 }, reader.GetFieldValue<int[]>(1));
+                Assert.Equal(new[] { 2 }, reader.GetFieldValue<int[]>(1));
                 Assert.True(reader.GetBoolean(2));
             });
         }

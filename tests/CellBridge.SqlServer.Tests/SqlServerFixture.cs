@@ -1,10 +1,13 @@
 using System.Security.Cryptography;
 using CellBridge.Lists.SqlServer;
 using CellBridge.Storage.Abstractions;
+using CellBridge.Storage.SqlServer;
 using CellBridge.Storage.Tests;
 using CellBridge.TestInfrastructure;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Xunit.Abstractions;
 
 namespace CellBridge.SqlServer.Tests;
@@ -73,6 +76,32 @@ public sealed class SqlServerFixture : IAsyncLifetime
 public sealed class SqlServerSetupTests(SqlServerFixture fixture, ITestOutputHelper output)
 {
     [Fact]
+    public async Task InitialNormalizedStorageUpgradesInPlace()
+    {
+        var admin = await fixture.CreateDatabaseAsync();
+        var options = new DbContextOptionsBuilder<SqlServerDocumentDbContext>()
+            .UseSqlServer(admin, sql => sql.MigrationsHistoryTable(SqlServerDocumentDbContext.MigrationsHistoryTable,
+                SqlServerDocumentDbContext.Schema)).Options;
+        await using var db = new SqlServerDocumentDbContext(options);
+        await db.GetService<IMigrator>().MigrateAsync("20261227120000_InitialNormalizedDocumentStorage");
+        await db.Database.ExecuteSqlRawAsync("""
+            INSERT INTO cellbridge_documents.objects VALUES (REPLICATE('a',64), 2, REPLICATE('a',64));
+            INSERT INTO cellbridge_documents.chunks VALUES (REPLICATE('a',64), 0, 0x0102);
+            """);
+
+        var migrator = new SqlServerStorageMigrator(options);
+        await migrator.MigrateAsync();
+        await migrator.MigrateAsync();
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(1, await db.Database.SqlQueryRaw<int>("""
+            SELECT CASE WHEN (SELECT Version FROM cellbridge_documents.schema_version) = 2 AND
+                (SELECT Length FROM cellbridge_documents.objects WHERE [Key] = REPLICATE('a',64)) = 2 AND
+                (SELECT [Bytes] FROM cellbridge_documents.chunks WHERE [Key] = REPLICATE('a',64)) = 0x0102
+                THEN 1 ELSE 0 END AS Value
+            """).SingleAsync());
+    }
+
+    [Fact]
     public async Task SetupLimitsViewDefinitionToTheReferencesTable()
     {
         const string pendingFilter = """
@@ -136,11 +165,11 @@ public sealed class SqlServerSetupTests(SqlServerFixture fixture, ITestOutputHel
 
         await using var owner = new SqlConnection(admin);
         await owner.OpenAsync();
-        await using (var change = new SqlCommand("UPDATE cellbridge_documents.schema_version SET Version = 2", owner))
+        await using (var change = new SqlCommand("UPDATE cellbridge_documents.schema_version SET Version = 3", owner))
             await change.ExecuteNonQueryAsync();
         await DocumentSetupCommand.RunAsync(settings, expectSuccess: false);
         await using var verify = new SqlCommand("SELECT Version FROM cellbridge_documents.schema_version", owner);
-        Assert.Equal(2, await verify.ExecuteScalarAsync());
+        Assert.Equal(3, await verify.ExecuteScalarAsync());
 
         async Task CheckPermissionsAsync(int expected)
         {

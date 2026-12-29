@@ -3,8 +3,9 @@
 Office RTC is enabled by default. A single host uses local rooms and does not
 resolve a Redis connection, start a distributed scheduler, or poll Redis.
 Multiple hosts use shared Redis coordination and local SignalR delivery.
-Document storage and file publication continue to use the configured document
-provider. Redis does not store file revisions.
+Document storage and file publication use the configured document provider.
+OCS rooms and pending edits also use the document repository. See
+[Office collaboration](package-integration.md#office-collaboration).
 
 ## Configure hosts
 
@@ -56,9 +57,11 @@ automatic SignalR Redis fanout layer.
 A room identifies one resource and document lifecycle generation. Its random
 epoch distinguishes Redis state created after a reset. Each membership has a
 host identity and a fresh connection incarnation. Events have increasing room
-sequences. Presence snapshots return an atomic sequence watermark. Each recipient
-suppresses older queued presence changes covered by its snapshot, while typing
-events retain their independent delivery behavior.
+sequences. Presence snapshots read Redis membership and presence in pages of 32
+with a common sequence watermark. If the room version changes between pages,
+the snapshot returns a busy result. Each recipient suppresses older queued
+presence changes covered by its snapshot. Typing events follow their own
+delivery rules.
 On admission, Redis returns the room epoch and sequence watermark. It sends
 the member list and presence payloads only on a separate snapshot request.
 The connection skips events through the admission watermark, including
@@ -103,13 +106,15 @@ or the deadline expires, the server returns HTTP 503 so the client can retry.
 
 ## Bounds and failure handling
 
-The configured defaults are implementation limits, not measured capacity claims:
+RTC has no dedicated connection cap per host or user count cap per room.
+The host still bounds work per connection, room and process.
 
 | Item | Bound or healthy-operation target |
 | --- | --- |
-| Transport connections | 128 per host |
-| Members | 32 per document generation across hosts |
 | Subject memberships | 8 across all rooms in the namespace |
+| Concurrent Redis connection admissions | 16 per host |
+| Concurrent presence snapshots | 4 per host |
+| Membership reads and lease renewals | Up to 32 records per batch |
 | Application payload | 64 KiB; serialized event 80 KiB |
 | Host dispatch workers | 4, with one active operation per local room; fair rotating ready queue |
 | Concurrent recipient sends | At most 4 per worker, 16 per host, including unfinished canceled sends |
@@ -122,7 +127,7 @@ The configured defaults are implementation limits, not measured capacity claims:
 | Heartbeat / membership lease | 2 seconds / 10 seconds |
 | Idle authorization sweep | Every 5 seconds per occupied local room |
 | Operation / recipient send deadline | 5 seconds / 1 second |
-| Local expiry/deadline pass | At least every 100 milliseconds, independent of I/O workers |
+| Local expiry/deadline pass | 50 millisecond interval, independent of I/O workers |
 | Inactive room/log expiry | 120 seconds after final refresh |
 
 Expired events can remain physically stored until bounded cleanup or inactive
@@ -132,9 +137,9 @@ apply. Subject indexes use expiring memberships rather than crash-sensitive
 counters.
 
 The distributed deadline timer sleeps when the host has no local connections.
-The host performs no room or database polling without local connections. Idle
-authorization checks batch members by local room. Missed heartbeat,
-authorization, or broker-health deadlines close affected sessions. Local ticket
+The RTC scheduler performs no room or database polling without local
+connections. Idle authorization checks batch members by local room. Missed
+heartbeat, authorization or broker-health deadlines close affected sessions. Local ticket
 expiry does not wait for Redis cleanup or an available I/O worker. Host failure
 leaves memberships until their leases expire; another active room worker can
 remove their presence. Recovery requires fresh sessions rather than replay of
@@ -147,11 +152,9 @@ host still reads the ordered log on the fallback interval. A subscription
 connection failure invalidates current sessions. The independent 50 millisecond
 deadline pass continues when all dispatch workers are occupied.
 
-For each event, the worker observes Redis membership once for groups it can
-send immediately. It refreshes membership after waiting for authorization or
-transport and rechecks a denied sender for concurrent ticket renewal.
-Each group of at most four
-recipients gets a fresh common authorization batch. The worker starts permitted
+For each group of up to four recipients, the worker reads the relevant Redis
+memberships and runs a fresh authorization batch. It can recheck a denied
+sender if the sender renewed its ticket. The worker starts permitted
 sends before awaiting them and monitors their deadlines independently. It keeps
 the room coordinator and worker slot until all sends finish, even when a
 transport ignores cancellation. PostgreSQL fetches the normalized head and
@@ -207,8 +210,8 @@ See [MCP workbook hosting](mcp-workbooks.md#session-routing-and-lifetime).
 
 ## Qualification
 
-Simulated protocol and SignalR traffic can verify server authorization, room
-coordination, and failure behavior. It does not qualify native Office startup,
-token renewal, callback reconciliation, OCS, or end-user typing latency.
-Bounded load runs apply only to their reported topology, environment, and traffic.
-See [automated testing](automated-testing.md) for validation commands.
+The multi-host RTC tests use simulated protocol and SignalR traffic to check
+server authorization, room coordination and failure handling. Bounded load runs
+apply to their reported topology, environment and traffic. See
+[automated testing](automated-testing.md) for validation commands and
+[Office collaboration](interoperability.md#office-collaboration) for native desktop evidence.

@@ -32,7 +32,7 @@ public sealed record LastDeletedCoauthorSessionState(string Client, string Schem
 public sealed record CoordinationState(string? SchemaId, ImmutableArray<LeaseState> SchemaOwners,
     LeaseState? Exclusive, long Generation)
 {
-    public const int MaxCoauthorSessionParticipants = 128;
+    public const int MaxCoauthorExitReceipts = 128;
     public HostLease? HostLock { get; init; }
     public ImmutableArray<string> CoauthorClients { get; init; } = [];
     public bool CoauthorTransitionPending { get; init; }

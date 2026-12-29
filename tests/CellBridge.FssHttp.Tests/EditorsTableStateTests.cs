@@ -64,6 +64,54 @@ public sealed class EditorsTableStateTests
             editor.Elements().Select(element => element.Name.LocalName));
     }
 
+    [Theory]
+    [InlineData(DocumentPartitionKind.FileContents)]
+    [InlineData(DocumentPartitionKind.Metadata)]
+    [InlineData(DocumentPartitionKind.EditorsTable)]
+    public async Task UnchangedPartitionIncludesTheCurrentIndexOnlyOnProtocol14(DocumentPartitionKind partition)
+    {
+        var service = new CellBridgeDocumentService(TestStorage.Memory());
+        var state = (await service.CreateAsync("/shared/known.docx", MinimalDocx.Create(), TestActor.Value))!;
+        var controls = new QueryChangesSubRequestData { IncludeStorageManifest = true, IncludeCellChanges = true };
+        var request = new FsshttpbCellRequest
+        {
+            ProtocolVersion = 14,
+            SubRequests = { new(RequestTypes.QueryChanges) { RequestId = 1, Data = controls } },
+        };
+        async Task<FsshttpbResponse> Query() => (await service.ExecuteAsync(state.ResourceId, partition,
+            request, new Dictionary<string, string>(), TestActor.Value)).Response;
+
+        var first = await Query();
+        var initial = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(first.SubResponses).Data);
+        Assert.False(initial.StorageIndexExtendedGuid.IsNull);
+        var index = Assert.Single(first.DataElementPackage!.DataElements,
+            element => element.DataElementExtendedGuid.Equals(initial.StorageIndexExtendedGuid));
+        Assert.False(index.SerialNumber.IsNull);
+        controls.Knowledge = ClientKnowledge.Deserialize(new(initial.KnowledgeBytes!));
+        Assert.True(controls.Knowledge.Contains(index.SerialNumber));
+
+        var second = await Query();
+        var known = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(second.SubResponses).Data);
+        Assert.False(known.PartialResult);
+        Assert.Equal(initial.StorageIndexExtendedGuid, known.StorageIndexExtendedGuid);
+        var knownIndex = Assert.Single(second.DataElementPackage!.DataElements);
+        Assert.Equal(DataElementType.StorageIndexDataElementData, knownIndex.DataElementType);
+        Assert.Equal(index.DataElementExtendedGuid, knownIndex.DataElementExtendedGuid);
+        Assert.Equal(index.SerialNumber, knownIndex.SerialNumber);
+        Assert.Equal(index.Data, knownIndex.Data);
+        Assert.Equal(initial.KnowledgeBytes, known.KnowledgeBytes);
+
+        foreach (ushort version in new ushort[] { 12, 13 })
+        {
+            request.ProtocolVersion = version;
+            var cached = await Query();
+            var result = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(cached.SubResponses).Data);
+            Assert.Equal(initial.StorageIndexExtendedGuid, result.StorageIndexExtendedGuid);
+            Assert.Empty(cached.DataElementPackage!.DataElements);
+            Assert.Equal(initial.KnowledgeBytes, result.KnowledgeBytes);
+        }
+    }
+
     [Fact]
     public async Task BinaryEditorQueryIncludesPersistedOwnerEmailAndSipAddress()
     {

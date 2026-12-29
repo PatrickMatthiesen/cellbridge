@@ -10,7 +10,7 @@ using Microsoft.EntityFrameworkCore;
 
 const string usage = """
     Usage: CellBridge.Storage.Setup [--initialize-lists | --collect-orphans [--apply --quiescent]]
-    With no options, initialize document storage (schema version 1) for PostgreSQL or SQL Server.
+    With no options, initialize document storage (schema version 2) for PostgreSQL or SQL Server.
     Set Storage__Provider to PostgreSql (default, ConnectionStrings__cellbridge) or SqlServer
     (ConnectionStrings__documents, Storage__RuntimeRole and Storage__RuntimePassword).
     --initialize-lists uses Lists__Provider, ConnectionStrings__lists or ConnectionStrings__lists-admin,
@@ -77,7 +77,7 @@ async Task RunAsync()
             GRANT VIEW DEFINITION ON OBJECT::cellbridge_documents.repository_references TO {{identifier}};
             """;
         await using (var grant = new SqlCommand(grants, connection)) await grant.ExecuteNonQueryAsync();
-        foreach (var table in new[] { "heads", "coordination", "editors", "partitions", "bindings", "paths", "deliveries", "references", "mappings" })
+        foreach (var table in new[] { "heads", "coordination", "editors", "partitions", "bindings", "paths", "deliveries", "references", "mappings", "collaboration", "collaboration_pages" })
         {
             await using var grant = new SqlCommand($"GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.[repository_{table}] TO {identifier}", connection);
             await grant.ExecuteNonQueryAsync();
@@ -103,7 +103,7 @@ async Task RunAsync()
         var runtimeConnection = new SqlConnectionStringBuilder(connectionString) { UserID = role!, Password = password!, IntegratedSecurity = false };
         var runtimeOptions = new DbContextOptionsBuilder<SqlServerDocumentDbContext>().UseSqlServer(runtimeConnection.ConnectionString).Options;
         await new StorageProvider(new SqlServerStateStore(runtimeOptions, limits), new SqlServerContentStore(runtimeOptions, limits.MaxObjectBytes), limits).CheckHealthAsync();
-        Console.WriteLine("CellBridge SQL Server document schema version 1 and restricted runtime login are ready.");
+        Console.WriteLine("CellBridge SQL Server document schema version 2 and restricted runtime login are ready.");
         return;
     }
 
@@ -120,6 +120,6 @@ async Task RunAsync()
     {
         await new PostgreSqlStorageMigrator(source, limits).MigrateAsync();
         await AuthenticationDatabase.InitializeAsync(connectionString);
-        Console.WriteLine("CellBridge storage schema version 1 and authentication schema version 1 are ready.");
+        Console.WriteLine("CellBridge storage schema version 2 and authentication schema version 1 are ready.");
     }
 }

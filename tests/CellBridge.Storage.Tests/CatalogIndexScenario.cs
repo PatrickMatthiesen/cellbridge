@@ -47,7 +47,7 @@ internal static class CatalogIndexScenario
         await initialize();
         await initialize();
         await repository.CheckHealthAsync();
-        Assert.Single(await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(db.Database.GetMigrations(), await db.Database.GetAppliedMigrationsAsync());
         var expected = await db.Database.SqlQueryRaw<Guid>(sqlServer
             ? "SELECT ResourceId FROM cellbridge_documents.repository_heads WHERE IsDeleted=0 ORDER BY PathKey, ResourceId"
             : """SELECT "ResourceId" FROM cellbridge_repository_heads WHERE NOT "IsDeleted" ORDER BY "PathKey", "ResourceId" """)

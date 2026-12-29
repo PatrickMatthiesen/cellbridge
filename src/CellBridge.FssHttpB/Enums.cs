@@ -28,6 +28,9 @@ public enum RequestTypes
 
     /// <summary>Allocate Extended GUID Range.</summary>
     AllocateExtendedGuidRange = 11,
+
+    /// <summary>Office protocol 14 request for the collaboration clock stored by the host.</summary>
+    GetCollabVectorClock = 26,
 }
 
 /// <summary>
@@ -359,6 +362,12 @@ public enum StreamObjectTypeHeaderStart
 
     /// <summary>File hash.</summary>
     FileHash = 0x8E,
+
+    /// <summary>Office collaboration clock request.</summary>
+    GetCollabVectorClockRequest = 0xA0,
+
+    /// <summary>Office collaboration clock response.</summary>
+    GetCollabVectorClockResponse = 0xA1,
 
     /// <summary>Query changes versioning.</summary>
     QueryChangesVersioning = 0x30,

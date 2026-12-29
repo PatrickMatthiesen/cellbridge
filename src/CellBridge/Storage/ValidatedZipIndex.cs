@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace CellBridge.Storage.Abstractions;
 
@@ -69,6 +70,9 @@ public sealed record ValidatedZipEntry(
         MacroRelationships = null,
         MacroMain = null,
     } : this;
+
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonPropertyName("ocsId")]
+    internal string? CollaborationBlobId { get; init; }
 }
 
 /// <summary>Compact per-package validated ZIP index persisted for O(changed bytes) delta validation and lazy reads.</summary>
@@ -93,13 +97,30 @@ public sealed record ValidatedZipIndex(
     internal const int MacroMainIdBudget = 4 * 1024;
     internal const int MacroOfficeDocumentTargetLimit = 1024;
 
+    // The optional IDs have their own digest. Preserve the canonical ZIP index
+    // digest for legacy indexes and for recovery from an immutable graph.
+    private static readonly JsonSerializerOptions DigestJson = new()
+    {
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver
+        {
+            Modifiers =
+            {
+                static type =>
+                {
+                    if (type.Type == typeof(ValidatedZipEntry))
+                        type.Properties.Remove(type.Properties.Single(property => property.Name == "ocsId"));
+                },
+            },
+        },
+    };
+
     public string ComputeDigest()
     {
         // Hash canonical UTF-8 directly. A large directory can have thousands
         // of entries even when the changed part is small.
         using var sha256 = SHA256.Create();
         using var sink = new CryptoStream(Stream.Null, sha256, CryptoStreamMode.Write);
-        JsonSerializer.Serialize(sink, this);
+        JsonSerializer.Serialize(sink, this, DigestJson);
         sink.FlushFinalBlock();
         return Convert.ToHexStringLower(sha256.Hash!);
     }
@@ -122,6 +143,39 @@ public sealed record ValidatedZipIndex(
         }
         throw new StorageCorruptionException("Rebuilt ZIP validation index disagrees with the immutable package.");
     }
+
+    internal string? ComputeCollaborationIdsDigest(string zipIndexDigest)
+    {
+        if (!Entries.Any(static entry => entry.CollaborationBlobId is not null)) return null;
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData("CellBridge.OCS.SpookyHash.V2"u8);
+        hash.AppendData(Convert.FromHexString(zipIndexDigest));
+        Span<byte> idBytes = stackalloc byte[17];
+        Span<char> encoded = stackalloc char[24];
+        foreach (var entry in Entries)
+        {
+            string? id = entry.CollaborationBlobId;
+            idBytes[0] = id is null ? (byte)0 : (byte)1;
+            if (id is null)
+                hash.AppendData(idBytes[..1]);
+            else
+            {
+                if (!Convert.TryFromBase64String(id, idBytes[1..], out int length) || length != 16 ||
+                    !Convert.TryToBase64Chars(idBytes[1..], encoded, out _) || !id.AsSpan().SequenceEqual(encoded))
+                    return null;
+                hash.AppendData(idBytes);
+            }
+        }
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
+    // Callers validate the canonical index against the immutable package before
+    // looking at the optional IDs. An older or pruned row may omit those IDs.
+    internal bool HasVerifiedCollaborationIds(DocumentPackage package) =>
+        PackageDigest == package.PackageDigest && PackageLength == package.Length &&
+        package.ZipCollaborationIdsSha256 is { } digest && package.ZipIndexSha256 is { } zipIndexDigest &&
+        ComputeCollaborationIdsDigest(zipIndexDigest) == digest;
 
     public void ValidateFor(DocumentPackage package, long maxDocumentBytes)
     {

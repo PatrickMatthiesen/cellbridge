@@ -69,6 +69,77 @@ public sealed class ChunkMapStreamTests
     }
 
     [Fact]
+    public async Task PlannedReadsBatchDisjointRangesWithoutReadingGapsOrFetchingTheNextWindow()
+    {
+        var source = new TestChunkStore();
+        var map = source.Map(Enumerable.Range(0, 144).Select(i => new byte[] { (byte)i, (byte)i }).ToArray());
+        var store = new AsyncBatchStore(source);
+        using var stream = new ChunkMapStream(map, store, 64);
+        var ranges = Enumerable.Range(0, 72).Reverse().Select(i => (Offset: 4L * i, Length: 2L)).ToArray();
+        stream.PlanBatchReads(ranges);
+        Assert.Empty(store.Batches);
+        var value = new byte[1];
+        for (int i = 0; i < ranges.Length; i++)
+        {
+            stream.Position = ranges[i].Offset;
+            await stream.ReadExactlyAsync(value);
+            Assert.Equal((byte)(ranges[i].Offset / 2), value[0]);
+            await stream.ReadExactlyAsync(value);
+            Assert.Equal(i < 64 ? 1 : 2, store.Batches.Count);
+        }
+        Assert.Equal(ranges.Select(range => map.Slices[(int)(range.Offset / 2)].ElementHandle),
+            store.Batches.SelectMany(batch => batch));
+    }
+
+    [Fact]
+    public async Task PlannedReadsShareAdjacentSlicesAndFallBackAfterAnUnexpectedSeek()
+    {
+        var source = new TestChunkStore();
+        var map = source.Map([1, 2, 3], [4], [5, 6], [7, 8]);
+        var store = new AsyncBatchStore(source);
+        using var stream = new ChunkMapStream(map, store, 64);
+        stream.PlanBatchReads([(0, 1), (2, 1), (4, 0), (5, 3)]);
+        byte[] value = new byte[1];
+        await stream.ReadExactlyAsync(value);
+        Assert.Equal(new[] { 0, 2, 3 }.Select(i => map.Slices[i].ElementHandle), Assert.Single(store.Batches));
+        stream.Position = 3;
+        await stream.ReadExactlyAsync(value);
+        Assert.Equal(4, value[0]);
+        Assert.Equal(map.Slices[1].ElementHandle, Assert.Single(store.Batches[1]));
+        Assert.Throws<ArgumentOutOfRangeException>(() => stream.PlanBatchReads([(1, long.MaxValue)]));
+    }
+
+    [Fact]
+    public async Task PrefetchedViewsAndTheirChildrenRejectSynchronousMisses()
+    {
+        var store = new TestChunkStore();
+        var map = store.Map([1, 2], [3, 4], [5, 6]);
+        using var root = new ChunkMapStream(map, store, 4, cacheBudgetBytes: 2);
+        using var prefetched = root.CreatePrefetchedView();
+        using var child = prefetched.CreateIndependentView();
+        child.Position = 2;
+
+        Assert.Throws<InvalidDataException>(() => prefetched.ReadByte());
+        Assert.Throws<InvalidDataException>(() => child.ReadByte());
+        Assert.Empty(store.Reads);
+        Assert.Equal(0, prefetched.Position);
+        Assert.Equal(2, child.Position);
+
+        await child.WarmRangesAsync([(0, 2)], default);
+        Assert.Equal(1, prefetched.ReadByte());
+        byte[] buffer = new byte[2];
+        await child.ReadExactlyAsync(buffer);
+        Assert.Equal(new byte[] { 3, 4 }, buffer);
+        Assert.Equal(2, store.Reads.Count);
+
+        Assert.Throws<InvalidDataException>(() => prefetched.ReadByte());
+        Assert.Equal(2, store.Reads.Count);
+        using var ordinary = root.CreateIndependentView();
+        Assert.Equal(1, ordinary.ReadByte());
+        Assert.Equal(3, store.Reads.Count);
+    }
+
+    [Fact]
     public async Task IndependentViewsReusePendingBatchAndKeepSeparatePositionsAfterOwnerDisposal()
     {
         var source = new TestChunkStore();

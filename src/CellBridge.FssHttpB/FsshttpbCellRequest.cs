@@ -79,6 +79,7 @@ public sealed class FsshttpbCellRequest
                     RequestTypes.QueryAccess => subRequest.Data is not null and not QueryAccessSubRequestData,
                     RequestTypes.QueryChanges => subRequest.Data is not QueryChangesSubRequestData,
                     RequestTypes.PutChanges => subRequest.Data is not PutChangesSubRequestData,
+                    RequestTypes.GetCollabVectorClock => subRequest.Data is not GetCollabVectorClockRequestData,
                     RequestTypes.AllocateExtendedGuidRange => subRequest.Data is not AllocateExtendedGuidRangeSubRequestData,
                     _ => false,
                 })
@@ -469,6 +470,12 @@ public sealed class FsshttpbCellSubRequest
                 Priority = priority,
                 Data = QueryChangesSubRequestData.Deserialize(reader),
             },
+            RequestTypes.GetCollabVectorClock => new FsshttpbCellSubRequest(requestType)
+            {
+                RequestId = requestId,
+                Priority = priority,
+                Data = GetCollabVectorClockRequestData.Deserialize(reader),
+            },
             RequestTypes.AllocateExtendedGuidRange => new FsshttpbCellSubRequest(requestType)
             {
                 RequestId = requestId,
@@ -503,7 +510,9 @@ public sealed class FsshttpbCellSubRequest
             var header = StreamObjectHeaderStart.Parse(reader);
             if (header.Type == StreamObjectTypeHeaderStart.TargetPartitionId)
                 throw new InvalidDataException("Duplicate or misplaced target partition.");
-            if (header.Type is StreamObjectTypeHeaderStart.QueryChangesRequest or
+            if (subRequest.RequestType == RequestTypes.GetCollabVectorClock ||
+                header.Type is StreamObjectTypeHeaderStart.GetCollabVectorClockRequest or
+                StreamObjectTypeHeaderStart.QueryChangesRequest or
                 StreamObjectTypeHeaderStart.PutChangesRequest or
                 StreamObjectTypeHeaderStart.AllocateExtendedGUIDRangeRequest)
                 throw new InvalidDataException("Duplicate or misplaced operation data.");
@@ -597,6 +606,7 @@ public sealed class QueryChangesSubRequestData : ISubRequestData
     public bool IncludeFilteredOutDataElementsInKnowledge { get; set; }
     public bool RoundKnowledgeToWholeCellChanges { get; set; }
     public bool HasUnsupportedQueryControls { get; private set; }
+    internal Guid? CollaborationSessionId { get; set; }
     /// <summary>The numeric document version or opaque version token selected by Query Changes.</summary>
     public QueryChangesVersion? Version { get; set; }
     /// <summary>Whether the response should include the storage manifest.</summary>
@@ -632,8 +642,12 @@ public sealed class QueryChangesSubRequestData : ISubRequestData
         int requestFlags = (AllowFragments ? 0x02 : 0) | (ReturnFileHash ? 0x40 : 0)
             | (IncludeFilteredOutDataElementsInKnowledge ? 0x08 : 0)
             | (RoundKnowledgeToWholeCellChanges ? 0x20 : 0);
-        new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.QueryChangesRequest, 1).Serialize(writer);
-        writer.WriteByte((byte)requestFlags);
+        if (CollaborationSessionId is { } session) OcsHostProperties.WriteQuery(writer, (byte)requestFlags, session);
+        else
+        {
+            new StreamObjectHeaderStart32Bit(StreamObjectTypeHeaderStart.QueryChangesRequest, 1).Serialize(writer);
+            writer.WriteByte((byte)requestFlags);
+        }
 
         if (IncludeStorageManifest || IncludeCellChanges || StorageManifestRoot is not null || CellId is not null)
         {
@@ -688,13 +702,14 @@ public sealed class QueryChangesSubRequestData : ISubRequestData
         var requestHeader = StreamObjectHeaderStart.Parse(reader);
         if (requestHeader.Type != StreamObjectTypeHeaderStart.QueryChangesRequest ||
             requestHeader.HeaderType != StreamObjectHeaderStart.HeaderType32Bit || requestHeader.Compound != 0 ||
-            requestHeader.Length is < 1 or > 2)
+            requestHeader.Length is < 1 or > 256)
         {
-            throw new InvalidDataException("Expected a one- or two-byte 32-bit Query Changes request.");
+            throw new InvalidDataException("Invalid Query Changes request header.");
         }
 
-        byte[] requestPayload = reader.ReadBytes(requestHeader.Length);
-        int requestFlags = requestPayload.Length > 0 ? requestPayload[0] : 0;
+        var requestPayload = reader.ReadMemory(requestHeader.Length);
+        int requestFlags = requestPayload.Span[0];
+        if (requestPayload.Length > 2) data.CollaborationSessionId = OcsHostProperties.Read(requestPayload[1..]);
         data.AllowFragments = (requestFlags & 0x02) != 0 || (requestFlags & 0x10) != 0;
         data.ReturnFileHash = (requestFlags & 0x40) != 0;
         data.IncludeFilteredOutDataElementsInKnowledge = (requestFlags & 0x08) != 0;

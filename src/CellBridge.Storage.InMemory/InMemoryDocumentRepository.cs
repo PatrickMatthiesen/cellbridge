@@ -5,7 +5,7 @@ using CellBridge.Storage.Abstractions;
 namespace CellBridge.Storage.InMemory;
 
 /// <summary>Normalized volatile repository. Each document has its own publication guard.</summary>
-public sealed partial class InMemoryDocumentRepository : IDocumentRepository, IIndexedGraphSource
+public sealed partial class InMemoryDocumentRepository : IDocumentRepository, IIndexedGraphSource, ICollaborationRepository
 {
     private readonly ConcurrentDictionary<Guid, Entry> _documents = new();
     private readonly ConcurrentDictionary<string, Guid> _paths = new(StringComparer.Ordinal);
@@ -36,6 +36,7 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
     {
         public readonly SemaphoreSlim Guard = new(1);
         public DocumentHead Head = head;
+        public CollaborationRoom? Collaboration;
         public CoordinationState Coordination = coordination;
         public ImmutableArray<EditorState> Editors = editors;
         public readonly Dictionary<int, Partition> Partitions = [];

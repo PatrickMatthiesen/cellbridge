@@ -80,7 +80,9 @@ await app.RunAsync();
 
 See [authentication integration](authentication.md#reusable-hosts) for the subject
 claim and Office sign-in exchange. Stored document grants deny access by default.
-See [multi-host RTC](multi-host-rtc.md) for shared key, affinity, Redis, and delivery requirements.
+See [Office collaboration](package-integration.md#office-collaboration) for
+shared OCS storage and [multi-host RTC](multi-host-rtc.md) for Redis and
+connection affinity.
 The host must authorize document creation and provide the authenticated actor.
 GUID-first creation/import overloads preserve a host's stable resource identity.
 Unknown resource IDs never fall back to a path or create a document.
@@ -106,6 +108,9 @@ SQL Server requires `DELAYED_DURABILITY = DISABLED` and
 `ALLOW_SNAPSHOT_ISOLATION = ON`. Explicit initialization enables snapshot isolation.
 Runtime credentials need access to the normalized document tables, immutable
 objects/chunks and recovery receipts, and read access to the schema version.
+The setup tool grants runtime read, insert, update and delete access to
+`cellbridge_documents.repository_collaboration` and
+`cellbridge_documents.repository_collaboration_pages`.
 The setup tool grants the runtime role `VIEW DEFINITION` on
 `cellbridge_documents.repository_references` so health checks can verify that
 the filtered index selects pending references. This grant applies only to that
@@ -204,11 +209,20 @@ storage initialization before WebDemo. Imports create only missing documents;
 saves do not write back to the import directory. Removing the database volume
 removes its persisted data. See [account setup](authentication.md#first-setup).
 
-Outside Aspire, run `tools/CellBridge.Storage.Setup` with the setup connection
-string before starting the host. Both database providers use document schema
-version 1 with the `20261227120000_InitialNormalizedDocumentStorage` migration.
-Setup checks the migration history as well as the version number. It
-rejects superseded document schemas and leaves existing data in place.
+Outside Aspire, run explicit setup before starting the host:
+
+```sh
+dotnet run --project tools/CellBridge.Storage.Setup
+```
+
+For PostgreSQL, supply the setup connection through `ConnectionStrings__cellbridge`.
+For SQL Server, set `Storage__Provider=SqlServer` and supply
+`ConnectionStrings__documents`, `Storage__RuntimeRole` and
+`Storage__RuntimePassword`. Both database providers require document schema
+version 2. The `20261229064851_AddRepositoryCollaboration` migration adds room and
+blob-page storage and upgrades `20261227120000_InitialNormalizedDocumentStorage`
+in place. Setup rejects unsupported migration histories and leaves their data in
+place.
 The provider health check verifies access to the package index table
 before writing its content probe. Lists and authentication have independent
 schema histories.
@@ -551,10 +565,9 @@ process, retain matching content and never replace missing objects by reseeding.
 2. Stop all writers and delivery workers. Back up the database and referenced
    filesystem objects. Test restoration separately.
 3. Update shipping CellBridge packages together and build matching setup tooling.
-4. Run explicit initialization on a fresh document database or one with the
-   current normalized migration history. This beta reset has no upgrade or
-   backfill from the earlier document schemas. Keep earlier data and its
-   matching binaries together. Do not delete an existing development volume.
+4. Run explicit initialization on a fresh database or one with a supported
+   normalized migration history. Setup upgrades normalized version 1 to
+   version 2. Keep earlier database layouts with their matching binaries.
 5. Start one host and verify health, identities, permissions, downloads and a
    save/reopen cycle before enabling other writers or delivery workers.
 

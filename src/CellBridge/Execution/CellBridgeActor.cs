@@ -9,6 +9,7 @@ public sealed record CellBridgeActor(SubjectIdentity Identity, bool CanCreate = 
 {
     // Only the engine can attach an admission. Public permission ceilings cannot create one.
     internal DocumentOperationAuthorization? Authorization { get; init; }
+    internal OfficeCollaborationScope? CollaborationScope { get; init; }
     /// <summary>Optional trusted-host ceiling for this request, restricted to one resource.</summary>
     public DocumentAccessLimit? AccessLimit { get; init; }
     public const string SubjectClaim = "cellbridge:subject";

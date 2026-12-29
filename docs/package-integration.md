@@ -455,13 +455,103 @@ immutable versioned authorization policy.
 RTC tickets expire after 20 minutes. Ticket issuance logs include resource,
 lifecycle and expiry time, without the ticket itself.
 
-Cookie schemes using `CookieAuthenticationOptions.EventsType` are unsupported here;
-use an `Events` instance. `IsRequestAllowed` gates every packaged GET and POST before
+Cookie schemes using `CookieAuthenticationOptions.EventsType` are unsupported here.
+Use an `Events` instance. `IsRequestAllowed` gates every packaged GET and POST before
 credential or token processing. The example uses a private-development request gate.
 Account policy belongs to the account system.
 
-CellBridge and
-its storage/authentication dependencies have not been qualified under Native AOT.
+CellBridge and its storage and authentication dependencies have not been qualified
+under Native AOT.
+
+### Office collaboration
+
+The Office Collaboration Service (OCS) is enabled by default through
+`CellBridgeOptions.EnableOfficeCollaboration`. The built-in in-memory,
+PostgreSQL and SQL Server document repositories implement
+`ICollaborationRepository`. Custom repositories need that interface for OCS
+discovery and endpoints.
+
+Use the same PostgreSQL or SQL Server database and shared content across
+hosts. Run [storage setup](storage-providers.md#updating-a-host) to install
+document schema version 2. Share ASP.NET Core Data Protection keys and the
+application discriminator across hosts. Keep them across restarts. Use the same
+canonical HTTPS origin, port and mount path. OCS HTTP requests can go to any
+replica. [Redis and connection affinity](multi-host-rtc.md) apply to Office RTC.
+
+```csharp
+builder.Services.AddCellBridge(provider, requireDurability: true, configure: options =>
+{
+    options.PublicOrigin = "https://office.example";
+});
+```
+
+To disable OCS, set `EnableOfficeCollaboration = false` in the options,
+`Protocol:EnableOfficeCollaboration=false` in WebDemo, or
+`Parameters:EnableOfficeCollaboration=false` in AppHost configuration.
+Keep RTC enabled for the tested desktop workflow. Office chooses whether to
+discover and join a session. Read-only Excel can skip discovery.
+
+Discovery requires current read access. OCS rechecks access on every operation.
+Read-only participants can join, poll and fetch blobs. Uploads and updates
+require write access. Updates also require the writer's matching schema lease.
+RTC has separate authorization requirements.
+
+OCS supports eligible indexed `.xlsx` files, `.pptx` files with supported
+slide, master and layout identities, and single-section `.docx` files with
+text and direct formatting. Other Word documents use MS-FSSHTTP.
+Presentations without the required creation IDs, macro-enabled files and
+opaque host content are ineligible for OCS. See
+[desktop evidence](interoperability.md#office-collaboration).
+
+The document repository stores pending changes separately from the published
+file. OCS participants can poll for pending edits. Downloads and version history
+show the last published file. PostgreSQL and SQL Server retain pending changes
+after a host restart and after participant tickets expire. In-memory storage
+keeps them for the lifetime of the repository.
+
+- Excel shares compressed revision streams. A native Excel package update
+  publishes the workbook. Later edits stay pending if the revision metadata
+  identifies the saved prefix. An unrelated package change cannot clear
+  those edits. Excel must supply a checkpoint that covers them. A forced
+  save request returns HTTP 409 when Excel still needs to send a package update.
+- PowerPoint updates supply package changes. The host restores package names
+  and content types before publishing the changes.
+- Word publishes on a writer poll after two seconds without edits or ten
+  seconds with pending edits. Updates can publish after ten seconds of pending
+  edits. A writer can also trigger a save with a force-save poll or by leaving.
+  These saves require the matching schema lease. A participant without the
+  lease can still poll for changes.
+  When Word adds a recognized feature outside the text model, such as a
+  table, CellBridge publishes any earlier accepted text and returns Word
+  to MS-FSSHTTP to save the complete edit. It does not acknowledge the new
+  feature as a saved OCS edit. Malformed updates are rejected.
+
+Pending edits block competing file saves, restores, renames and deletion.
+If the last participant is an Excel writer who leaves with unsaved edits,
+the request removes that participant and returns HTTP 409. An authorized
+writer can rejoin and finish the save.
+
+Each ticket lasts 20 minutes. Office can refresh early with a new
+`WopiAccessToken` for the same identity, access limit, policy, document
+generation and URLs. The service requests a refresh in the final minute.
+Use the replacement `MOCSI-SessionToken` from the successful response.
+If the response to a committed `UPDATE` was lost during renewal, Office can
+retry that update with the same new ticket and the previous proof. This
+works until Office uses the replacement proof or the previous proof expires.
+A participant whose only proof has expired must join again.
+
+The endpoint has a separate request admission pool that uses the configured
+protocol request limits. There is no dedicated per-room user count cap. A room
+keeps up to 64 changes and 4,096 changed names. A client with a base older than
+the retained history receives a full dictionary. `MaxRequestBytes` limits
+incoming requests. A framed response can be up to 128 MiB. Control JSON is
+limited to 64 KiB on requests and 4 MiB on responses. The upload and room staging limits
+are 1,024 blobs and 16 MiB each. Retained alternate parts are limited to 16 MiB of
+pooled storage and 64 MiB expanded. PowerPoint relationship and content type
+XML is limited to 1 MiB per part. Word stream updates are limited to 1 MiB per
+stream. Blob pages share a 128 MiB host budget. A dictionary can contain up to
+4,094 entries.
+See the [protocol details](office-protocol-profiles.md#office-collaboration).
 
 ## Manage named-user document access
 

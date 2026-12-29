@@ -50,6 +50,7 @@ public sealed partial class CellBridgeDocumentService
                 preparation = await provider.Documents.PrepareSaveAsync(id,
                     new((int)kind, identity, keys) { IncludeBindings = true, Graph = graphRequest }, cancellationToken) ?? throw MissingDocument();
             var head = preparation.Control.Head;
+            var partitionBefore = preparation.Partition.Partition;
             actor = await AuthorizeActorAsync(actor, head, DocumentAccess.Write, cancellationToken);
             if (!Access(actor, head).HasFlag(DocumentAccess.Write)) return Wrap(CellBridgeAuthorization.Denied(operation), head);
             if (head.LifecycleGeneration != initial.LifecycleGeneration || expectedHostPackage is not null &&
@@ -59,22 +60,22 @@ public sealed partial class CellBridgeDocumentService
                 return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The selected file version changed."), head);
             // An accepted host save already moved its file index. Replay still checks the receipt and authorization.
             if (preparation.Receipt is not null)
-                return await ReplayAsync(cancellationToken);
+                return await ReplayAsync(partitionBefore, cancellationToken);
             // Publication checks this same partition index under the document guard. A
             // reprepare must still use the host's selected index.
-            if (expectedHostPackage is not null && expectedHostPackage.Root.StorageIndex != preparation.Partition.Partition.StorageIndex)
+            if (expectedHostPackage is not null && expectedHostPackage.Root.StorageIndex != partitionBefore.StorageIndex)
                 return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The selected file version changed."), head);
             if (!MatchesEtag(attributes, head)) return new(new(), head, "CellRequestFail");
             // Retry may move a graph root, but it cannot replace the lease authority
             // observed when this binary operation was admitted.
             if (preparation.Control.Coordination.Generation != initial.CoordinationGeneration)
-                return await LostLeaseAsync(head);
+                return await LostLeaseAsync(head, partitionBefore);
             var admission = Admission(actor, head);
             if (DocumentControlReducer.ValidateWrite(preparation.Control, admission, attributes) is { } writeError)
                 return new(new(), head, writeError);
             var sanitized = DocumentControlReducer.ExpireForPublication(preparation.Control).Current.Coordination;
             if (originalCoordination is not null && CoordinationFencing.Capture(originalCoordination with { Generation = 0 },
-                sanitized with { Generation = 0 }).Generation != 0) return await LostLeaseAsync(head);
+                sanitized with { Generation = 0 }).Generation != 0) return await LostLeaseAsync(head, partitionBefore);
             originalCoordination ??= sanitized;
             var coordination = preparation.Control.Coordination;
             var now = preparation.Control.UtcNow;
@@ -87,14 +88,14 @@ public sealed partial class CellBridgeDocumentService
                 if (!Access(actor, beforeStaging).HasFlag(DocumentAccess.Write))
                     return Wrap(CellBridgeAuthorization.Denied(operation), beforeStaging);
                 if (beforeStaging.CoordinationGeneration != initial.CoordinationGeneration)
-                    return await LostLeaseAsync(beforeStaging);
+                    return await LostLeaseAsync(beforeStaging, partitionBefore);
             }
             using var stagingContent = new DocumentStagingContent(provider.Documents, provider.Content, admission, provider.Limits);
             IndexedPreparedSave prepared;
             try
             {
                 prepared = await owned.PrepareAsync(preparation, admission, attributes, provider.Documents,
-                    stagingContent, provider.Limits, cancellationToken, canAppend);
+                    stagingContent, provider.Limits, cancellationToken, canAppend, CollectOfficeCollaborationIds);
             }
             catch (StagingAdmissionChangedException) { continue; }
             if (prepared.ErrorCode is { } preparationError) return new(prepared.Response, head, preparationError);
@@ -110,19 +111,20 @@ public sealed partial class CellBridgeDocumentService
             };
             if (!canAppend(prepared.Response.DataElementPackage))
                 return Wrap(Failure(requestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget."), head);
+            var partitionAfter = publication.Partitions.Single(change => change.After.Kind == (int)kind).After;
             PublicationResult result;
-            try { result = await stagingContent.PublishAsync(publication, cancellationToken); }
+            try { result = await PublishWithCollaborationFenceAsync(head, actor, stagingContent, publication, cancellationToken); }
             catch (Exception error) when (error is StorageUnavailableException || error is OperationCanceledException && cancellationToken.IsCancellationRequested)
             {
                 var receipt = await provider.Documents.ReadReceiptAsync(id, identity, CancellationToken.None);
                 if (receipt?.Receipt is null) throw;
-                var recovered = await ReplayAsync(CancellationToken.None);
+                var recovered = await ReplayAsync(partitionAfter, CancellationToken.None);
                 if (!recovered.HasAcceptedSave) throw;
                 return recovered with { IsCancelled = error is OperationCanceledException };
             }
             if (result.Status == PublicationStatus.Reprepare) continue;
             if (result.Status == PublicationStatus.Replay)
-                return await ReplayAsync(cancellationToken);
+                return await ReplayAsync(partitionAfter, cancellationToken);
             if (result.Status == PublicationStatus.ProtocolError)
             {
                 if (result.ErrorCode is "AccessDenied" or "FileUnauthorizedAccess") return Wrap(CellBridgeAuthorization.Denied(operation), result.Current);
@@ -134,29 +136,29 @@ public sealed partial class CellBridgeDocumentService
             {
                 AcceptedSaves = kind == DocumentPartitionKind.FileContents
                     ? [new(id, result.Current.ContentVersion, result.Current.Package, identity.OperationKey, false)
-                        { LifecycleGeneration = result.Current.LifecycleGeneration }] : [],
+                        { LifecycleGeneration = result.Current.LifecycleGeneration, FileKnowledge = partitionAfter.Knowledge }] : [],
             };
         }
         return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The document changed while preparing the save."),
             await CurrentAsync(id, cancellationToken));
 
-        async ValueTask<CellExecution> LostLeaseAsync(DocumentHead current)
+        async ValueTask<CellExecution> LostLeaseAsync(DocumentHead current, PartitionHead partition)
         {
             // A concurrent copy of this exact operation may already have committed.
             var receipt = await provider.Documents.ReadReceiptAsync(id, identity, cancellationToken);
             return receipt?.Receipt is not null
-                ? await ReplayAsync(cancellationToken)
+                ? await ReplayAsync(partition, cancellationToken)
                 : new(new(), current, "InvalidCoauthSession");
         }
 
-        ValueTask<CellExecution> ReplayAsync(CancellationToken ct) =>
+        ValueTask<CellExecution> ReplayAsync(PartitionHead partition, CancellationToken ct) =>
             RepeatSaveAsync(id, identity, digest, requestId, actor, canAppend,
-                expectedHostPackage is not null && expectedPackage is null, ct);
+                expectedHostPackage is not null && expectedPackage is null, partition, ct);
     }
 
     private async ValueTask<CellExecution> RepeatSaveAsync(Guid id, SaveOperationIdentity identity, string digest,
         ulong requestId, CellBridgeActor actor, Func<DataElementPackage?, bool> canAppend, bool allowMetadataRevision,
-        CancellationToken cancellationToken)
+        PartitionHead knownPartition, CancellationToken cancellationToken)
     {
         try { return await ReadAsync(cancellationToken); }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -177,11 +179,23 @@ public sealed partial class CellBridgeDocumentService
                 return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The accepted operation has been superseded."), read.Current);
             if (receipt.Digest != digest)
                 return Wrap(Failure(requestId, CellErrorCode.InvalidObject, "The accepted operation key was reused with different data."), read.Current);
+            ulong? fileKnowledge = null;
             if (identity.PartitionKind != 0)
             {
                 var partition = await provider.Documents.ReadPartitionAsync(id, new(identity.PartitionKind), ct) ?? throw MissingDocument();
                 if (partition.Partition.StorageIndex != receipt.AcceptedStorageIndex)
                     return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The accepted partition has been superseded."), partition.Current);
+            }
+            else
+            {
+                // The receipt's content version still owns the file root, even after metadata saves.
+                // Another writer may have committed the same operation with a different root.
+                var storageIndex = read.Current.Package.Root.StorageIndex;
+                if (knownPartition.StorageIndex == storageIndex)
+                    fileKnowledge = knownPartition.Knowledge;
+                else if (await provider.Documents.ReadPartitionAsync(id, new(0) { StorageIndex = storageIndex }, ct) is { } partition &&
+                    partition.Current.LifecycleGeneration == identity.LifecycleGeneration && partition.Partition.StorageIndex == storageIndex)
+                    fileKnowledge = partition.Partition.Knowledge;
             }
             var bytes = await provider.Content.ReadVerifiedAsync(receipt.Response ?? throw new StorageCorruptionException("Missing accepted response."),
                 provider.Limits.MaxObjectBytes, ct);
@@ -212,6 +226,12 @@ public sealed partial class CellBridgeDocumentService
                     return Wrap(Failure(requestId, CellErrorCode.CoherencyFailure, "The accepted metadata operation changed during response preparation."), partition.Current);
                 current = current with { Current = partition.Current };
             }
+            else if (fileKnowledge is null)
+            {
+                // The second receipt read confirmed that this root is still current.
+                // Never acknowledge a recovered file save with the previous root's serial.
+                throw new StorageCorruptionException("The accepted file root has no matching partition.");
+            }
             if (!canAppend(response.DataElementPackage))
                 return Wrap(Failure(requestId, CellErrorCode.RequestNotSupported, "The accepted response exceeds the combined response budget."), current.Current);
             response.SubResponses[0].RequestId = requestId;
@@ -219,7 +239,7 @@ public sealed partial class CellBridgeDocumentService
             {
                 AcceptedSaves = identity.PartitionKind == 0
                     ? [new(id, receipt.ContentVersion, current.Current.Package, identity.OperationKey, true)
-                        { LifecycleGeneration = current.Current.LifecycleGeneration }] : [],
+                        { LifecycleGeneration = current.Current.LifecycleGeneration, FileKnowledge = fileKnowledge }] : [],
             };
         }
     }

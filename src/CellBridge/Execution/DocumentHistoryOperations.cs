@@ -231,7 +231,7 @@ public sealed partial class CellBridgeDocumentService
             };
             try
             {
-                var result = await stagingContent.PublishAsync(combined, cancellationToken);
+                var result = await PublishWithCollaborationFenceAsync(current.Head, actor, stagingContent, combined, cancellationToken);
                 if (result.Status == PublicationStatus.Reprepare) continue;
                 if (result.Status == PublicationStatus.Replay) return await RestoreReplayAsync(cancellationToken) ?? throw new StorageCorruptionException("Missing restore receipt.");
                 if (result.Status == PublicationStatus.ProtocolError) throw new DocumentOperationLockException(result.ErrorCode ?? "CoherencyFailure");

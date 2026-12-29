@@ -133,7 +133,8 @@ internal sealed class OfficeRealTimeAccess(CellBridgeDocumentService documents,
     public async ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
         CancellationToken cancellationToken)
     {
-        if (checks.Count is < 1 or > 33) throw new ArgumentOutOfRangeException(nameof(checks));
+        if (checks.Count is < 1 or > IOfficeRealTimeAuthorizer.BatchSize + 1)
+            throw new ArgumentOutOfRangeException(nameof(checks));
         var first = checks[0].Ticket;
         if (checks.Any(check => check.Ticket.ResourceId != first.ResourceId ||
             check.Ticket.LifecycleGeneration != first.LifecycleGeneration)) return new bool[checks.Count];
@@ -152,6 +153,26 @@ internal sealed class OfficeRealTimeAccess(CellBridgeDocumentService documents,
             var now = time.GetUtcNow();
             for (int i = 0; i < allowed.Length; i++) allowed[i] &= checks[i].Ticket.ExpiresUtc > now;
             return allowed;
+        }
+        catch (OfficeRealTimeAdmissionBusyException) { throw new OfficeRealTimeBusyException(); }
+    }
+
+    public async ValueTask<(bool Allowed, long StateVersion, long AuthorityGeneration)> ReadSnapshotAuthorityAsync(
+        OfficeRealTimeTicket requester, CancellationToken cancellationToken)
+    {
+        if (requester.ExpiresUtc <= time.GetUtcNow()) return default;
+        var admitted = await Admission.AcquireAsync(SubjectKey(requester.Actor.Identity.Subject), cancellationToken)
+            .ConfigureAwait(false);
+        using var lease = admitted.Lease;
+        if (lease is null) throw new OfficeRealTimeBusyException();
+        try
+        {
+            var authorized = await documents.AuthorizeOfficeRealTimeAsync(requester.ResourceId,
+                requester.LifecycleGeneration, requester.Actor, requester.ClientId, DocumentAccess.Read, true,
+                cancellationToken).ConfigureAwait(false);
+            return authorized is null || requester.ExpiresUtc <= time.GetUtcNow()
+                ? default
+                : (true, authorized.Control.Head.StateVersion, authorized.Control.Head.AuthorityGeneration);
         }
         catch (OfficeRealTimeAdmissionBusyException) { throw new OfficeRealTimeBusyException(); }
     }

@@ -114,7 +114,7 @@ public sealed class BrowserCoauthorTests
         await SetAccessAsync(fixture, id, Browser, ReadWrite);
         await SetAccessAsync(fixture, id, Office, ReadWrite);
         var initial = await ReadControlAsync(fixture, id);
-        var saveCount = CoordinationState.MaxCoauthorSessionParticipants + 2;
+        var saveCount = CoordinationState.MaxCoauthorExitReceipts + 2;
         const string officeText = "Paragraph from Office";
 
         await using (var session = await OpenOfficeAsync(fixture, download, enableRealTime: true))

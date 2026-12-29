@@ -98,7 +98,101 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
 
         Assert.Equal(recipientCount == 2 ? new[] { 3 } : new[] { 5, 2 }, batches);
         Assert.Equal(recipientCount, clients.Calls.Count);
-        Assert.Equal(1, broker.Observations);
+        Assert.Equal((recipientCount + 3) / 4, broker.Observations);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Distributed_collaboration_save_reports_are_authorized_without_broadcasting(bool enabled)
+    {
+        var clients = new FakeClients();
+        var broker = new FakeBackplane();
+        var authorizer = new AllowAllAuthorizer
+        {
+            Check = (ticket, access) => access != DocumentAccess.Write || ticket.Actor.Identity.Subject == "writer"
+        };
+        await using var store = new DistributedOfficeRealTimeSessionStore(authorizer,
+            new FakeHubContext(clients), broker, options: enabled ? new CellBridgeOptions() :
+                new CellBridgeOptions { EnableOfficeCollaboration = false });
+        var writer = await Connect(store, Guid.NewGuid(), "writer");
+        var reader = await Connect(store, writer.Ticket.ResourceId, "reader");
+        const string report = """{"Id":"{1CD3F263-C528-40EB-923A-12E70A96D984}","OnBehalfOfOcs":true}""";
+        const string latency = """{"Id":"{1CD3F263-C528-40EB-923A-12E70A96D984}","TD":15}""";
+
+        Assert.Equal(enabled, await store.SendUpdateNotificationAsync(writer.Ticket, writer.Context.ConnectionId, 4, report, default));
+        Assert.False(await store.SendUpdateNotificationAsync(reader.Ticket, reader.Context.ConnectionId, 4, report, default));
+        Assert.True(await store.SendUpdateNotificationAsync(reader.Ticket, reader.Context.ConnectionId, 4, latency, default));
+        Assert.False(reader.Context.Aborted);
+        await PollRoom(store, writer.Ticket.ResourceId);
+        Assert.Empty(clients.Calls);
+        Assert.Equal(0, (await broker.ReadSnapshotAsync(writer.Member.Room, default)).Snapshot!.Watermark);
+    }
+
+    [Fact]
+    public async Task Large_distributed_room_delivers_to_mixed_members_and_cleans_up_every_revoked_incarnation()
+    {
+        var broker = new FakeBackplane();
+        var firstHost = new FakeClients();
+        var secondHost = new FakeClients();
+        var revoked = new HashSet<string>();
+        var batchSizes = new List<int>();
+        bool Allowed(OfficeRealTimeTicket ticket, DocumentAccess access) =>
+            !revoked.Contains(ticket.Actor.Identity.Subject) &&
+            (access != DocumentAccess.Write || !ticket.Actor.Identity.Subject.StartsWith("reader-", StringComparison.Ordinal));
+        var authorizer = new AllowAllAuthorizer
+        {
+            Check = Allowed,
+            Batch = checks =>
+            {
+                batchSizes.Add(checks.Count);
+                return Task.FromResult(checks.Select(check => Allowed(check.Ticket, check.RequiredAccess)).ToArray());
+            }
+        };
+        await using var first = new DistributedOfficeRealTimeSessionStore(authorizer, new FakeHubContext(firstHost), broker);
+        await using var second = new DistributedOfficeRealTimeSessionStore(authorizer, new FakeHubContext(secondHost), broker);
+        var sender = await Connect(first, Guid.NewGuid(), "writer");
+        var peers = new List<Connected>();
+        for (int i = 0; i < 134; i++)
+            peers.Add(await Connect(first, sender.Ticket.ResourceId, (i % 2 == 0 ? "reader-" : "writer-") + i));
+        var remote = await Connect(second, sender.Ticket.ResourceId, "reader-remote");
+        const string payload = """{"Version":2,"ClientType":0,"PresenceType":3,"SeqNum":2,"SessionId":"session"}""";
+        Assert.True(await first.SendUpdateNotificationAsync(sender.Ticket, sender.Context.ConnectionId, 8, payload, default));
+        await PollRoom(first, sender.Ticket.ResourceId);
+        await PollRoom(second, sender.Ticket.ResourceId);
+        Assert.Equal(peers.Select(peer => peer.Context.ConnectionId).Order(),
+            firstHost.Calls.Select(call => call.ConnectionId).Order());
+        Assert.Equal(remote.Context.ConnectionId, Assert.Single(secondHost.Calls).ConnectionId);
+        Assert.All(firstHost.Calls.Concat(secondHost.Calls), call =>
+            Assert.Equal(new object?[] { 8, payload }, call.Arguments));
+
+        foreach (var peer in peers.Append(remote))
+            await broker.MutateAsync(peer.Member, broker.Epoch, peer.Context.ConnectionId, "presence",
+                ClientKey(peer.Ticket.ClientId), "presenceUpdated", "{}", default);
+        var snapshot = await first.GetCompletePresenceStateAsync(sender.Ticket, sender.Context.ConnectionId, default);
+        Assert.Equal(peers.Append(remote).Select(peer => ClientKey(peer.Ticket.ClientId)).Order(), snapshot.Keys.Order());
+        Assert.Contains(IOfficeRealTimeAuthorizer.BatchSize + 1, batchSizes);
+        Assert.All(batchSizes, size => Assert.InRange(size, 1, IOfficeRealTimeAuthorizer.BatchSize + 1));
+
+        revoked.UnionWith(peers.Select(peer => peer.Ticket.Actor.Identity.Subject));
+        snapshot = await first.GetCompletePresenceStateAsync(sender.Ticket, sender.Context.ConnectionId, default);
+        Assert.Equal(ClientKey(remote.Ticket.ClientId), Assert.Single(snapshot.Keys));
+
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var storeType = typeof(DistributedOfficeRealTimeSessionStore);
+        var rooms = (System.Collections.IDictionary)storeType.GetField("_rooms", flags)!.GetValue(first)!;
+        await (Task)storeType.GetMethod("AuthorizeRoomAsync", flags)!
+            .Invoke(first, [rooms[sender.Member.Room], CancellationToken.None])!;
+        Assert.All(peers, peer => Assert.True(peer.Context.Aborted));
+        Assert.False(sender.Context.Aborted);
+        Assert.False(remote.Context.Aborted);
+        var drain = storeType.GetMethod("DrainCleanupAsync", flags)!;
+        await (Task)drain.Invoke(first, [CancellationToken.None])!;
+        Assert.Equal(peers.Count + 2 - 32, (await broker.ObserveMembersAsync(sender.Member.Room, default)).Members.Count);
+        for (int start = 32; start < peers.Count; start += 32)
+            await (Task)drain.Invoke(first, [CancellationToken.None])!;
+        Assert.Equal(new[] { remote.Member.Incarnation, sender.Member.Incarnation }.Order(),
+            (await broker.ObserveMembersAsync(sender.Member.Room, default)).Members.Select(member => member.Incarnation).Order());
     }
 
     [Theory]

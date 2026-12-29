@@ -1,0 +1,79 @@
+using System.Diagnostics.CodeAnalysis;
+using CellBridge.Storage;
+using CellBridge.Storage.Abstractions;
+
+namespace CellBridge.AspNetCore;
+
+internal sealed record OfficeCollaborationScope(Guid Resource, long Generation, uint ContentVersion,
+    DocumentAuthorizationBinding? Policy, string Path, DateTimeOffset Expires, CollaborationChange Change)
+{
+    internal bool Permits(DocumentHead head, DateTimeOffset now) =>
+        head.ResourceId == Resource && head.LifecycleGeneration == Generation && head.Path == Path &&
+        head.Security.AuthorizationPolicy == Policy && now < Expires;
+}
+
+public sealed partial class CellBridgeDocumentService
+{
+    // The repository compares the room cursor under the same guard as the document head.
+    private ValueTask<PublicationResult> PublishWithCollaborationFenceAsync(DocumentHead head, CellBridgeActor actor,
+        DocumentStagingContent staging, PreparedDocumentPublication publication, CancellationToken cancellationToken)
+    {
+        if (actor.CollaborationScope is { } scope)
+        {
+            // Staging may outlive the ticket. Check the original room version here,
+            // before publication, so receipt recovery can still read the new version.
+            if (!scope.Permits(head, _authorizationTime.GetUtcNow()))
+                return ValueTask.FromResult(new PublicationResult(PublicationStatus.ProtocolError, head)
+                {
+                    ErrorCode = "AccessDenied",
+                });
+            if (head.ContentVersion != scope.ContentVersion)
+                return ValueTask.FromResult(new PublicationResult(PublicationStatus.ProtocolError, head)
+                {
+                    ErrorCode = "CoherencyFailure",
+                    ErrorMessage = "The selected collaboration version changed.",
+                });
+            publication = publication with { Collaboration = scope.Change };
+        }
+        return staging.PublishAsync(publication, cancellationToken);
+    }
+
+    internal static bool SupportsOfficeCollaboration(DocumentHead head) =>
+        head.Package.HostFileExtension is null && head.Package.ZipIndexSha256 is not null &&
+        OfficeDocumentFormat.ForPath(head.Path)?.Extension is ".xlsx" or ".pptx" or ".docx";
+
+    internal async ValueTask<(OfficeRealTimeAdmission Admission, DocumentAccess Access)?> AuthorizeOfficeCollaborationAsync(Guid resourceId,
+        long lifecycleGeneration, CellBridgeActor actor, CancellationToken cancellationToken,
+        DocumentAccess requiredAccess = DocumentAccess.None, Func<DocumentHead, bool>? matchesTicket = null)
+    {
+        // Discovery probes both capabilities unless the host has already capped the actor at read.
+        var requested = requiredAccess == DocumentAccess.None && actor.AccessLimit?.Access == DocumentAccess.Read
+            ? DocumentAccess.Read : requiredAccess;
+        var required = DocumentAccess.Read | requiredAccess;
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            var observed = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
+            if (!MatchesDocument(observed)) return null;
+
+            var authorized = await AuthorizeActorAsync(actor, observed.Head, requested, cancellationToken,
+                fresh: true).ConfigureAwait(false);
+
+            // Stored grants and immutable policies are evaluated entirely from the
+            // observed snapshot. Only an external authority can await a separate decision.
+            var current = SupportsOfficeRealTimeSnapshots ? observed :
+                await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
+            if (!MatchesDocument(current)) return null;
+            if (!SameAuthorizationState(observed.Head, current.Head)) continue;
+            var access = Access(authorized, current.Head);
+            if ((access & required) != required) return null;
+
+            return (new(authorized, DocumentControlReducer.ExpireForPublication(current).Current), access);
+        }
+
+        throw new OfficeRealTimeAdmissionBusyException();
+
+        bool MatchesDocument([NotNullWhen(true)] DocumentControlRead? read) => read is { Head.IsDeleted: false } &&
+            read.Head.ResourceId == resourceId && read.Head.LifecycleGeneration == lifecycleGeneration &&
+            SupportsOfficeCollaboration(read.Head) && (matchesTicket is null || matchesTicket(read.Head));
+    }
+}

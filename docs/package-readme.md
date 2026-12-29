@@ -379,24 +379,30 @@ metadata is independent of negotiated Office protocol versions. Imported files
 and custom templates remain unchanged. See the embedding guide below for usage.
 
 Desktop Word, Excel and PowerPoint have been tested for authenticated editing,
-saving and reopening on a PostgreSQL-backed host. Bounded two-desktop tests
-verified saved-change propagation; they do not establish reliable startup,
-character-by-character delivery or production concurrency. RTC is enabled by
-default. Multiple hosts require Redis coordination and shared document storage;
-multi-host validation uses simulated protocol/SignalR traffic rather than native
-Office. OneNote desktop synchronization and Office Online Server integration
-remain unqualified. True partial and unsupported non-file uploads are rejected.
+saving and reopening on a PostgreSQL-backed host. Native two-writer runs on
+Windows verified OCS in Excel, PowerPoint and Word for eligible files. Word OCS
+covers single-section text and direct formatting. Other Word documents use
+MS-FSSHTTP.
+
+OCS is enabled by default through `EnableOfficeCollaboration`. PostgreSQL and
+SQL Server store pending edits across host restarts. Multiple hosts use a shared
+document database, content, Data Protection configuration and canonical HTTPS URL.
+Office RTC uses Redis coordination across hosts. Multi-host tests covered
+simulated clients and desktop Excel, Word and PowerPoint on Windows.
+OneNote desktop synchronization and
+Office Online Server integration remain unqualified. True partial and
+unsupported non-file uploads are rejected.
 Shared base-lock authority, recoverable external publication and
 conditional document lifecycle APIs are available for hosts to adopt. Their
 presence does not qualify every external backend or desktop client.
 
-This beta requires the normalized document schema version 1. Run setup with
-hosts stopped against a fresh database or the current migration history.
-Setup rejects earlier document schemas and preserves existing data in place.
-Keep prior binaries, database backups and all referenced content together.
+This beta requires document schema version 2. Run setup with hosts stopped.
+Setup initializes a fresh database or upgrades normalized schema version 1 in
+place. Keep prior binaries, database backups and all referenced content together.
 
 - [Hosting and provider contracts](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/storage-providers.md)
 - [Embedding in another host](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/package-integration.md)
+- [Office collaboration setup](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/package-integration.md#office-collaboration)
 - [Capabilities and limitations](https://github.com/PatrickMatthiesen/cellbridge/blob/main/README.md)
 - [Multi-host RTC setup and limits](https://github.com/PatrickMatthiesen/cellbridge/blob/main/docs/multi-host-rtc.md)
 - [Package consumer example](https://github.com/PatrickMatthiesen/cellbridge/tree/main/examples/NuGetConsumer)

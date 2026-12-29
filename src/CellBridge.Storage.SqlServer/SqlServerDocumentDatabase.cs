@@ -49,11 +49,11 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
         await CheckDurabilityAsync(db, ct);
     }
 
-    internal static async Task CheckSchemaVersionAsync(SqlServerDocumentDbContext db, CancellationToken ct)
+    internal static async Task CheckSchemaVersionAsync(SqlServerDocumentDbContext db, CancellationToken ct, int expectedVersion = 2)
     {
         var versions = await db.SchemaVersions.AsNoTracking().OrderBy(row => row.Id).Take(2).ToListAsync(ct);
-        if (versions.Count != 1 || versions[0] is not { Id: 1, Version: 1 })
-            throw new StorageUnavailableException("Document schema version 1 is required. Run explicit storage initialization.");
+        if (versions.Count != 1 || versions[0].Id != 1 || versions[0].Version != expectedVersion)
+            throw new StorageUnavailableException($"Document schema version {expectedVersion} is required. Run explicit storage initialization.");
     }
 
     internal static async Task CheckSchemaLayoutAsync(SqlServerDocumentDbContext db, CancellationToken ct)
@@ -73,7 +73,10 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
             if (!actual.TryGetValue((table.Name, column.Name), out var stored) ||
                 (table.Name == "repository_revisions" && !column.IsNullable && stored.IsNullable) ||
                 (column.StoreType is "varchar(64)" or "char(64)" &&
-                    (stored.TypeName != column.StoreType[..^4] || stored.ByteLength != 64 || stored.Collation != RepositoryModel.BinaryKeyCollation)))
+                    (stored.TypeName != column.StoreType[..^4] || stored.ByteLength != 64 || stored.Collation != RepositoryModel.BinaryKeyCollation)) ||
+                (table.Name is "repository_collaboration" or "repository_collaboration_pages" &&
+                    (stored.IsNullable != column.IsNullable || column.StoreType != stored.StoreType ||
+                        column.Name == "Key" && stored.Collation != RepositoryModel.BinaryKeyCollation)))
                 throw new StorageUnavailableException("The document database does not match the normalized storage schema.");
         }
 
@@ -84,13 +87,34 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
                     (N'cellbridge_documents.objects', N'objects_length'),
                     (N'cellbridge_documents.chunks', N'chunks_ordinal'),
                     (N'cellbridge_documents.chunks', N'chunks_length'),
-                    (N'cellbridge_documents.repository_revisions', N'CK_repository_revisions_projection')
+                    (N'cellbridge_documents.repository_revisions', N'CK_repository_revisions_projection'),
+                    (N'cellbridge_documents.repository_collaboration_pages', N'CK_repository_collaboration_pages_key'),
+                    (N'cellbridge_documents.repository_collaboration_pages', N'CK_repository_collaboration_pages_data')
                 ) AS expected(table_name, constraint_name)
                 WHERE NOT EXISTS (
                     SELECT 1 FROM sys.check_constraints
                     WHERE parent_object_id = OBJECT_ID(expected.table_name, N'U')
                         AND name = expected.constraint_name AND is_disabled = 0 AND is_not_trusted = 0
                         AND is_not_for_replication = 0
+                )
+            ) AND EXISTS (
+                SELECT 1 FROM sys.foreign_keys
+                WHERE parent_object_id = OBJECT_ID(N'cellbridge_documents.repository_collaboration_pages', N'U')
+                    AND referenced_object_id = OBJECT_ID(N'cellbridge_documents.repository_collaboration', N'U')
+                    AND name = N'FK_repository_collaboration_pages_room' AND delete_referential_action = 1
+                    AND is_disabled = 0 AND is_not_trusted = 0 AND is_not_for_replication = 0
+            ) AND NOT EXISTS (
+                SELECT 1 FROM (VALUES
+                    (N'cellbridge_documents.repository_collaboration', N'PK_repository_collaboration', 1),
+                    (N'cellbridge_documents.repository_collaboration', N'IX_repository_collaboration_expires', 0),
+                    (N'cellbridge_documents.repository_collaboration_pages', N'PK_repository_collaboration_pages', 1),
+                    (N'cellbridge_documents.repository_collaboration_pages', N'IX_repository_collaboration_pages_version', 0)
+                ) AS expected(table_name, index_name, is_primary)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM sys.indexes idx
+                    WHERE idx.object_id = OBJECT_ID(expected.table_name, N'U') AND idx.name = expected.index_name
+                        AND idx.is_primary_key = expected.is_primary AND idx.has_filter = 0
+                        AND idx.is_disabled = 0 AND idx.is_hypothetical = 0
                 )
             ) AND EXISTS (
                 SELECT 1 FROM sys.indexes idx
@@ -122,6 +146,12 @@ internal sealed partial class SqlServerDocumentDatabase : IDocumentDatabase<SqlS
         public short ByteLength { get; set; }
         public string? Collation { get; set; }
         public bool IsNullable { get; set; }
+        public string StoreType => TypeName switch
+        {
+            "varchar" => $"varchar({ByteLength})",
+            "varbinary" when ByteLength == -1 => "varbinary(max)",
+            _ => TypeName,
+        };
     }
 
     public static async Task CheckDurabilityAsync(SqlServerDocumentDbContext db, CancellationToken ct)

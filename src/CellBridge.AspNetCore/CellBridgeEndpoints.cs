@@ -65,6 +65,8 @@ public static class CellBridgeEndpoints
         provider.Require(requireDurability, multipleInstances);
         var options = new CellBridgeOptions { EnableOfficeRealTime = !external };
         configure?.Invoke(options);
+        // Discovery and RTC must advertise only the services this repository can host.
+        options.EnableOfficeCollaboration &= provider.Documents is ICollaborationRepository;
         if (external && options.EnableOfficeRealTime)
             throw new ArgumentException("Office RTC requires stored grants or an immutable versioned policy. Disable RTC with ordinary external authorization.",
                 nameof(CellBridgeOptions.EnableOfficeRealTime));
@@ -83,7 +85,18 @@ public static class CellBridgeEndpoints
         services.AddSingleton(provider);
         services.AddAuthorization();
         services.TryAddSingleton<ICellBridgeAuthorizationPolicy, StoredGrantAuthorizationPolicy>();
-        services.AddSingleton<CellBridgeDocumentService>();
+        if (options.EnableOfficeCollaboration)
+        {
+            services.AddSingleton((ICollaborationRepository)provider.Documents);
+            services.AddOfficeCollaboration();
+            services.AddSingleton(sp =>
+            {
+                var service = ActivatorUtilities.CreateInstance<CellBridgeDocumentService>(sp);
+                service.CollectOfficeCollaborationIds = true;
+                return service;
+            });
+        }
+        else services.AddSingleton<CellBridgeDocumentService>();
         services.AddSingleton<CellBridgeRequestProcessor>();
         services.AddSingleton(sp => new CellBridgeInProcessHost(sp));
         if (options.EnableOfficeRealTime) services.AddOfficeRealTime(multipleInstances);
@@ -97,6 +110,7 @@ public static class CellBridgeEndpoints
         var office = CellBridgeOfficeFormsAuthentication.MapCompletion(app);
         var entra = EntraAuthentication.MapNativeCookieExchange(app);
         app.MapOfficeRealTime();
+        app.MapOfficeCollaboration();
         var routes = app.MapGroup("").WithMetadata(new CellBridgeOfficeFormsAuthentication.OfficeEndpointMetadata());
         routes.AddEndpointFilter(async (context, next) => CellBridgePublicOrigin.Resolve(context.HttpContext) is null
             ? Results.BadRequest() : await next(context));
@@ -151,7 +165,7 @@ public static class CellBridgeEndpoints
         routes.MapPost("/_vti_bin/cellstorage.svc/{**suffix}", (HttpContext context, CellBridgeDocumentService service) => HandleCellStoragePost(context, service));
         var options = app.ServiceProvider.GetRequiredService<CellBridgeOptions>();
         routes.MapMethods("/shared/{**documentPath}",
-            options.EnableOfficeRealTime || options.EnableOneNoteDiscovery
+            options.EnableOfficeRealTime || options.EnableOfficeCollaboration || options.EnableOneNoteDiscovery
                 ? ["GET", "HEAD", "OPTIONS", "POST", "PROPFIND"]
                 : ["GET", "HEAD", "OPTIONS", "POST"], HandleSharedRequest)
             .WithMetadata(new OfficeDiscoveryEndpointMetadata(ServiceEndpoint: false));
@@ -243,7 +257,8 @@ private static async Task<IResult> HandleSharedRequest(HttpContext context, Cell
         });
     if (context.Request.Method.Equals("PROPFIND", StringComparison.OrdinalIgnoreCase))
     {
-        bool fileDiscovery = options.EnableOfficeRealTime || OfficeDocumentDiscovery.IsOneNoteFile(path);
+        bool fileDiscovery = options.EnableOfficeRealTime || options.EnableOfficeCollaboration ||
+            OfficeDocumentDiscovery.IsOneNoteFile(path);
         if (!fileDiscovery && !allowNotebook)
             return Results.StatusCode(StatusCodes.Status405MethodNotAllowed);
         return await HandleAdmittedRequest(context, actor,
@@ -262,8 +277,9 @@ private static IResult Discovery(HttpContext context, bool serviceEndpoint = fal
     // MS-FSSHTTP 3.1.4.10 requires at least 1.1 for GetVersions.
     // Microsoft 365's observed native history workflow uses discovery 1.5.
     context.Response.Headers["X-MSFSSHTTP"] = "1.5";
-    // Opt-in RTC storage discovery marker observed in native OneDrive traffic.
-    if (context.RequestServices.GetRequiredService<CellBridgeOptions>().EnableOfficeRealTime)
+    // Office requests collaboration properties after this storage discovery exchange.
+    var options = context.RequestServices.GetRequiredService<CellBridgeOptions>();
+    if (options.EnableOfficeRealTime || options.EnableOfficeCollaboration)
     {
         context.Response.Headers["MS-Storage"] = "1";
         // Native Office uses DAV metadata discovery alongside FSSHTTP authoring.
@@ -280,9 +296,7 @@ private static IResult Discovery(HttpContext context, bool serviceEndpoint = fal
     context.Response.Headers["X-FORMS_BASED_AUTH_ACCEPTED"] = "t";
     context.Response.Headers["X-MSGETWEBURL"] = PublicOrigin(context) + context.Request.PathBase.ToUriComponent() + "/shared/";
     context.Response.Headers["Public-Extension"] = "http://schemas.microsoft.com/repl-2";
-    var methods = serviceEndpoint ? "OPTIONS,POST"
-        : context.RequestServices.GetRequiredService<CellBridgeOptions>().EnableOfficeRealTime
-            ? "OPTIONS,GET,HEAD,POST,PROPFIND" : "OPTIONS,GET,HEAD,POST";
+    var methods = serviceEndpoint ? "OPTIONS,POST" : "OPTIONS,GET,HEAD,POST";
     context.Response.Headers["Allow"] = methods;
     context.Response.Headers["Public"] = methods;
     return Results.Ok();
@@ -470,10 +484,15 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
 
     await using var querySpool = parts is null ? null : new QueryResponseSpool(service.Provider.Limits.MaxGraphBytes);
     var execution = await ctx.RequestServices.GetRequiredService<CellBridgeRequestProcessor>()
-        .ExecuteAsync(request, PublicOrigin(ctx), actor, ctx.RequestAborted, ctx.Request.PathBase.Value ?? "", querySpool);
+        .ExecuteAsync(request, PublicOrigin(ctx), actor, ctx.RequestAborted, ctx.Request.PathBase.Value ?? "", querySpool,
+            allowOfficeCollaboration: ctx.Request.IsHttps);
     ctx.RequestAborted.ThrowIfCancellationRequested();
     var response = execution.Response;
 
+    // Raw SOAP evidence must not persist the credentials returned by PropertyGet.
+    bool captureResponse = options.CaptureDirectory is not null &&
+        !(options.EnableOfficeCollaboration && request.Requests.Any(file =>
+            file.SubRequests.Any(sub => sub.Type == SubRequestType.Properties)));
     if (options.CaptureDirectory is not null)
         await captures.WriteTextAsync(captureId, ".summary.json",
             WireCaptureSummary.Create(request, response), ctx.RequestAborted);
@@ -481,7 +500,7 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
     if (querySpool is not null)
     {
         var mtom = response.PrepareMtomMessage();
-        if (options.CaptureDirectory is not null)
+        if (captureResponse)
         {
             await captures.WriteStreamingAsync(captureId, ".response.bin", mtom.ContentLength,
                 stream => mtom.WriteToAsync(stream, ctx.RequestAborted).AsTask(), ctx.RequestAborted);
@@ -499,7 +518,7 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
 
     string envelope = response.ToSoapEnvelope();
     log.LogInformation("FSSHTTP response id={CaptureId} chars={Length}", captureId, envelope.Length);
-    if (options.CaptureDirectory is not null)
+    if (captureResponse)
     {
         await captures.WriteTextAsync(captureId, ".response.bin", envelope, ctx.RequestAborted);
         await captures.WriteTextAsync(captureId, ".response.content-type.txt", response.SoapContentType, ctx.RequestAborted);

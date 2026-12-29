@@ -120,7 +120,11 @@ public sealed partial class CellBridgeDocumentService
         {
             staged.Position = 0;
             if (hostExtension is null)
-                validatedDoc = await OfficePackageValidation.ValidateWholeFileAsync(staged, before.Head.Path, provider.Limits.MaxDocumentBytes, cancellationToken);
+            {
+                validatedDoc = await OfficePackageValidation.ValidateWholeFileAsync(staged, before.Head.Path,
+                    provider.Limits.MaxDocumentBytes, cancellationToken,
+                    CollectOfficeCollaborationIds && sha256 != before.Head.Package.ContentSha256);
+            }
             else if (before.Head.Package.IsOneNoteOnline)
                 await OneNoteOnlinePackage.ReadAsync(staged, hostExtension, provider.Limits, cancellationToken);
             else
@@ -218,7 +222,7 @@ public sealed partial class CellBridgeDocumentService
         }
 
         PublicationResult result;
-        try { result = await stagingContent.PublishAsync(publication, cancellationToken); }
+        try { result = await PublishWithCollaborationFenceAsync(before.Head, actor, stagingContent, publication, cancellationToken); }
         catch (Exception error) when (error is StorageUnavailableException || error is OperationCanceledException && cancellationToken.IsCancellationRequested)
         {
             if (await ReplayAsync(CancellationToken.None) is { } accepted) return accepted;

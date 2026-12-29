@@ -20,7 +20,8 @@ public sealed record CellStorageExecution(CellStorageResponse Response, Immutabl
 /// <summary>Executes parsed MS-FSSHTTP requests without an HTTP endpoint or transport dependency.</summary>
 public sealed partial class CellBridgeRequestProcessor(CellBridgeDocumentService service,
     ILogger<CellBridgeRequestProcessor>? logger = null, CellBridgeOptions? options = null,
-    IOfficeRealTimePropertiesProvider? realTimeProperties = null)
+    IOfficeRealTimePropertiesProvider? realTimeProperties = null,
+    IOfficeCollaborationPropertiesProvider? collaborationProperties = null)
 {
     /// <summary>Executes requests against existing documents, checking permissions and dependencies before saving changes.</summary>
     public Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, string publicOrigin,
@@ -30,10 +31,11 @@ public sealed partial class CellBridgeRequestProcessor(CellBridgeDocumentService
     /// <summary>Executes using application-relative state paths beneath a decoded HTTP mount path.</summary>
     public Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, string publicOrigin,
         CellBridgeActor actor, CancellationToken cancellationToken, string applicationPathBase) =>
-        ExecuteAsync(request, publicOrigin, actor, cancellationToken, applicationPathBase, null);
+        ExecuteAsync(request, publicOrigin, actor, cancellationToken, applicationPathBase, null, allowOfficeCollaboration: true);
 
     internal async Task<CellStorageExecution> ExecuteAsync(CellStorageRequest request, string publicOrigin,
-        CellBridgeActor actor, CancellationToken cancellationToken, string applicationPathBase, QueryResponseSpool? querySpool)
+        CellBridgeActor actor, CancellationToken cancellationToken, string applicationPathBase, QueryResponseSpool? querySpool,
+        bool allowOfficeCollaboration = false)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(actor);
@@ -47,6 +49,8 @@ public sealed partial class CellBridgeRequestProcessor(CellBridgeDocumentService
                 slash >= 0 && slash != publicOrigin.Length - 1))
             throw new ArgumentException("An HTTP(S) origin without credentials, path, query or fragment is required.", nameof(publicOrigin));
         var publicBase = publicOrigin.TrimEnd('/') + DocumentUrlPaths.ValidateMount(applicationPathBase);
+        var ocsProperties = options?.EnableOfficeCollaboration == true && allowOfficeCollaboration &&
+            origin.Scheme == "https" ? collaborationProperties : null;
         var log = logger ?? NullLogger<CellBridgeRequestProcessor>.Instance;
         var accepted = ImmutableArray.CreateBuilder<AcceptedSave>();
         bool hasAcceptedSave = false;
@@ -169,7 +173,8 @@ public sealed partial class CellBridgeRequestProcessor(CellBridgeDocumentService
                         }
                         else if (OuterDocumentOperations.Handles(subRequest.Type))
                             await OuterDocumentOperations.ExecuteAsync(service, doc.ResourceId, subRequest, subResponse,
-                                publicBase, operationActor, cancellationToken, options?.DocumentLibrary(publicBase), realTimeProperties);
+                                publicBase, operationActor, cancellationToken, options?.DocumentLibrary(publicBase),
+                                realTimeProperties, ocsProperties);
                         else
                         {
                             // A status request in this batch must not acknowledge a newer browser save.

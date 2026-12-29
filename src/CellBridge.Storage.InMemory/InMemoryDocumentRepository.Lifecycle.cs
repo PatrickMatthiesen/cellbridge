@@ -19,6 +19,7 @@ public sealed partial class InMemoryDocumentRepository
             if (DocumentControlReducer.ValidateWrite(Control(entry), command.Admission, command.LockAttributes) is { } error)
                 return new(entry.Head, false, error);
             if (entry.Head.PathKey == command.NewPathKey && entry.Head.Path == command.NewPath) return new(entry.Head, false);
+            if (entry.Collaboration?.State is { Pending: true }) return new(entry.Head, false, "CoherencyFailure");
             var retiring = entry.Head.PathKey != command.NewPathKey && !entry.RetiredPaths.Contains(entry.Head.PathKey);
             var reactivating = entry.Head.PathKey != command.NewPathKey && entry.RetiredPaths.Contains(command.NewPathKey);
             var metadataDelta = entry.OwnedPaths.Contains(command.NewPathKey) ? 0 : Encoding.UTF8.GetByteCount(command.NewPathKey);
@@ -47,6 +48,7 @@ public sealed partial class InMemoryDocumentRepository
                     _catalog.Remove(entry.Head.PathKey);
                     _catalog.Add(next.PathKey, entry);
                 }
+                SetCollaborationRoom(entry, null);
                 Volatile.Write(ref entry.Head, next);
             }
             return new(next, true);
@@ -71,6 +73,7 @@ public sealed partial class InMemoryDocumentRepository
                 var delete = (DocumentLifecycleCommand.Delete)command;
                 if (head.IsDeleted) return new(head.DeletedFromStateVersion == command.ExpectedStateVersion, head);
                 if (head.StateVersion != command.ExpectedStateVersion || entry.Deliveries.Count != 0 ||
+                    entry.Collaboration?.State is { Pending: true } ||
                     delete.ExpectedAuthorityGeneration is { } authority && head.AuthorityGeneration != authority ||
                     delete.ExpectedCoordinationGeneration is { } coordination && entry.Coordination.Generation != coordination)
                     return new(false, head);
@@ -81,6 +84,7 @@ public sealed partial class InMemoryDocumentRepository
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     _catalog.Remove(head.PathKey);
+                    SetCollaborationRoom(entry, null);
                     Volatile.Write(ref entry.Head, deleted);
                 }
                 return new(true, deleted);

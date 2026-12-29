@@ -53,7 +53,13 @@ protocol version 12 with minimum version 11. The HTTP endpoint uses the
 `SharePoint13_11` compatibility profile and writes version 13 with minimum 11.
 
 A complete QueryChanges response includes the storage index and a Knowledge
-structure as well as its data-element package. Bounded complete-element pages
+structure as well as its data-element package. When client knowledge covers
+every selected element, a version 14 request receives an empty package
+and a null index ID. Desktop Office resolves the ID against that package.
+Naming an absent index made Word and PowerPoint discard their knowledge and
+repeat the download. Versions 12 and 13 retain the known index ID.
+
+Bounded complete-element pages
 set `PartialResult` and withhold knowledge for omitted elements and the final
 waterline. The final page returns the storage index. Clients continue using
 returned knowledge; each page selects the
@@ -186,9 +192,10 @@ continues to take precedence.
 
 The [protocol requirements ledger](protocol-requirements.md) records normative
 requirements, selected fallbacks, fixture scope and unresolved acceptance checks.
-OneNote desktop synchronization and Office RTC collaboration remain unqualified.
-The bounded two-desktop saved-change checks are recorded in
-[client coverage](interoperability.md#client-coverage).
+See [client coverage](interoperability.md#client-coverage) for saved-change
+checks and [Office collaboration](interoperability.md#office-collaboration) for
+native OCS runs. [Multi-host RTC](multi-host-rtc.md#qualification) describes
+the relay checks. OneNote has separate [desktop coverage](onenote-online.md).
 
 - [MS-OCPROTO](https://learn.microsoft.com/en-us/openspecs/office_protocols/ms-ocproto/)
 - [MS-FSSHTTP](https://learn.microsoft.com/en-us/openspecs/sharepoint_protocols/ms-fsshttp/)

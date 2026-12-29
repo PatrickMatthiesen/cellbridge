@@ -179,7 +179,7 @@ public sealed partial class PortableArchive
                 string.IsNullOrWhiteSpace(grant.Key) || (grant.Value & ~(DocumentAccess.Read | DocumentAccess.Write)) != 0) ||
             coordination.SchemaOwners.IsDefault || coordination.CoauthorClients.IsDefault ||
             coordination.DeletedCoauthorParticipants.IsDefault ||
-            coordination.DeletedCoauthorParticipants.Length > CoordinationState.MaxCoauthorSessionParticipants ||
+            coordination.DeletedCoauthorParticipants.Length > CoordinationState.MaxCoauthorExitReceipts ||
             coordination.Generation < 0 ||
             coordination.DeletedCoauthorParticipants.Any(participant =>
                 string.IsNullOrWhiteSpace(participant.Client) || participant.Client.Length > 1024 ||

@@ -74,6 +74,8 @@ internal interface IOfficeRealTimeBackplane : IAsyncDisposable
         string epoch, long afterSequence, int maxEvents, int maxBytes, CancellationToken cancellationToken);
 
     Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,
+        IReadOnlyList<string> connectionIds, CancellationToken cancellationToken);
+    Task<OfficeRealTimeBackplaneMembersResult> ReapExpiredAsync(OfficeRealTimeRoomKey room,
         CancellationToken cancellationToken);
 
     Task<OfficeRealTimeBackplaneMutationResult> MutateAsync(OfficeRealTimeBackplaneMember member,

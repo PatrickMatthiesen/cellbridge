@@ -10,9 +10,9 @@ namespace CellBridge.AspNetCore;
 /// <summary>Redis-backed transient room state for explicitly multi-instance hosts.</summary>
 internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, IOfficeRealTimeBackplaneWakeSource
 {
-    private const int MaxRoomMembers = 32;
     private const int MaxSubjectMembers = 8;
     private const int MaxPrune = 32;
+    private const int MembershipBatchSize = 32;
     private const int MaxEvents = 256;
     private const int MaxEventBytes = 4 * 1024 * 1024;
     private const long EligibleEventAgeMs = 30_000;
@@ -117,7 +117,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         var roomKeys = RoomKeys(member.Room);
         member = Enrich(member);
         RedisResult result = await EvalAsync(ConnectScript, [.. roomKeys, member.SubjectIndexKey],
-            [Serialize(member), Guid.NewGuid().ToString("N"), MaxRoomMembers, MaxSubjectMembers,
+            [Serialize(member), Guid.NewGuid().ToString("N"), MaxSubjectMembers,
                 MaxPrune, RoomTtlMs, 10_000, MaxEvents, MaxEventBytes, EligibleEventAgeMs], cancellationToken).ConfigureAwait(false);
         return ParseConnect(result);
     }
@@ -144,9 +144,10 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     public async Task<OfficeRealTimeBackplaneSnapshotResult> ReadSnapshotAsync(OfficeRealTimeRoomKey room,
         CancellationToken cancellationToken)
     {
-        RedisResult result = await EvalAsync(SnapshotScript, RoomKeys(room),
-            [MaxPrune, RoomTtlMs, MaxEvents, MaxEventBytes, EligibleEventAgeMs], cancellationToken).ConfigureAwait(false);
-        return ParseSnapshot(result);
+        var reaped = await ReapExpiredAsync(room, cancellationToken).ConfigureAwait(false);
+        if (reaped.Status is not (OfficeRealTimeBackplaneStatus.Ok or OfficeRealTimeBackplaneStatus.Busy))
+            return new(reaped.Status, null);
+        return await ReadMembershipPagesAsync(room, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<OfficeRealTimeBackplaneEventsResult> ReadEventsAsync(OfficeRealTimeRoomKey room,
@@ -161,11 +162,62 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     }
 
     public async Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,
+        IReadOnlyList<string> connectionIds, CancellationToken cancellationToken)
+    {
+        if (connectionIds.Count is < 1 or > MembershipBatchSize) throw new ArgumentOutOfRangeException(nameof(connectionIds));
+        RedisValue[] arguments = connectionIds.Select(id => (RedisValue)id).ToArray();
+        RedisResult result = await EvalAsync(ObserveMembersScript, RoomKeys(room), arguments, cancellationToken, readOnly: true)
+            .ConfigureAwait(false);
+        return ParseMembers(result);
+    }
+
+    public async Task<OfficeRealTimeBackplaneMembersResult> ReapExpiredAsync(OfficeRealTimeRoomKey room,
         CancellationToken cancellationToken)
     {
-        RedisResult result = await EvalAsync(ObserveMembersScript, RoomKeys(room),
-            [MaxPrune, RoomTtlMs], cancellationToken).ConfigureAwait(false);
+        RedisResult result = await EvalAsync(ReapExpiredScript, RoomKeys(room),
+            [MaxPrune, RoomTtlMs, MaxEvents, MaxEventBytes, EligibleEventAgeMs], cancellationToken).ConfigureAwait(false);
         return ParseMembers(result);
+    }
+
+    private async Task<OfficeRealTimeBackplaneSnapshotResult> ReadMembershipPagesAsync(OfficeRealTimeRoomKey room,
+        CancellationToken cancellationToken)
+    {
+        var keys = RoomKeys(room);
+        var members = new List<OfficeRealTimeBackplaneMember>();
+        var presence = new List<OfficeRealTimeBackplanePresence>();
+        string epoch = "";
+        string version = "";
+        string cursor = "";
+        long watermark = 0;
+        long observedAt = 0;
+        do
+        {
+            var raw = await EvalAsync(ReadMembershipPageScript, keys,
+                [epoch, version, cursor, MembershipBatchSize], cancellationToken, readOnly: true)
+                .ConfigureAwait(false);
+            var page = (RedisResult[])raw!;
+            var status = ParseStatus(page[0].ToString());
+            if (status != OfficeRealTimeBackplaneStatus.Ok) return new(status, null);
+            if (epoch.Length == 0)
+            {
+                epoch = page[1].ToString();
+                version = page[2].ToString();
+                watermark = Number(page[3]);
+            }
+            observedAt = Number(page[4]);
+            cursor = page[5].ToString();
+            foreach (var value in (RedisResult[])page[6]!)
+                members.Add(JsonSerializer.Deserialize<OfficeRealTimeBackplaneMember>((byte[])value!, Json)!);
+            foreach (var value in (RedisResult[])page[7]!)
+                presence.Add(JsonSerializer.Deserialize<OfficeRealTimeBackplanePresence>((byte[])value!, Json)!);
+        }
+        while (cursor.Length > 0);
+
+        var live = members.Where(member => member.LeaseExpiresUnixMilliseconds > observedAt)
+            .Select(member => member.Incarnation).ToHashSet();
+        members.RemoveAll(member => !live.Contains(member.Incarnation));
+        presence.RemoveAll(entry => !live.Contains(entry.Incarnation));
+        return new(OfficeRealTimeBackplaneStatus.Ok, new(epoch, watermark, observedAt, members, presence));
     }
 
     public async Task<OfficeRealTimeBackplaneMutationResult> MutateAsync(OfficeRealTimeBackplaneMember member,
@@ -190,35 +242,39 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     public async Task<OfficeRealTimeBackplaneHeartbeatResult> HeartbeatAsync(
         IReadOnlyList<OfficeRealTimeBackplaneMember> members, CancellationToken cancellationToken)
     {
-        if (members.Count is < 1 or > MaxRoomMembers)
+        if (members.Count == 0)
             return new(OfficeRealTimeBackplaneStatus.Denied, new HashSet<Guid>(), 0);
         var room = members[0].Room;
-        var args = new RedisValue[2 + 2 * members.Count];
-        args[0] = 10_000;
-        args[1] = RoomTtlMs;
-        for (int i = 0; i < members.Count; i++)
+        if (members.Any(member => member.Room != room))
+            return new(OfficeRealTimeBackplaneStatus.Denied, new HashSet<Guid>(), 0);
+        var current = new HashSet<Guid>();
+        long now = 0;
+        var keys = RoomKeys(room);
+        for (int start = 0; start < members.Count; start += MembershipBatchSize)
         {
-            if (members[i].Room != room)
-                return new(OfficeRealTimeBackplaneStatus.Denied, new HashSet<Guid>(), 0);
-            args[2 + 2 * i] = members[i].ConnectionId;
-            args[3 + 2 * i] = members[i].Incarnation.ToString("D");
+            int count = Math.Min(MembershipBatchSize, members.Count - start);
+            var args = new RedisValue[2 + 2 * count];
+            args[0] = 10_000;
+            args[1] = RoomTtlMs;
+            for (int i = 0; i < count; i++)
+            {
+                args[2 + 2 * i] = members[start + i].ConnectionId;
+                args[3 + 2 * i] = members[start + i].Incarnation.ToString("D");
+            }
+            var result = ParseHeartbeat(await EvalAsync(HeartbeatScript, keys, args, cancellationToken).ConfigureAwait(false));
+            if (result.Status != OfficeRealTimeBackplaneStatus.Ok) return result;
+            current.UnionWith(result.CurrentIncarnations);
+            now = result.RedisTimeMilliseconds;
         }
-        RedisResult result = await EvalAsync(HeartbeatScript, RoomKeys(room), args, cancellationToken).ConfigureAwait(false);
-        return ParseHeartbeat(result);
+        return new(OfficeRealTimeBackplaneStatus.Ok, current, now);
     }
 
     public async Task<OfficeRealTimeBackplaneRemoveResult> RemoveAsync(OfficeRealTimeBackplaneMember member,
         string? presenceClientKey, string eventId, CancellationToken cancellationToken)
     {
-        byte[] eventTemplate = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            eventId, epoch = "", createdUtc = DateTimeOffset.UtcNow, redisTimeMilliseconds = 0L, sequence = 0L,
-            kind = "departure", clientKey = presenceClientKey ?? "",
-            method = "presenceUpdated", payloadJson = "{}",
-        }, Json);
         RedisResult result = await EvalAsync(RemoveScript, RoomKeys(member.Room),
             [member.Incarnation.ToString("D"), member.ConnectionId, presenceClientKey ?? "", eventId,
-                eventTemplate, MaxPrune, MaxEvents, MaxEventBytes, EligibleEventAgeMs, RoomTtlMs], cancellationToken).ConfigureAwait(false);
+                MaxPrune, MaxEvents, MaxEventBytes, EligibleEventAgeMs, RoomTtlMs], cancellationToken).ConfigureAwait(false);
         return ParseRemove(result);
     }
 
@@ -233,7 +289,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     }
 
     private async Task<RedisResult> EvalAsync(string script, RedisKey[] keys, RedisValue[] values,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool readOnly = false)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
@@ -258,7 +314,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         {
             // A dispatched mutation may have committed despite caller cancellation. Mark
             // the broker generation unhealthy; session code must invalidate and reconnect.
-            MarkReset("A Redis operation ended with an unknown outcome.");
+            if (!readOnly) MarkReset("A Redis operation ended with an unknown outcome.");
             if (pending is not null)
             {
                 try { await pending.ConfigureAwait(false); }
@@ -296,7 +352,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     private RedisKey[] RoomKeys(OfficeRealTimeRoomKey room)
     {
         string key = RoomKey(room);
-        return [$"{key}:meta", $"{key}:members", $"{key}:expiry", $"{key}:presence", $"{key}:events"];
+        return [$"{key}:meta", $"{key}:members", $"{key}:expiry", $"{key}:presence", $"{key}:events", $"{key}:clients"];
     }
     private string SubjectKey(string subject) => $"{_prefix}subject:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(subject)))}";
     private OfficeRealTimeBackplaneMember Enrich(OfficeRealTimeBackplaneMember member) => member with
@@ -317,16 +373,6 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
             ? new(status, NullIfEmpty(array[1].ToString()), (long)array[2])
             : new(status, null, 0);
     }
-
-    private static OfficeRealTimeBackplaneSnapshotResult ParseSnapshot(RedisResult result)
-    {
-        var array = (RedisResult[])result!;
-        var status = ParseStatus(array[0].ToString());
-        return new(status, status == OfficeRealTimeBackplaneStatus.Ok ? ParseSnapshotJson(array[1]) : null);
-    }
-
-    private static OfficeRealTimeBackplaneSnapshot ParseSnapshotJson(RedisResult json) =>
-        JsonSerializer.Deserialize<OfficeRealTimeBackplaneSnapshot>((byte[])json!, Json)!;
 
     private static OfficeRealTimeBackplaneEventsResult ParseEvents(RedisResult result)
     {
@@ -392,91 +438,151 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
     private static long Number(RedisResult value) => long.TryParse(value.ToString(), out long parsed) ? parsed : 0;
     private static string? NullIfEmpty(string value) => value.Length == 0 ? null : value;
 
-    private const string ConnectScript = """
-        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local presence=KEYS[4]; local events=KEYS[5]; local subject=KEYS[6]
+    // The lexicographic index maps a client ID to its connection and gives snapshots
+    // a stable cursor that lease heartbeats never reorder.
+    private const string RoomMembershipScript = """
+        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local presence=KEYS[4]; local events=KEYS[5]; local clients=KEYS[6]
+        local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
+        local epoch=redis.call('HGET',meta,'epoch')
+        local function touch(ttl)
+          for i=1,6 do redis.call('PEXPIRE',KEYS[i],ttl) end
+        end
+        local function indexed()
+          return redis.call('HGET',meta,'schema')=='2' and redis.call('ZCARD',clients)==redis.call('HLEN',members)
+        end
+        local function indexEntry(m)
+          return m.clientKey..':'..m.connectionId
+        end
+        local function alive(m)
+          return (tonumber(redis.call('ZSCORE',expiry,m.connectionId)) or 0)>now
+        end
+        """ + "\n";
+
+    private const string MembershipCleanupScript = RoomMembershipScript + """
         local eventPruned=0
-        local function clock() local t=redis.call('TIME'); return tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000) end
-        local function touch(ttl) for i=1,5 do redis.call('PEXPIRE',KEYS[i],ttl) end end
-        local function append(e,now,maxCount,maxBytes,eligible,prune)
-          local bytes=tonumber(redis.call('HGET',meta,'bytes') or '0')
-          local seq=tonumber(redis.call('HGET',meta,'seq') or '0')+1; e.sequence=seq; e.epoch=redis.call('HGET',meta,'epoch'); e.redisTimeMilliseconds=now
-          local encoded=cjson.encode(e)
-          while eventPruned<prune do local raw=redis.call('LINDEX',events,0); if not raw then break end; local old=cjson.decode(raw)
-            local mustTrim=now-tonumber(old.redisTimeMilliseconds or 0)>eligible or redis.call('LLEN',events)>=maxCount or bytes+#encoded>maxBytes
-            if not mustTrim then break end
-            redis.call('LPOP',events); bytes=bytes-#raw; eventPruned=eventPruned+1
+        local function remove(m,eventId,prune,maxCount,maxBytes,eligible)
+          local p=redis.call('HGET',presence,m.clientKey)
+          local hasPresence=p and cjson.decode(p).incarnation==m.incarnation
+          if hasPresence then
+            local seq=tonumber(redis.call('HGET',meta,'seq') or '0')+1
+            local e={eventId=eventId,epoch=epoch,sequence=seq,createdUtc=m.ticket.expiresUtc,redisTimeMilliseconds=now,
+              kind='departure',clientKey=m.clientKey,sender=m,method='presenceUpdated',payloadJson='{}'}
+            local encoded=cjson.encode(e)
+            local bytes=tonumber(redis.call('HGET',meta,'bytes') or '0')
+            while eventPruned<prune do
+              local raw=redis.call('LINDEX',events,0); if not raw then break end
+              local old=cjson.decode(raw)
+              if now-tonumber(old.redisTimeMilliseconds or 0)<=eligible and redis.call('LLEN',events)<maxCount and bytes+#encoded<=maxBytes then break end
+              redis.call('LPOP',events); bytes=bytes-#raw; eventPruned=eventPruned+1
+            end
+            redis.call('HSET',meta,'bytes',bytes)
+            local head=redis.call('LINDEX',events,0)
+            if head and now-tonumber(cjson.decode(head).redisTimeMilliseconds or 0)>eligible then return false end
+            if redis.call('LLEN',events)>=maxCount or bytes+#encoded>maxBytes or #encoded>81920 then return false end
+            redis.call('HDEL',presence,m.clientKey)
+            redis.call('HSET',meta,'seq',seq); redis.call('RPUSH',events,encoded); redis.call('HINCRBY',meta,'bytes',#encoded)
+            redis.call('PUBLISH',meta..':wake','1')
           end
-          redis.call('HSET',meta,'bytes',bytes)
-          local raw=redis.call('LINDEX',events,0)
-          if raw and now-tonumber(cjson.decode(raw).redisTimeMilliseconds or 0)>eligible then return false end
-          if redis.call('LLEN',events)>=maxCount or bytes+#encoded>maxBytes then return false end
-          if #encoded>81920 or bytes+#encoded>maxBytes then return false end
-          redis.call('HSET',meta,'seq',seq); redis.call('RPUSH',events,encoded); redis.call('HINCRBY',meta,'bytes',#encoded); redis.call('PUBLISH',meta..':wake','1'); return seq
+          redis.call('HDEL',members,m.connectionId)
+          redis.call('ZREM',clients,indexEntry(m))
+          redis.call('ZREM',expiry,m.connectionId)
+          redis.call('ZREM',m.subjectIndexKey,m.subjectIndexMember)
+          redis.call('HINCRBY',meta,'version',1)
+          return true
         end
-        local now=clock(); local maxPrune=tonumber(ARGV[5]); local lease=tonumber(ARGV[7]); local ttl=tonumber(ARGV[6])
-        local candidate=cjson.decode(ARGV[1]); local epoch=redis.call('HGET',meta,'epoch')
+        """ + "\n";
+
+    private const string ConnectScript = MembershipCleanupScript + """
+        local subject=KEYS[7]; local lease=tonumber(ARGV[6]); local ttl=tonumber(ARGV[5])
+        local candidate=cjson.decode(ARGV[1])
+        if (epoch and not indexed()) or (not epoch and redis.call('EXISTS',unpack(KEYS,2,6))>0) then
+          redis.call('UNLINK',unpack(KEYS,1,6)); return {'reset'}
+        end
         if not epoch then
-          if redis.call('EXISTS',KEYS[2])==1 or redis.call('EXISTS',KEYS[3])==1 or redis.call('EXISTS',KEYS[4])==1 or redis.call('EXISTS',KEYS[5])==1 then redis.call('DEL',unpack(KEYS,1,5)); return {'reset'} end
-          redis.call('HSET',meta,'epoch',ARGV[2],'seq',0,'bytes',0); epoch=ARGV[2]
+          epoch=ARGV[2]
+          redis.call('HSET',meta,'epoch',epoch,'schema',2,'version',0,'seq',0,'bytes',0)
+          touch(ttl)
         end
-        local expired=redis.call('ZRANGEBYSCORE',expiry,'-inf',now,'LIMIT',0,maxPrune+1)
-        local n=math.min(#expired,maxPrune)
-        for i=1,n do local conn=expired[i]; local raw=redis.call('HGET',members,conn)
-          if raw then local m=cjson.decode(raw); local p=redis.call('HGET',presence,m.clientKey); local hasPresence=p and cjson.decode(p).incarnation==m.incarnation
-            if hasPresence then local e={eventId=ARGV[2]..':'..conn..':'..m.incarnation,createdUtc=m.ticket.expiresUtc,kind='departure',clientKey=m.clientKey,sender=m,method='presenceUpdated',payloadJson='{}'}
-              if not append(e,now,tonumber(ARGV[8]),tonumber(ARGV[9]),tonumber(ARGV[10]),maxPrune) then touch(ttl); return {'busy'} end
-            end
-            redis.call('HDEL',members,conn); redis.call('ZREM',expiry,conn); redis.call('ZREM',m.subjectIndexKey,m.subjectIndexMember)
-            if hasPresence then redis.call('HDEL',presence,m.clientKey) end
-          else redis.call('ZREM',expiry,conn) end
+        if redis.call('HEXISTS',members,candidate.connectionId)==1 then return {'denied'} end
+        local prefix=candidate.clientKey..':'
+        local match=redis.call('ZRANGEBYLEX',clients,'['..prefix,'['..prefix..string.char(255),'LIMIT',0,2)
+        if #match>1 then return {'reset'} end
+        local old=nil
+        if #match==1 then
+          local raw=redis.call('HGET',members,string.sub(match[1],40))
+          if not raw then return {'reset'} end
+          old=cjson.decode(raw)
+          if old.clientKey~=candidate.clientKey then return {'reset'} end
+          if alive(old) and old.ticket.actor.identity.subject~=candidate.ticket.actor.identity.subject then return {'denied'} end
         end
-        if #expired>maxPrune then touch(ttl); return {'busy'} end
-        local oldSubject=redis.call('ZRANGEBYSCORE',subject,'-inf',now,'LIMIT',0,maxPrune+1)
-        for i=1,math.min(#oldSubject,maxPrune) do redis.call('ZREM',subject,oldSubject[i]) end
-        if #oldSubject>maxPrune then touch(ttl); return {'busy'} end
-        local all=redis.call('HVALS',members); local count=0
-        for _,raw in ipairs(all) do local m=cjson.decode(raw); count=count+1
-          if m.clientKey==candidate.clientKey then
-            if m.ticket.actor.identity.subject~=candidate.ticket.actor.identity.subject then return {'denied'} end
-            local p=redis.call('HGET',presence,m.clientKey); local hasPresence=p and cjson.decode(p).incarnation==m.incarnation
-            if hasPresence then local e={eventId=ARGV[2]..':'..m.connectionId..':'..m.incarnation,createdUtc=candidate.ticket.expiresUtc,kind='departure',clientKey=m.clientKey,sender=m,method='presenceUpdated',payloadJson='{}'}
-              if not append(e,now,tonumber(ARGV[8]),tonumber(ARGV[9]),tonumber(ARGV[10]),maxPrune) then touch(ttl); return {'busy'} end
-            end
-            redis.call('HDEL',members,m.connectionId); redis.call('ZREM',expiry,m.connectionId); redis.call('ZREM',m.subjectIndexKey,m.subjectIndexMember); redis.call('ZREM',subject,m.subjectIndexMember); if hasPresence then redis.call('HDEL',presence,m.clientKey) end; count=count-1
-          end
+        local limit=tonumber(ARGV[4])
+        local stale=redis.call('ZRANGEBYSCORE',subject,'-inf',now,'LIMIT',0,limit+1)
+        for i=1,math.min(#stale,limit) do redis.call('ZREM',subject,stale[i]) end
+        if #stale>limit then return {'busy'} end
+        local count=redis.call('ZCARD',subject)
+        if old and old.subjectIndexKey==candidate.subjectIndexKey and redis.call('ZSCORE',subject,old.subjectIndexMember) then count=count-1 end
+        if count>=tonumber(ARGV[3]) then return {'denied'} end
+        if old and not remove(old,ARGV[2]..':'..old.incarnation,limit,tonumber(ARGV[7]),tonumber(ARGV[8]),tonumber(ARGV[9])) then
+          return {'busy'}
         end
-        if count>=tonumber(ARGV[3]) or redis.call('ZCARD',subject)>=tonumber(ARGV[4]) then touch(ttl); return {'denied'} end
-        candidate.leaseExpiresUnixMilliseconds=now+lease; local memberJson=cjson.encode(candidate)
-        redis.call('HSET',members,candidate.connectionId,memberJson); redis.call('ZADD',expiry,now+lease,candidate.connectionId)
-        redis.call('ZADD',subject,now+lease,candidate.subjectIndexMember); redis.call('PEXPIRE',subject,lease+60000); touch(ttl)
-        -- Include departures appended during pruning or replacement in the admission watermark.
+        candidate.leaseExpiresUnixMilliseconds=now+lease
+        redis.call('HSET',members,candidate.connectionId,cjson.encode(candidate))
+        redis.call('ZADD',clients,0,indexEntry(candidate))
+        redis.call('ZADD',expiry,now+lease,candidate.connectionId)
+        redis.call('ZADD',subject,now+lease,candidate.subjectIndexMember)
+        redis.call('PEXPIRE',subject,lease+60000)
+        redis.call('HINCRBY',meta,'version',1)
+        touch(ttl)
         return {'ok',epoch,redis.call('HGET',meta,'seq') or '0'}
         """;
-    private const string SnapshotScript = """
-        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local presence=KEYS[4]; local events=KEYS[5]
-        local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000); local ttl=tonumber(ARGV[2]); local limit=tonumber(ARGV[1])
-        local epoch=redis.call('HGET',meta,'epoch'); if not epoch then return {'missing'} end
-        local dead=redis.call('ZRANGEBYSCORE',expiry,'-inf',now,'LIMIT',0,limit+1); local n=math.min(#dead,limit); local eventPruned=0
-        for i=1,n do local conn=dead[i]; local raw=redis.call('HGET',members,conn); if raw then local m=cjson.decode(raw); local p=redis.call('HGET',presence,m.clientKey); local hasPresence=p and cjson.decode(p).incarnation==m.incarnation
-          if hasPresence then
-            local e={eventId=conn..':'..m.incarnation,createdUtc=m.ticket.expiresUtc,kind='departure',clientKey=m.clientKey,sender=m,method='presenceUpdated',payloadJson='{}'}; e.sequence=tonumber(redis.call('HGET',meta,'seq') or '0')+1; e.epoch=epoch; e.redisTimeMilliseconds=now; local encoded=cjson.encode(e); local bytes=tonumber(redis.call('HGET',meta,'bytes') or '0')
-            while eventPruned<limit do local old=redis.call('LINDEX',events,0); if not old then break end; local prior=cjson.decode(old); local mustTrim=now-tonumber(prior.redisTimeMilliseconds or 0)>tonumber(ARGV[5]) or redis.call('LLEN',events)>=tonumber(ARGV[3]) or bytes+#encoded>tonumber(ARGV[4]); if not mustTrim then break end; redis.call('LPOP',events); bytes=bytes-#old; eventPruned=eventPruned+1 end
-            redis.call('HSET',meta,'bytes',bytes); local head=redis.call('LINDEX',events,0); if head and now-tonumber(cjson.decode(head).redisTimeMilliseconds or 0)>tonumber(ARGV[5]) then for k=1,5 do redis.call('PEXPIRE',KEYS[k],ttl) end; return {'busy'} end
-            if redis.call('LLEN',events)>=tonumber(ARGV[3]) or bytes+#encoded>tonumber(ARGV[4]) or #encoded>81920 then for k=1,5 do redis.call('PEXPIRE',KEYS[k],ttl) end; return {'busy'} end
-            redis.call('HSET',meta,'seq',e.sequence); redis.call('RPUSH',events,encoded); redis.call('HINCRBY',meta,'bytes',#encoded); redis.call('PUBLISH',meta..':wake','1')
+
+    private const string ReapExpiredScript = MembershipCleanupScript + """
+        if not epoch then return {'missing','','[]',tostring(now)} end
+        if not indexed() then return {'reset',epoch,'[]',tostring(now)} end
+        local limit=tonumber(ARGV[1])
+        local dead=redis.call('ZRANGEBYSCORE',expiry,'-inf',now,'LIMIT',0,limit+1)
+        for i=1,math.min(#dead,limit) do
+          local raw=redis.call('HGET',members,dead[i])
+          if raw then
+            local m=cjson.decode(raw)
+            if not remove(m,dead[i]..':'..m.incarnation,limit,tonumber(ARGV[3]),tonumber(ARGV[4]),tonumber(ARGV[5])) then
+              touch(tonumber(ARGV[2])); return {'busy',epoch,'[]',tostring(now)}
+            end
+          else
+            redis.call('ZREM',expiry,dead[i])
           end
-          redis.call('HDEL',members,conn); redis.call('ZREM',m.subjectIndexKey,m.subjectIndexMember); if hasPresence then redis.call('HDEL',presence,m.clientKey) end
-        end; redis.call('ZREM',expiry,conn) end
-        for i=1,5 do redis.call('PEXPIRE',KEYS[i],ttl) end
-        if #dead>limit then return {'busy'} end
-        local ms=redis.call('HVALS',members); local ps=redis.call('HVALS',presence)
-        local snapshot='{"epoch":'..cjson.encode(epoch)..',"watermark":'..(redis.call('HGET',meta,'seq') or '0')..',"redisTimeMilliseconds":'..now..',"members":['..table.concat(ms,',')..'],"presence":['..table.concat(ps,',')..']}'
-        return {'ok',snapshot}
+        end
+        touch(tonumber(ARGV[2]))
+        return {#dead>limit and 'busy' or 'ok',epoch,'[]',tostring(now)}
         """;
-    private const string ReadEventsScript = """
-        local meta=KEYS[1]; local events=KEYS[5]; local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
-        local epoch=redis.call('HGET',meta,'epoch'); if not epoch then return {'missing','','0',tostring(now),{},'0','0'} end
-        if epoch~=ARGV[1] then return {'reset',epoch,redis.call('HGET',meta,'seq') or '0',tostring(now),{},'1','0'} end
+
+    private const string ReadMembershipPageScript = RoomMembershipScript + """
+        if not epoch then return {'missing'} end
+        if not indexed() or (ARGV[1]~='' and ARGV[1]~=epoch) then return {'reset'} end
+        local version=redis.call('HGET',meta,'version')
+        if ARGV[2]~='' and ARGV[2]~=version then return {'busy'} end
+        local limit=tonumber(ARGV[4])
+        local lower=ARGV[3]=='' and '-' or '('..ARGV[3]
+        local entries=redis.call('ZRANGEBYLEX',clients,lower,'+','LIMIT',0,limit+1)
+        local ms={}; local ps={}
+        for i=1,math.min(#entries,limit) do
+          local raw=redis.call('HGET',members,string.sub(entries[i],40))
+          if not raw then return {'reset'} end
+          local m=cjson.decode(raw)
+          if indexEntry(m)~=entries[i] then return {'reset'} end
+          if alive(m) then
+            table.insert(ms,raw)
+            local p=redis.call('HGET',presence,m.clientKey)
+            if p and cjson.decode(p).incarnation==m.incarnation then table.insert(ps,p) end
+          end
+        end
+        return {'ok',epoch,version,redis.call('HGET',meta,'seq') or '0',tostring(now),
+          #entries>limit and entries[limit] or '',ms,ps}
+        """;
+
+    private const string ReadEventsScript = RoomMembershipScript + """
+        if not epoch then return {'missing','','0',tostring(now),{},'0','0'} end
+        if epoch~=ARGV[1] or not indexed() then return {'reset',epoch,redis.call('HGET',meta,'seq') or '0',tostring(now),{},'1','0'} end
         local limit=tonumber(ARGV[5]); local age=tonumber(ARGV[8]); local pruned=0; local bytes=tonumber(redis.call('HGET',meta,'bytes') or '0')
         local head=nil
         while true do
@@ -487,7 +593,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
           redis.call('LPOP',events); bytes=bytes-#raw; pruned=pruned+1; head=nil
         end
         if pruned>0 then redis.call('HSET',meta,'bytes',bytes) end
-        for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[9])) end
+        for i=1,6 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[9])) end
         if head and now-tonumber(head.redisTimeMilliseconds or 0)>age then return {'busy',epoch,redis.call('HGET',meta,'seq') or '0',tostring(now),{},'0','1'} end
         local watermark=tonumber(redis.call('HGET',meta,'seq') or '0'); local first=head and tonumber(head.sequence) or 0
         if not head and tonumber(ARGV[2])<watermark then return {'ok',epoch,tostring(watermark),tostring(now),{},'1','0'} end
@@ -501,50 +607,47 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         end
         return {'ok',epoch,tostring(watermark),tostring(now),out,'0','0'}
         """;
-    private const string ObserveMembersScript = """
-        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local presence=KEYS[4]; local events=KEYS[5]
-        local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000); local epoch=redis.call('HGET',meta,'epoch'); if not epoch then return {'missing','','[]',tostring(now)} end
-        local dead=redis.call('ZRANGEBYSCORE',expiry,'-inf',now,'LIMIT',0,tonumber(ARGV[1])+1); local n=math.min(#dead,tonumber(ARGV[1])); local eventPruned=0
-        for i=1,n do local conn=dead[i]; local raw=redis.call('HGET',members,conn); if raw then local m=cjson.decode(raw); local p=redis.call('HGET',presence,m.clientKey); local hasPresence=p and cjson.decode(p).incarnation==m.incarnation
-          if hasPresence then
-            local e={eventId=conn..':'..m.incarnation,createdUtc=m.ticket.expiresUtc,kind='departure',clientKey=m.clientKey,sender=m,method='presenceUpdated',payloadJson='{}'}; e.sequence=tonumber(redis.call('HGET',meta,'seq') or '0')+1; e.epoch=epoch; e.redisTimeMilliseconds=now; local encoded=cjson.encode(e); local bytes=tonumber(redis.call('HGET',meta,'bytes') or '0')
-            while eventPruned<tonumber(ARGV[1]) do local old=redis.call('LINDEX',events,0); if not old then break end; local prior=cjson.decode(old); local mustTrim=now-tonumber(prior.redisTimeMilliseconds or 0)>30000 or redis.call('LLEN',events)>=256 or bytes+#encoded>4194304; if not mustTrim then break end; redis.call('LPOP',events); bytes=bytes-#old; eventPruned=eventPruned+1 end
-            redis.call('HSET',meta,'bytes',bytes); local head=redis.call('LINDEX',events,0); if head and now-tonumber(cjson.decode(head).redisTimeMilliseconds or 0)>30000 then for k=1,5 do redis.call('PEXPIRE',KEYS[k],tonumber(ARGV[2])) end; return {'busy',epoch,'[]',tostring(now)} end
-            if redis.call('LLEN',events)>=256 or bytes+#encoded>4194304 or #encoded>81920 then for k=1,5 do redis.call('PEXPIRE',KEYS[k],tonumber(ARGV[2])) end; return {'busy',epoch,'[]',tostring(now)} end
-            redis.call('HSET',meta,'seq',e.sequence); redis.call('RPUSH',events,encoded); redis.call('HINCRBY',meta,'bytes',#encoded); redis.call('PUBLISH',meta..':wake','1')
+    private const string ObserveMembersScript = RoomMembershipScript + """
+        if not epoch then return {'missing','','[]',tostring(now)} end
+        if not indexed() then return {'reset',epoch,'[]',tostring(now)} end
+        local result={}
+        for _,id in ipairs(ARGV) do
+          local raw=redis.call('HGET',members,id)
+          if raw then
+            local m=cjson.decode(raw)
+            if alive(m) then table.insert(result,raw) end
           end
-          redis.call('HDEL',members,conn); redis.call('ZREM',m.subjectIndexKey,m.subjectIndexMember); if hasPresence then redis.call('HDEL',presence,m.clientKey) end
-        end; redis.call('ZREM',expiry,conn) end
-        if #dead>tonumber(ARGV[1]) then return {'busy',epoch,'[]',tostring(now)} end
-        for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[2])) end
-        return {'ok',epoch,'['..table.concat(redis.call('HVALS',members),',')..']',tostring(now)}
+        end
+        return {'ok',epoch,'['..table.concat(result,',')..']',tostring(now)}
         """;
-    private const string MutateScript = """
-        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local presence=KEYS[4]; local events=KEYS[5]
-        local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000); local epoch=redis.call('HGET',meta,'epoch'); if not epoch then return {'reset','','0',tostring(now)} end
-        if epoch~=ARGV[1] then return {'reset',epoch,'0',tostring(now)} end
+    private const string MutateScript = RoomMembershipScript + """
+        if not epoch then return {'reset','','0',tostring(now)} end
+        if epoch~=ARGV[1] or not indexed() then return {'reset',epoch,'0',tostring(now)} end
         local raw=redis.call('HGET',members,ARGV[3]); if not raw then return {'missing',epoch,'0',tostring(now)} end; local sender=cjson.decode(raw)
-        if sender.incarnation~=ARGV[2] or tonumber(sender.leaseExpiresUnixMilliseconds or 0)<=now then return {'missing',epoch,'0',tostring(now)} end
+        if sender.incarnation~=ARGV[2] or not alive(sender) then return {'missing',epoch,'0',tostring(now)} end
+        if ARGV[6]~=sender.clientKey then return {'denied',epoch,'0',tostring(now)} end
         local limit=tonumber(ARGV[8]); local pruned=0; local bytes=tonumber(redis.call('HGET',meta,'bytes') or '0')
         local e=cjson.decode(ARGV[7]); local seq=tonumber(redis.call('HGET',meta,'seq') or '0')+1; e.sequence=seq; e.epoch=epoch; e.redisTimeMilliseconds=now; e.sender=sender; local encoded=cjson.encode(e)
         if #encoded>81920 then return {'denied',epoch,'0',tostring(now)} end
         while pruned<limit do local old=redis.call('LINDEX',events,0); if not old then break end; local prior=cjson.decode(old); local mustTrim=now-tonumber(prior.redisTimeMilliseconds or 0)>tonumber(ARGV[11]) or redis.call('LLEN',events)>=tonumber(ARGV[9]) or bytes+#encoded>tonumber(ARGV[10]); if not mustTrim then break end; redis.call('LPOP',events); bytes=bytes-#old; pruned=pruned+1 end
         redis.call('HSET',meta,'bytes',bytes); local first=redis.call('LINDEX',events,0); if first and now-tonumber(cjson.decode(first).redisTimeMilliseconds or 0)>tonumber(ARGV[11]) then return {'busy',epoch,'0',tostring(now)} end
         if redis.call('LLEN',events)>=tonumber(ARGV[9]) or bytes+#encoded>tonumber(ARGV[10]) then return {'busy',epoch,'0',tostring(now)} end
-        if ARGV[5]=='presence' then redis.call('HSET',presence,ARGV[6],cjson.encode({clientKey=ARGV[6],incarnation=sender.incarnation,payload=e.payloadJson})) end
-        redis.call('HSET',meta,'seq',seq); redis.call('RPUSH',events,encoded); redis.call('HINCRBY',meta,'bytes',#encoded); redis.call('PUBLISH',meta..':wake','1'); for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[12])) end
+        if ARGV[5]=='presence' then
+          redis.call('HSET',presence,ARGV[6],cjson.encode({clientKey=ARGV[6],incarnation=sender.incarnation,payload=e.payloadJson}))
+          redis.call('HINCRBY',meta,'version',1)
+        end
+        redis.call('HSET',meta,'seq',seq); redis.call('RPUSH',events,encoded); redis.call('HINCRBY',meta,'bytes',#encoded); redis.call('PUBLISH',meta..':wake','1'); for i=1,6 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[12])) end
         return {'ok',epoch,tostring(seq),tostring(now)}
         """;
-    private const string HeartbeatScript = """
-        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]
-        local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
-        if not redis.call('HGET',meta,'epoch') then return {'missing',{},tostring(now)} end
+    private const string HeartbeatScript = RoomMembershipScript + """
+        if not epoch then return {'missing',{},tostring(now)} end
+        if not indexed() then return {'reset',{},tostring(now)} end
         local current={}; local lease=tonumber(ARGV[1])
         for i=3,#ARGV,2 do
           local raw=redis.call('HGET',members,ARGV[i])
           if raw then
             local m=cjson.decode(raw)
-            if m.incarnation==ARGV[i+1] and tonumber(m.leaseExpiresUnixMilliseconds or 0)>now then
+            if m.incarnation==ARGV[i+1] and alive(m) then
               m.leaseExpiresUnixMilliseconds=now+lease
               redis.call('HSET',members,m.connectionId,cjson.encode(m)); redis.call('ZADD',expiry,now+lease,m.connectionId)
               redis.call('ZADD',m.subjectIndexKey,now+lease,m.subjectIndexMember); redis.call('PEXPIRE',m.subjectIndexKey,lease+60000)
@@ -552,13 +655,12 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
             end
           end
         end
-        if #current*2==#ARGV-2 then for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[2])) end end
+        if #current*2==#ARGV-2 then for i=1,6 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[2])) end end
         return {'ok',current,tostring(now)}
         """;
-    private const string RenewTicketScript = """
-        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]
-        local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
-        local epoch=redis.call('HGET',meta,'epoch'); if not epoch then return {'missing','','0',tostring(now)} end
+    private const string RenewTicketScript = RoomMembershipScript + """
+        if not epoch then return {'missing','','0',tostring(now)} end
+        if not indexed() then return {'reset',epoch,'0',tostring(now)} end
         if tonumber(ARGV[3])<=now or tonumber(ARGV[4])<=now or tonumber(ARGV[4])<tonumber(ARGV[3]) then
           return {'missing',epoch,'0',tostring(now)}
         end
@@ -576,7 +678,7 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
           current.room.lifecycleGeneration~=expected.room.lifecycleGeneration or
           current.clientKey~=expected.clientKey or current.subjectIndexKey~=expected.subjectIndexKey or
           current.subjectIndexMember~=expected.subjectIndexMember or
-          tonumber(current.leaseExpiresUnixMilliseconds or 0)<=now or
+          not alive(current) or
           current.ticket.resourceId~=expected.ticket.resourceId or
           current.ticket.lifecycleGeneration~=expected.ticket.lifecycleGeneration or
           current.ticket.clientId~=expected.ticket.clientId or
@@ -596,27 +698,23 @@ internal sealed class RedisOfficeRealTimeBackplane : IOfficeRealTimeBackplane, I
         renewed.leaseExpiresUnixMilliseconds=current.leaseExpiresUnixMilliseconds
         renewed.clientKey=current.clientKey; renewed.subjectIndexKey=current.subjectIndexKey
         renewed.subjectIndexMember=current.subjectIndexMember
-        redis.call('HSET',members,current.connectionId,cjson.encode(renewed))
-        for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[5])) end
+        redis.call('HSET',members,current.connectionId,cjson.encode(renewed)); redis.call('HINCRBY',meta,'version',1)
+        for i=1,6 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[5])) end
         return {'ok',epoch,'0',tostring(now)}
         """;
-    private const string RemoveScript = """
-        local meta=KEYS[1]; local members=KEYS[2]; local expiry=KEYS[3]; local presence=KEYS[4]; local events=KEYS[5]
-        local t=redis.call('TIME'); local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000); local epoch=redis.call('HGET',meta,'epoch'); if not epoch then return {'missing','','0',tostring(now)} end
-        local raw=redis.call('HGET',members,ARGV[2]); if not raw then return {'missing',epoch,'0',tostring(now)} end; local m=cjson.decode(raw); if m.incarnation~=ARGV[1] then return {'missing',epoch,'0',tostring(now)} end
-        local p=ARGV[3]~='' and redis.call('HGET',presence,ARGV[3]) or false; local announce=p and cjson.decode(p).incarnation==m.incarnation
-        local seq=0
-        if announce then
-          local e=cjson.decode(ARGV[5]); seq=tonumber(redis.call('HGET',meta,'seq') or '0')+1; e.sequence=seq; e.epoch=epoch; e.redisTimeMilliseconds=now; e.sender=m; local encoded=cjson.encode(e)
-          local limit=tonumber(ARGV[6]); local pruned=0; local bytes=tonumber(redis.call('HGET',meta,'bytes') or '0')
-          while pruned<limit do local old=redis.call('LINDEX',events,0); if not old then break end; local prior=cjson.decode(old); local mustTrim=now-tonumber(prior.redisTimeMilliseconds or 0)>tonumber(ARGV[9]) or redis.call('LLEN',events)>=tonumber(ARGV[7]) or bytes+#encoded>tonumber(ARGV[8]); if not mustTrim then break end; redis.call('LPOP',events); bytes=bytes-#old; pruned=pruned+1 end
-          redis.call('HSET',meta,'bytes',bytes); local first=redis.call('LINDEX',events,0); if first and now-tonumber(cjson.decode(first).redisTimeMilliseconds or 0)>tonumber(ARGV[9]) then return {'busy',epoch,'0',tostring(now)} end
-          if redis.call('LLEN',events)>=tonumber(ARGV[7]) or bytes+#encoded>tonumber(ARGV[8]) or #encoded>81920 then return {'busy',epoch,'0',tostring(now)} end
-          redis.call('HDEL',members,ARGV[2]); redis.call('ZREM',expiry,ARGV[2]); redis.call('ZREM',m.subjectIndexKey,m.subjectIndexMember)
-          redis.call('HDEL',presence,ARGV[3]); redis.call('HSET',meta,'seq',seq); redis.call('RPUSH',events,encoded); redis.call('HINCRBY',meta,'bytes',#encoded); redis.call('PUBLISH',meta..':wake','1')
+    private const string RemoveScript = MembershipCleanupScript + """
+        if not epoch then return {'missing','','0',tostring(now)} end
+        if not indexed() then return {'reset',epoch,'0',tostring(now)} end
+        local raw=redis.call('HGET',members,ARGV[2]); if not raw then return {'missing',epoch,'0',tostring(now)} end
+        local m=cjson.decode(raw)
+        if m.incarnation~=ARGV[1] then return {'missing',epoch,'0',tostring(now)} end
+        if ARGV[3]~='' and ARGV[3]~=m.clientKey then return {'denied',epoch,'0',tostring(now)} end
+        local prior=redis.call('HGET',meta,'seq') or '0'
+        if not remove(m,ARGV[4],tonumber(ARGV[5]),tonumber(ARGV[6]),tonumber(ARGV[7]),tonumber(ARGV[8])) then
+          return {'busy',epoch,'0',tostring(now)}
         end
-        if not announce then redis.call('HDEL',members,ARGV[2]); redis.call('ZREM',expiry,ARGV[2]); redis.call('ZREM',m.subjectIndexKey,m.subjectIndexMember) end
-        for i=1,5 do redis.call('PEXPIRE',KEYS[i],tonumber(ARGV[10])) end
-        return {'ok',epoch,tostring(seq),tostring(now)}
+        touch(tonumber(ARGV[9]))
+        local seq=redis.call('HGET',meta,'seq') or '0'
+        return {'ok',epoch,seq~=prior and seq or '0',tostring(now)}
         """;
 }

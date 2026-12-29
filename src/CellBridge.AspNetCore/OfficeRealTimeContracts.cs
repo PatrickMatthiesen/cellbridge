@@ -50,10 +50,51 @@ internal interface IOfficeRealTimeSessionStore
 
 internal interface IOfficeRealTimeAuthorizer
 {
+    internal const int BatchSize = 32;
+
     ValueTask<bool> AuthorizeAsync(OfficeRealTimeTicket ticket, DocumentAccess requiredAccess,
         bool requireOwnedClient, CancellationToken cancellationToken);
     ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
         CancellationToken cancellationToken);
+
+    // The production authorizer fences snapshots split across separate control reads.
+    // An authorizer with no versioned backing state can use the default.
+    ValueTask<(bool Allowed, long StateVersion, long AuthorityGeneration)> ReadSnapshotAuthorityAsync(
+        OfficeRealTimeTicket requester, CancellationToken cancellationToken) => ValueTask.FromResult((true, 0L, 0L));
+
+    async ValueTask<bool[]?> AuthorizeSnapshotAsync(OfficeRealTimeTicket requester,
+        IReadOnlyList<OfficeRealTimeTicket> sources, CancellationToken cancellationToken)
+    {
+        bool split = sources.Count > BatchSize;
+        var before = split ? await ReadSnapshotAuthorityAsync(requester, cancellationToken).ConfigureAwait(false) : default;
+        if (split && !before.Allowed) return null;
+
+        var output = new bool[sources.Count];
+        for (int start = 0; ;)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int count = Math.Min(BatchSize, sources.Count - start);
+            var checks = new OfficeRealTimeTicketCheck[count + 1];
+            checks[0] = new(requester, DocumentAccess.Read, true);
+            for (int index = 0; index < count; index++)
+                checks[index + 1] = new(sources[start + index], DocumentAccess.Read, true);
+
+            var allowed = await AuthorizeTogetherAsync(checks, cancellationToken).ConfigureAwait(false);
+            if (allowed.Length != checks.Length || !allowed[0]) return null;
+            Array.Copy(allowed, 1, output, start, count);
+            start += count;
+            if (start == sources.Count) break;
+        }
+
+        if (split)
+        {
+            var after = await ReadSnapshotAuthorityAsync(requester, cancellationToken).ConfigureAwait(false);
+            if (!after.Allowed) return null;
+            if (before != after) throw new OfficeRealTimeBusyException();
+        }
+
+        return output;
+    }
 }
 
 internal static class OfficeRealTimeRequest

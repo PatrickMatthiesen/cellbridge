@@ -186,10 +186,11 @@ history settings page if the catalog is configured. Retention runs when a docume
 next publishes a revision. Clearing the setting stops future expiration.
 Previously removed history requires a retained export or backup to recover.
 
-The current document schema version 1 includes the revision digest and package
+The normalized document schema includes the revision digest and package
 identity columns. It uses normalized snapshots in format 2 and package
-reconstruction version 2. Earlier database layouts require their
-matching host binaries. Setup rejects them and leaves the data in place.
+reconstruction version 2. Setup upgrades normalized schema version 1 to
+version 2. Database layouts that predate the normalized schema require their
+matching host binaries.
 See [updating a host](storage-providers.md#updating-a-host).
 
 ## Evidence and remaining gates

@@ -23,24 +23,24 @@ public sealed class StorageInitializationTests
             await DocumentSetupCommand.RunAsync(settings);
             await DocumentSetupCommand.RunAsync(settings);
             await new StorageProvider(new PostgreSqlStateStore(source), new PostgreSqlContentStore(source)).CheckHealthAsync();
-            await using (var change = source.CreateCommand("UPDATE cellbridge_schema SET version=2"))
+            await using (var change = source.CreateCommand("UPDATE cellbridge_schema SET version=3"))
                 await change.ExecuteNonQueryAsync();
             await DocumentSetupCommand.RunAsync(settings, expectSuccess: false);
             await using var verify = source.CreateCommand("SELECT version FROM cellbridge_schema");
-            Assert.Equal(2, await verify.ExecuteScalarAsync());
+            Assert.Equal(3, await verify.ExecuteScalarAsync());
         });
 
     [PostgreSqlFact]
     public Task PreviousVersionIsRejectedWithoutChangingDocuments() => RejectSchemaAsync(11);
 
     [PostgreSqlFact]
-    public Task Version2IsRejectedWithoutChangingDocuments() => RejectSchemaAsync(2);
+    public Task VersionOneMarkerWithCurrentMigrationHistoryIsRejectedWithoutChangingDocuments() => RejectSchemaAsync(1);
 
     [PostgreSqlFact]
     public Task FutureVersionIsRejectedWithoutChangingDocuments() => RejectSchemaAsync(99);
 
     [PostgreSqlFact]
-    public Task VersionOneWithoutNormalizedStorageRejectsSetupAndHealthBeforeWrites() =>
+    public Task MissingNormalizedTableRejectsSetupAndHealthBeforeWrites() =>
         EfPostgreSqlMigrationTests.WithInitializedDatabaseAsync(new(), async source =>
         {
             await using (var change = source.CreateCommand("""
@@ -55,7 +55,7 @@ public sealed class StorageInitializationTests
                 SELECT (SELECT count(*) FROM cellbridge_objects) +
                        (SELECT count(*) FROM "__CellBridgeDocumentMigrationsHistory")
                 """);
-            Assert.Equal(1L, await verify.ExecuteScalarAsync());
+            Assert.Equal(2L, await verify.ExecuteScalarAsync());
         });
 
     [PostgreSqlFact]
@@ -138,7 +138,7 @@ public sealed class StorageInitializationTests
             var after = await provider.Documents.FindAsync(new DocumentIdentity.Resource(document.ResourceId));
             Assert.Equal(JsonSerializer.Serialize(document), JsonSerializer.Serialize(after));
             await using var version = source.CreateCommand("SELECT version FROM cellbridge_schema");
-            Assert.Equal(1, await version.ExecuteScalarAsync());
+            Assert.Equal(2, await version.ExecuteScalarAsync());
         });
 
 }

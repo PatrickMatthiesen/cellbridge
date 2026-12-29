@@ -27,6 +27,10 @@ public sealed record DocumentPackage(Guid ResourceId, long LifecycleGeneration,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ZipIndexSha256 { get; init; }
 
+    /// <summary>Optional SHA-256 binding compressed OCS identifiers to the canonical ZIP index.</summary>
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? ZipCollaborationIdsSha256 { get; init; }
+
     /// <summary>The host accepted these original bytes as opaque content, independent of later renames.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsOpaqueHostContent { get; init; }
@@ -42,6 +46,7 @@ public sealed record DocumentPackage(Guid ResourceId, long LifecycleGeneration,
     internal bool HasValidDigests() =>
         IsValidSha256(PackageDigest) && (ContentSha256 is null || IsValidSha256(ContentSha256)) &&
         (ZipIndexSha256 is null || IsValidSha256(ZipIndexSha256)) &&
+        (ZipCollaborationIdsSha256 is null || ZipIndexSha256 is not null && IsValidSha256(ZipCollaborationIdsSha256)) &&
         (!IsOpaqueHostContent || ContentSha256 is not null && ZipIndexSha256 is null && HostFileExtension is null) &&
         (!IsOneNoteOnline || HostFileExtension is ".one" or ".onetoc2") &&
         (HostFileExtension is null || HostFileValidation.IsSupported(HostFileExtension) &&

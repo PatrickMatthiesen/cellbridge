@@ -8,8 +8,10 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="CellBridge" />
+    <InternalsVisibleTo Include="CellBridge.AspNetCore" />
     <InternalsVisibleTo Include="CellBridge.Client" />
     <InternalsVisibleTo Include="CellBridge.FssHttpB.Tests" />
+    <InternalsVisibleTo Include="CellBridge.FssHttp.Tests" />
   </ItemGroup>
 
 </Project>

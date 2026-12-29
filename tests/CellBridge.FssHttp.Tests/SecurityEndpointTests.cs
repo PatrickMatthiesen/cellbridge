@@ -111,6 +111,7 @@ public sealed partial class SecurityEndpointTests
         {
             options.PublicOrigin = "https://office.example:8443";
             options.EnableOfficeRealTime = false;
+            options.EnableOfficeCollaboration = false;
         });
         using var client = fixture.Client("writer");
         using var request = new HttpRequestMessage(HttpMethod.Options, "/shared");

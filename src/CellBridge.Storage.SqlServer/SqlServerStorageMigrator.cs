@@ -29,9 +29,12 @@ public sealed class SqlServerStorageMigrator
             var hasSchema = await db.Database.SqlQueryRaw<int>(
                 "SELECT CASE WHEN OBJECT_ID(N'cellbridge_documents.schema_version', N'U') IS NULL THEN 0 ELSE 1 END AS Value")
                 .SingleAsync(cancellationToken) == 1;
-            if (hasSchema ? !applied.SequenceEqual([InitialNormalizedDocumentStorage.MigrationId], StringComparer.Ordinal) : applied.Length != 0)
+            var expected = new[] { InitialNormalizedDocumentStorage.MigrationId, AddRepositoryCollaboration.MigrationId };
+            if (hasSchema != (applied.Length > 0) || !applied.SequenceEqual(expected.Take(applied.Length), StringComparer.Ordinal))
                 throw new StorageUnavailableException("Unsupported document migration history; persisted data was not changed.");
-            if (!hasSchema)
+            if (applied.Length == 1)
+                await SqlServerDocumentDatabase.CheckSchemaVersionAsync(db, cancellationToken, expectedVersion: 1);
+            if (applied.Length < expected.Length)
                 await db.Database.MigrateAsync(cancellationToken);
             await SqlServerDocumentDatabase.CheckSchemaLayoutAsync(db, cancellationToken);
             await SqlServerDocumentDatabase.CheckSchemaVersionAsync(db, cancellationToken);

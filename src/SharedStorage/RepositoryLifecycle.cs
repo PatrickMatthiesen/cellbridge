@@ -18,6 +18,8 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                     return new PathChangeResult(head, false, error);
                 if (command.NewPathKey != StorageIds.PathKey(command.NewPath)) throw new ArgumentException("The filename key is not canonical.");
                 if (command.NewPath == head.Path) return new(head, false);
+                var room = await ReadCollaborationStateAsync(db, head.ResourceId, cancellationToken);
+                if (room is { Pending: true }) return new(head, false, "CoherencyFailure");
                 var renamed = head.PathKey != command.NewPathKey;
                 var existingClaim = renamed ? await db.Set<RepositoryPathRow>().FindAsync([Hash(command.NewPathKey)], cancellationToken) : null;
                 var newClaim = renamed && existingClaim is null;
@@ -29,6 +31,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                         StoredBytes = checked(head.Counters.StoredBytes + (newClaim ? Encoding.UTF8.GetByteCount(command.NewPathKey) : 0)) } };
                 var pathLimits = limits.AllowExistingHistory(head.Counters.Revisions);
                 CheckCounters(next.Counters, pathLimits); next = SetHead(row!, next, pathLimits);
+                if (room is not null) await InvalidateCleanCollaborationAsync(db, head.ResourceId, cancellationToken);
                 return new PathChangeResult(next, true);
             }, cancellationToken);
         }
@@ -58,8 +61,12 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                     if (delete.ExpectedAuthorityGeneration is { } authority && head.AuthorityGeneration != authority ||
                         delete.ExpectedCoordinationGeneration is { } coordination && head.CoordinationGeneration != coordination)
                         return new(false, head);
+                    var room = await ReadCollaborationStateAsync(db, head.ResourceId, cancellationToken);
+                    if (room is { Pending: true }) return new(false, head);
                     var next = head with { IsDeleted = true, StateVersion = checked(head.StateVersion + 1), DeletedFromStateVersion = head.StateVersion, ModifiedUtc = now };
-                    next = SetHead(row, next, limits.AllowExistingHistory(head.Counters.Revisions)); return new(true, next);
+                    next = SetHead(row, next, limits.AllowExistingHistory(head.Counters.Revisions));
+                    if (room is not null) await InvalidateCleanCollaborationAsync(db, head.ResourceId, cancellationToken);
+                    return new(true, next);
                 }
                 var recreate = (DocumentLifecycleCommand.Recreate)command;
                 if (head.ReplacedBy is { } existing) return new(existing == recreate.Replacement.Head.ResourceId,

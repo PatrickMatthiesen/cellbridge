@@ -114,7 +114,7 @@ public sealed partial class CellBridgeDocumentSession
         finally { _gate.Release(); }
     }
 
-    private static async Task<(FsshttpbCellRequest Binary, string Digest)?> PrepareDeltaAsync(CompositePackageStream edit,
+    internal static async Task<(FsshttpbCellRequest Binary, string Digest)?> PrepareDeltaAsync(CompositePackageStream edit,
         DocumentPackage expected, IDocumentRepository repository, long maxGraphBytes, CancellationToken cancellationToken)
     {
         var root = expected.Root;

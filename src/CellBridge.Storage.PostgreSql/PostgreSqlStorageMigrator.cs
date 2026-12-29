@@ -42,8 +42,10 @@ public sealed class PostgreSqlStorageMigrator
             else
                 await CreateHistoryTableAsync(conn, npgsqlTransaction, cancellationToken);
 
-            await ValidateHistoryAsync(conn, npgsqlTransaction, expectApplied: hasSchema, cancellationToken);
-            if (!hasSchema)
+            var appliedMigrations = await ValidateHistoryAsync(conn, npgsqlTransaction, hasSchema, cancellationToken);
+            if (appliedMigrations == 1)
+                await PostgreSqlDocumentDatabase.CheckConfigurationAsync(context, cancellationToken, expectedVersion: 1);
+            if (appliedMigrations < 2)
                 await context.Database.MigrateAsync(cancellationToken);
             await PostgreSqlDocumentDatabase.CheckSchemaLayoutAsync(context, cancellationToken);
             await PostgreSqlDocumentDatabase.CheckConfigurationAsync(context, cancellationToken);
@@ -74,18 +76,26 @@ public sealed class PostgreSqlStorageMigrator
             "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'",
             cancellationToken);
 
-    private static async Task ValidateHistoryAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        bool expectApplied, CancellationToken cancellationToken)
+    private static async Task<int> ValidateHistoryAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        bool hasSchema, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
-            SELECT CASE WHEN $1 THEN count(*) = 1 AND bool_and("MigrationId" COLLATE "C" = $2 AND "ProductVersion" IS NOT NULL)
-                ELSE count(*) = 0 END
+            SELECT CASE
+                WHEN NOT $1 AND count(*) = 0 THEN 0
+                WHEN $1 AND count(*) BETWEEN 1 AND 2
+                    AND count(*) FILTER (WHERE "MigrationId" COLLATE "C" = $2) = 1
+                    AND bool_and("MigrationId" COLLATE "C" IN ($2, $3) AND "ProductVersion" IS NOT NULL)
+                    THEN count(*)::integer
+                ELSE -1 END
             FROM "{CellBridgeDbContext.MigrationsHistoryTable}"
             """, connection, transaction);
-        command.Parameters.AddWithValue(expectApplied);
+        command.Parameters.AddWithValue(hasSchema);
         command.Parameters.AddWithValue(InitialNormalizedDocumentStorage.MigrationId);
-        if (await command.ExecuteScalarAsync(cancellationToken) is not true)
+        command.Parameters.AddWithValue(AddRepositoryCollaboration.MigrationId);
+        var count = (int)(await command.ExecuteScalarAsync(cancellationToken))!;
+        if (count < 0)
             throw new StorageUnavailableException("Unsupported or inconsistent document migration history; persisted data was not changed.");
+        return count;
     }
 
     private static async Task CreateHistoryTableAsync(NpgsqlConnection connection,

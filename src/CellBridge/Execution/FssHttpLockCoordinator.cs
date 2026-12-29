@@ -378,8 +378,6 @@ public sealed class FssHttpLockCoordinator
             {
                 case "JoinCoauthoring":
                 {
-                    if (!CanJoinCoauthor(clientText, schemaId))
-                        return Fail(response, LockOperationResult.Conflict, "FileAlreadyLockedOnServer");
                     var result = ApplySchemaLock(CopyRequest(request, "SchemaLockRequestType", "GetLock"), response, instant);
                     if (result is not (LockOperationResult.Granted or LockOperationResult.Refreshed))
                         return result;
@@ -390,8 +388,6 @@ public sealed class FssHttpLockCoordinator
                 }
                 case "RefreshCoauthoring":
                 {
-                    if (!CanJoinCoauthor(clientText, schemaId))
-                        return Fail(response, LockOperationResult.Conflict, "FileAlreadyLockedOnServer");
                     // An expired tracker entry refreshes through Join. Legacy states
                     // acquire explicit membership only on this coauthoring request.
                     _schemaOwners.TryGetValue(clientText, out var previous);
@@ -687,15 +683,6 @@ public sealed class FssHttpLockCoordinator
         if (_coauthors.Count == 0) _transitionPending = false;
     }
 
-    private bool CanJoinCoauthor(string client, string schemaId)
-    {
-        if (_schemaLockId is null || !Same(_schemaLockId, schemaId) || _coauthors.Contains(client) ||
-            WasDeletedCoauthorParticipant(client, schemaId, _actor!.Subject)) return true;
-        int knownParticipants = _coauthors.Count + _deletedCoauthorParticipants.Count(participant =>
-            Same(participant.SchemaId, schemaId));
-        return knownParticipants < CoordinationState.MaxCoauthorSessionParticipants;
-    }
-
     private bool WasDeletedCoauthorParticipant(string client, string schemaId, string ownerSubject) =>
         _deletedCoauthorParticipants.Any(participant => Same(participant.Client, client) &&
             Same(participant.SchemaId, schemaId) &&
@@ -707,6 +694,9 @@ public sealed class FssHttpLockCoordinator
     private void AddDeletedCoauthorParticipant(LastDeletedCoauthorSessionState participant)
     {
         RemoveDeletedCoauthorParticipant(participant.Client, participant.SchemaId, participant.OwnerSubject);
+        // Bound exit replay history independently of the number of active coauthors.
+        if (_deletedCoauthorParticipants.Count >= CoordinationState.MaxCoauthorExitReceipts)
+            _deletedCoauthorParticipants.RemoveAt(0);
         _deletedCoauthorParticipants.Add(participant with { Client = CanonicalizeId(participant.Client) });
     }
 
