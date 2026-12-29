@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Compression;
 using System.IO.Hashing;
 using System.Text;
@@ -9,6 +10,7 @@ namespace CellBridge.FssHttp.Tests;
 public sealed class OcsRevisionMetadataTests
 {
     private const string Index = OcsRevisionMetadata.IndexPath;
+    private const string RevisionStream = "alt/xl/revisionEx/revStream1.xml";
     private const string RevisionNamespace = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
     private const string SpreadsheetNamespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     private const string IndexXml = $"""
@@ -16,6 +18,7 @@ public sealed class OcsRevisionMetadataTests
           <future arbitrary="ignored"/>
         </revHdrs>
         """;
+    private const string StreamXml = $"<revStream xmlns=\"{RevisionNamespace}\"><xrr rev=\"42\"/></revStream>";
 
     [Theory]
     [InlineData(0)]
@@ -27,6 +30,61 @@ public sealed class OcsRevisionMetadataTests
         Assert.Equal(new OcsRevisionMetadata(42, 7), Validate(Index, attributes, blob));
         Assert.Null(Validate("alt/xl/revisionEx/revindex.xml", attributes, blob));
         Assert.Null(Validate("alt/vendor/part.data", attributes, blob));
+    }
+
+    [Theory]
+    [InlineData(Index, IndexXml, 7L)]
+    [InlineData(RevisionStream, StreamXml, null)]
+    public void Reads_the_compressed_member_once(string key, string xml, long? saved)
+    {
+        using var blob = Member(xml, 8, out var attributes);
+        var blocks = Assert.IsAssignableFrom<IList<ReadOnlyMemory<byte>>>(blob.Blocks);
+        var block = Assert.Single(blocks);
+        using var observed = new ObservedMemory(block.ToArray());
+        blocks[0] = observed.Memory;
+        try
+        {
+            Assert.Equal(new OcsRevisionMetadata(42, saved), Validate(key, attributes, blob));
+            Assert.Equal(1, observed.Reads);
+        }
+        finally
+        {
+            blocks[0] = block;
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(8)]
+    public void Reads_only_direct_revision_elements_in_the_revision_namespace(ushort method)
+    {
+        string xml = $"""
+            <revStream xmlns="{RevisionNamespace}" xmlns:ext="urn:extension">
+              <xrr rev="42"/>
+              <future><xrr/><xrr rev="999"/></future>
+              <ext:xrr rev="888"/>
+              <xrr rev="3"/>
+            </revStream>
+            """;
+        using var blob = Member(xml, method, out var attributes);
+
+        Assert.Equal(new OcsRevisionMetadata(42, null), Validate(RevisionStream, attributes, blob));
+    }
+
+    [Theory]
+    [InlineData("<revStream xmlns=\"urn:unknown\"/>")]
+    [InlineData($"<revStream xmlns=\"{RevisionNamespace}\"><future><xrr rev=\"42\"/></future></revStream>")]
+    [InlineData($"<revStream xmlns=\"{RevisionNamespace}\"><xrr rev=\"42\"/><xrr/></revStream>")]
+    [InlineData($"<revStream xmlns=\"{RevisionNamespace}\"><xrr rev=\"0\"/></revStream>")]
+    [InlineData($"<revStream xmlns=\"{RevisionNamespace}\"><xrr rev=\"-1\"/></revStream>")]
+    [InlineData($"<revStream xmlns=\"{RevisionNamespace}\"><xrr rev=\"9223372036854775808\"/></revStream>")]
+    [InlineData($"<revStream xmlns=\"{RevisionNamespace}\"><xrr rev=\"42\"/><future></revStream>")]
+    [InlineData("<!DOCTYPE revStream SYSTEM \"file:///unused\">" + StreamXml)]
+    public void Rejects_missing_or_malformed_required_stream_metadata(string xml)
+    {
+        using var blob = Member(xml, 8, out var attributes);
+
+        Assert.Throws<OcsUnsupportedException>(() => Validate(RevisionStream, attributes, blob));
     }
 
     [Theory]
@@ -83,7 +141,7 @@ public sealed class OcsRevisionMetadataTests
     [InlineData("invalid deflate")]
     [InlineData("trailing bytes")]
     [InlineData("trailing zero")]
-    public void Rejects_corrupt_zip_even_when_index_metadata_is_unreadable(string defect)
+    public void Rejects_corrupt_zip_even_when_metadata_is_unreadable(string defect)
     {
         byte[] content = "<revHdrs"u8.ToArray();
         byte[] packed = Deflate(content);
@@ -106,6 +164,24 @@ public sealed class OcsRevisionMetadataTests
         using var blob = Blob(packed);
 
         Assert.Throws<InvalidDataException>(() => Validate(Index, attributes, blob));
+        Assert.Throws<InvalidDataException>(() => Validate(RevisionStream, attributes, blob));
+    }
+
+    [Theory]
+    [InlineData("<unrecognized/>")]
+    [InlineData("<!DOCTYPE unrecognized>")]
+    public void Validates_remaining_payload_after_xml_stops_early(string prefix)
+    {
+        string xml = prefix + "<!--" + new string('a', 64 * 1024) + "-->";
+        using var blob = Member(xml, 8, out var attributes);
+
+        Assert.Null(Validate(Index, attributes, blob));
+        Assert.Throws<OcsUnsupportedException>(() => Validate(RevisionStream, attributes, blob));
+        foreach (var key in new[] { Index, RevisionStream })
+        {
+            Assert.Throws<InvalidDataException>(() => Validate(key, attributes with { Crc32 = ~attributes.Crc32 }, blob));
+            Assert.Throws<InvalidDataException>(() => Validate(key, attributes with { UncompressedBytes = 32 * 1024 }, blob));
+        }
     }
 
     [Fact]
@@ -181,5 +257,22 @@ public sealed class OcsRevisionMetadataTests
         using (var deflate = new DeflateStream(output, CompressionLevel.Fastest, leaveOpen: true))
             deflate.Write(bytes);
         return output.ToArray();
+    }
+
+    // OcsBlob reads each page through its memory manager, so a small deflated member exposes any second pass.
+    private sealed class ObservedMemory(byte[] bytes) : MemoryManager<byte>
+    {
+        public int Reads { get; private set; }
+        public override Memory<byte> Memory => CreateMemory(bytes.Length);
+
+        public override Span<byte> GetSpan()
+        {
+            Reads++;
+            return bytes;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { }
     }
 }

@@ -5,6 +5,23 @@ namespace CellBridge.Storage.Shared;
 
 internal sealed partial class RelationalDocumentRepository<TContext> : ICollaborationRepository where TContext : DbContext
 {
+    public ValueTask<PendingCollaborationRead?> ReadPendingCollaborationAsync(Guid resourceId,
+        CancellationToken cancellationToken = default) =>
+        ReadAsync<PendingCollaborationRead?>(async db =>
+        {
+            var room = await ReadCollaborationStateAsync(db, resourceId, cancellationToken);
+            if (room is not { Pending: true }) return null;
+
+            var headers = db.Set<RepositoryCollaborationPageRow>().AsNoTracking()
+                .Where(row => row.ResourceId == resourceId && row.Page == 0 && row.Data != null &&
+                    row.Key.StartsWith(PendingCollaborationRead.MemberPrefix))
+                .Select(row => row.Data!);
+            DateTime? latest = null;
+            await foreach (var header in headers.AsAsyncEnumerable().WithCancellation(cancellationToken))
+                latest = PendingCollaborationRead.LatestExpiry(latest, header);
+            return new(room, latest);
+        }, cancellationToken);
+
     public ValueTask<CollaborationRead> ReadCollaborationAsync(Guid resourceId, CollaborationCursor? after,
         CancellationToken cancellationToken = default) =>
         ReadAsync(async db =>

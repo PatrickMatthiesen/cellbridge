@@ -7,7 +7,7 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
 {
     internal async ValueTask<OcsReply> ExecuteAsync(OcsRoom room, OfficeRealTimeAdmission admission,
         OcsTicket ticket, string participant, string client, OcsPipeCodec.ControlDocument control, OcsUpload upload,
-        CancellationToken ct)
+        OcsFrameLimits limits, CancellationToken ct)
     {
         if (!ticket.CanWrite || !room.CanWrite(participant)) return new(403);
         if (!OcsCheckpoint.IsWriter(admission, client)) return new(409);
@@ -137,10 +137,8 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
                 if (room.ShouldReportWordCheckpoint(participant, update.Fingerprint))
                 {
                     if (room.Pending)
-                    {
-                        index = await SaveWordAsync(room, admission, ticket, client, index.Value, ct);
-                        if (index is null) return new(409);
-                    }
+                        return await SaveWordAsync(room, admission, ticket, client, index.Value,
+                            serial => DeclineAsync(room, admission, update, options, serial, ct), limits, ct);
                     return await DeclineAsync(room, admission, update, options, index.Value, ct);
                 }
                 room.Leave(participant);
@@ -155,13 +153,11 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
             }
         }
 
-        AcceptedSave? receipt = null;
         if (main.Count != 0)
         {
             // The local view is provisional until the repository accepts the graph
             // and the room together. A lost race invalidates this host's cache.
-            CellBridge.Storage.Abstractions.CollaborationChange? change = null;
-            receipt = await checkpoint.PublishAsync(admission, ticket, client, main, presentation, () =>
+            return await checkpoint.PublishAsync(room, admission, ticket, client, main, presentation, () =>
             {
                 presentation?.Commit();
                 room.Apply(participant, update, alternate, metadata, workbookRevision,
@@ -169,18 +165,11 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
                 if (presentation is not null && main.ContainsKey(OcsPresentation.Manifest))
                     room.PreservePresentationManifest();
                 if (word is not null) room.ApplyWordCheckpoint(room.ContentVersion);
-                return change = room.PrepareChange();
-            }, ct);
-            if (receipt is null) return new(409);
-            room.Committed(change!);
-            word?.Published();
+            }, serial => ValueTask.FromResult(Acknowledge(room, update, options, room.Sequence, serial, false)), limits, ct);
         }
-        else
-        {
-            room.Apply(participant, update, alternate, metadata, workbookRevision, null, keys.ToArray(), word is null ? null : now);
-            if (unchangedWordFile) room.WordMatchesHost();
-        }
-        return Acknowledge(room, update, options, room.Sequence, receipt?.FileKnowledge ?? index.Value, false);
+        room.Apply(participant, update, alternate, metadata, workbookRevision, null, keys.ToArray(), word is null ? null : now);
+        if (unchangedWordFile) room.WordMatchesHost();
+        return Acknowledge(room, update, options, room.Sequence, index.Value, false);
     }
 
     private async ValueTask<OcsReply> DeclineAsync(OcsRoom room, OfficeRealTimeAdmission admission,
@@ -210,7 +199,7 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
     }
 
     internal async ValueTask<OcsReply> LeaveAsync(OcsRoom room, OfficeRealTimeAdmission admission,
-        OcsTicket ticket, string participant, string client, CancellationToken ct)
+        OcsTicket ticket, string participant, string client, OcsFrameLimits limits, CancellationToken ct)
     {
         var writer = room.CanWrite(participant);
         var index = admission.Control.Partitions.FirstOrDefault(p => p.Kind == 0)?.Knowledge;
@@ -219,37 +208,30 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
         // publication discards this provisional state along with the save.
         room.Leave(participant);
         if (writer && room.Pending && room.Word is not null)
-        {
-            index = await SaveWordAsync(room, admission, ticket, client, index.Value, ct);
-            if (index is null) return new(409);
-        }
+            return await SaveWordAsync(room, admission, ticket, client, index.Value,
+                serial => ValueTask.FromResult(Left(serial)), limits, ct);
         if (writer && room.Pending && room.Count == 0) return new(409) { ParticipantLeft = true };
-        return new(200, new { LastKnownHostState = new[] { room.HostState(index.Value) } });
+        return Left(index.Value);
+
+        OcsReply Left(ulong serial) => new(200, new { LastKnownHostState = new[] { room.HostState(serial) } });
     }
 
-    internal async ValueTask<ulong?> SaveWordAsync(OcsRoom room, OfficeRealTimeAdmission admission,
-        OcsTicket ticket, string client, ulong serial, CancellationToken ct)
+    internal async ValueTask<OcsReply> SaveWordAsync(OcsRoom room, OfficeRealTimeAdmission admission,
+        OcsTicket ticket, string client, ulong serial, Func<ulong, ValueTask<OcsReply>> createReply,
+        OcsFrameLimits limits, CancellationToken ct)
     {
-        if (!ticket.CanWrite || !OcsCheckpoint.IsWriter(admission, client)) return null;
+        if (!ticket.CanWrite || !OcsCheckpoint.IsWriter(admission, client)) return new(409);
         var word = room.Word!;
         var part = word.Prepare(room.Sequence, room.Alternate, null, ct);
         if (part is null)
         {
             room.WordMatchesHost();
-            return serial;
+            return await createReply(serial);
         }
         room.CheckWordCheckpointBudget(room.AlternateBytes, room.ExpandedBytes);
-        CellBridge.Storage.Abstractions.CollaborationChange? change = null;
-        var receipt = await checkpoint.PublishAsync(admission, ticket, client,
-            new(StringComparer.Ordinal) { [OcsWord.DocumentPath] = part }, null, () =>
-            {
-                room.ApplyWordCheckpoint(checked(admission.Control.Head.ContentVersion + 1));
-                return change = room.PrepareChange();
-            }, ct);
-        if (receipt is null) return null;
-        room.Committed(change!);
-        word.Published();
-        return receipt.FileKnowledge;
+        return await checkpoint.PublishAsync(room, admission, ticket, client,
+            new(StringComparer.Ordinal) { [OcsWord.DocumentPath] = part }, null,
+            () => room.ApplyWordCheckpoint(checked(admission.Control.Head.ContentVersion + 1)), createReply, limits, ct);
     }
 
     private static OcsReply Acknowledge(OcsRoom room, OcsUpdate update, OcsBlobOptions options,

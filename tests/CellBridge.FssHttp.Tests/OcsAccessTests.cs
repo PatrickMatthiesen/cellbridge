@@ -22,6 +22,43 @@ public sealed class OcsAccessTests
     private const string Ttl = "DocumentAccessTokenTtl";
     private const string RtcToken = "DocumentAccessToken";
 
+    [Theory]
+    [InlineData(".xlsx", false, true)]
+    [InlineData(".pptx", false, true)]
+    [InlineData(".docx", false, false)]
+    [InlineData(".docx", true, true)]
+    public async Task Direct_processor_uses_its_own_format_options_for_discovery(string extension, bool word, bool discover)
+    {
+        var documents = new CellBridgeDocumentService(TestStorage.Memory());
+        var path = "/shared/report" + extension;
+        var package = extension switch
+        {
+            ".xlsx" => MinimalXlsx.Create(),
+            ".pptx" => MinimalPptx.Create(),
+            _ => MinimalDocx.Create(),
+        };
+        await documents.CreateAsync(path, package, TestActor.Value);
+        var processor = new CellBridgeRequestProcessor(documents,
+            options: new() { EnableWordCollaboration = word }, collaborationProperties: new DirectProperties());
+        var enumerate = new FssHttpSubRequest { Type = SubRequestType.Properties, SubRequestToken = 1 };
+        enumerate.SubRequestDataAttributes.Add("Properties", "PropertyEnumerate");
+        var file = new FssHttpRequest { Url = Origin + path, SubRequests = [enumerate] };
+        var execution = await processor.ExecuteAsync(new() { Requests = [file] }, Origin, TestActor.Value);
+        var response = Assert.Single(Assert.Single(execution.Response.Responses).SubResponses);
+        Assert.Equal("Success", response.ErrorCode);
+        Assert.Equal(discover, XElement.Parse(response.SubResponseDataXml!).Elements()
+            .Any(property => (string?)property.Attribute("id") == Endpoint));
+    }
+
+    private sealed class DirectProperties : IOfficeCollaborationPropertiesProvider
+    {
+        public IReadOnlyCollection<string> PropertyNames => [Endpoint];
+        public ValueTask<bool> CanDiscoverAsync(DocumentHead document, CellBridgeActor actor, string publicBase,
+            CancellationToken cancellationToken) => ValueTask.FromResult(true);
+        public ValueTask<IReadOnlyDictionary<string, string>> GetPropertiesAsync(DocumentHead document, CellBridgeActor actor,
+            string publicBase, bool includeAccessToken, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
     [Fact]
     public async Task Discovery_is_enabled_by_default_and_requires_https()
     {
@@ -48,6 +85,44 @@ public sealed class OcsAccessTests
         fixture.Options.EnableOfficeCollaboration = false;
         Assert.Equal(new[] { "vti_filesize" }, (await fixture.ReadPropertiesAsync(head, actor, ids)).Keys);
         Assert.False(fixture.Ocs.TryReadTicket(fixture.TicketRequest(get), out _));
+    }
+
+    [Fact]
+    public async Task Word_discovery_is_opt_in_and_keeps_rtc_properties()
+    {
+        using var fixture = new Fixture();
+        var head = await fixture.CreateAsync("/shared/Report.DOCX", MinimalDocx.Create());
+        var actor = TestActor.Value;
+        var ids = new[] { Endpoint, Source, Token, Ttl, RtcToken, "vti_filesize" };
+
+        Assert.False(fixture.Options.EnableWordCollaboration);
+        var get = await fixture.ReadPropertiesAsync(head, actor, ids, rtc: true);
+        Assert.Equal(new[] { Ttl, RtcToken, "vti_filesize" }, get.Keys);
+        var enumerate = await fixture.ReadPropertiesAsync(head, actor, rtc: true);
+        Assert.Contains(RtcToken, enumerate.Keys);
+        Assert.DoesNotContain(Endpoint, enumerate.Keys);
+        Assert.DoesNotContain(Token, enumerate.Keys);
+        Assert.Equal(0, fixture.OcsProperties.DiscoveryCalls);
+        Assert.Equal(0, fixture.OcsProperties.GetCalls);
+
+        // Direct discovery must also short-circuit before the repository observes cancellation.
+        Assert.False(await fixture.Ocs.CanDiscoverAsync(head, actor, Origin, new CancellationToken(canceled: true)));
+        Assert.Empty(await fixture.Ocs.GetPropertiesAsync(head, actor, Origin, true, new CancellationToken(canceled: true)));
+
+        fixture.Options.EnableWordCollaboration = true;
+        get = await fixture.ReadPropertiesAsync(head, actor, ids, rtc: true);
+        Assert.Equal(Origin + Mount + "/shared/Report.DOCX", get[Source]);
+        var ticket = fixture.ReadTicket(get);
+        Assert.NotNull(await fixture.Ocs.AuthorizeAsync(ticket, CancellationToken.None));
+        enumerate = await fixture.ReadPropertiesAsync(head, actor, rtc: true);
+        Assert.All(ids, id => Assert.Contains(id, enumerate.Keys));
+        Assert.Equal(1, fixture.OcsProperties.DiscoveryCalls);
+        Assert.Equal(1, fixture.OcsProperties.GetCalls);
+
+        fixture.Options.EnableOfficeCollaboration = false;
+        get = await fixture.ReadPropertiesAsync(head, actor, ids, rtc: true);
+        Assert.Equal(new[] { Ttl, RtcToken, "vti_filesize" }, get.Keys);
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(ticket, CancellationToken.None));
     }
 
     [Fact]
@@ -109,8 +184,6 @@ public sealed class OcsAccessTests
 
         var macro = await fixture.CreateAsync("/test.xlsm", InertMacroOfficePackage.Create());
         Assert.Empty(await fixture.ReadPropertiesAsync(macro, TestActor.Value, [Endpoint, Token, Ttl]));
-        var word = await fixture.CreateAsync("/test.docx", MinimalDocx.Create());
-        Assert.True(fixture.ReadTicket(await fixture.ReadPropertiesAsync(word, TestActor.Value, [Token, Source])).CanWrite);
         var slides = await fixture.CreateAsync("/test.pptx", MinimalPptx.Create());
         Assert.Empty(await fixture.ReadPropertiesAsync(slides, TestActor.Value, [Endpoint, Source, Token, Ttl]));
         var notes = await fixture.CreateAsync("/test.md", "notes"u8.ToArray());
@@ -314,7 +387,10 @@ public sealed class OcsAccessTests
         internal Fixture(IDocumentAuthorizationProvider? authority = null)
         {
             _requestServices = new ServiceCollection().AddSingleton(Options).BuildServiceProvider();
-            Service = new(TestStorage.Memory(), documentAuthorizationProvider: authority, authorizationTimeProvider: Clock);
+            Service = new(TestStorage.Memory(), documentAuthorizationProvider: authority, authorizationTimeProvider: Clock)
+            {
+                OfficeCollaborationOptions = Options,
+            };
             var protection = new EphemeralDataProtectionProvider();
             _package = new(Service.Provider, new());
             Ocs = new(Service, protection, Clock, Options, _package);
@@ -383,12 +459,17 @@ public sealed class OcsAccessTests
 
     private sealed class ObservedProperties(OcsAccess inner) : IOfficeCollaborationPropertiesProvider
     {
+        internal int DiscoveryCalls { get; private set; }
         internal int GetCalls { get; private set; }
         internal int TicketRequests { get; private set; }
         public IReadOnlyCollection<string> PropertyNames => inner.PropertyNames;
 
         public ValueTask<bool> CanDiscoverAsync(DocumentHead document, CellBridgeActor actor, string publicBase,
-            CancellationToken cancellationToken) => inner.CanDiscoverAsync(document, actor, publicBase, cancellationToken);
+            CancellationToken cancellationToken)
+        {
+            DiscoveryCalls++;
+            return inner.CanDiscoverAsync(document, actor, publicBase, cancellationToken);
+        }
 
         public ValueTask<IReadOnlyDictionary<string, string>> GetPropertiesAsync(DocumentHead document, CellBridgeActor actor,
             string publicBase, bool includeAccessToken, CancellationToken cancellationToken)

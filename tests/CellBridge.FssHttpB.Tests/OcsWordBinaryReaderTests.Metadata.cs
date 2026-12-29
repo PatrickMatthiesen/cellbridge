@@ -9,6 +9,35 @@ public sealed partial class OcsWordBinaryReaderTests
         CreateRequiredNativeMetadata();
 
     [Fact]
+    public void LanguageDetectionRangesDoNotChangeTheTextOrDirectFormatting()
+    {
+        var (word, table) = Simple(chpx: [0x35, 0x08, 1]);
+        // The last range extends beyond the paragraph mark. Duplicate positions
+        // represent an insertion or deletion point.
+        byte[] ranges = [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 4, 0, 5, 0, 7, 0];
+        SetPair(word, 98, table.Length, ranges.Length);
+        var document = Read((word, [.. table, .. ranges]));
+        Assert.Equal(new OcsWordRun("X", new(Bold: true)), Assert.Single(Assert.Single(document.Paragraphs).Runs));
+    }
+
+    [Fact]
+    public void RejectsMalformedOrOverlappingLanguageDetectionTables()
+    {
+        var (word, table) = Simple();
+        byte[] ranges = [0, 0, 0, 0, 2, 0, 0, 0, 7, 0];
+        SetPair(word, 98, table.Length, ranges.Length - 1);
+        Assert.Throws<InvalidDataException>(() => Read((word, [.. table, .. ranges])));
+        SetPair(word, 98, Clx, ranges.Length);
+        Assert.Throws<InvalidDataException>(() => Read((word, table)));
+        SetPair(word, 98, table.Length, ranges.Length);
+        ranges[0] = 3;
+        Assert.Throws<InvalidDataException>(() => Read((word, [.. table, .. ranges])));
+        ranges[0] = 0;
+        ranges[8] = 0x27;
+        Assert.Throws<InvalidDataException>(() => Read((word, [.. table, .. ranges])));
+    }
+
+    [Fact]
     public void ReadsAllSevenNativeExternalStreamsAndDisposesOnlyThoseStreams()
     {
         var streams = Simple();

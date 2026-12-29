@@ -1077,10 +1077,10 @@ public sealed partial class OcsEndpointTests
         public static async Task<Fixture> StartAsync(bool? enabled = null, Action<CellBridgeOptions>? configure = null,
             bool storeWorkbookPart = false, Action<WebApplication>? configureApp = null, byte[]? originalWorkbook = null,
             TimeProvider? clock = null, string documentPath = WorkbookPath, Fixture? shared = null,
-            ICollaborationRepository? rooms = null)
+            ICollaborationRepository? rooms = null, int? roomBudgetBytes = null)
         {
             var document = shared?.Document;
-            var storage = document?.Storage ?? TestStorage.Memory();
+            var storage = document?.Storage ?? TestStorage.Memory(clock: clock);
             var protection = document?.Protection ?? new EphemeralDataProtectionProvider();
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
@@ -1094,6 +1094,8 @@ public sealed partial class OcsEndpointTests
             });
             builder.Services.AddSingleton(protection);
             if (rooms is not null) builder.Services.AddSingleton(rooms);
+            if (roomBudgetBytes is { } capacity)
+                builder.Services.AddSingleton(sp => new OcsBlobBudget(sp.GetRequiredService<OcsRoomRegistry>(), capacity));
 
             var app = builder.Build();
             try

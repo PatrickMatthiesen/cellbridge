@@ -465,9 +465,12 @@ under Native AOT.
 
 ### Office collaboration
 
-The Office Collaboration Service (OCS) is enabled by default through
-`CellBridgeOptions.EnableOfficeCollaboration`. The built-in in-memory,
-PostgreSQL and SQL Server document repositories implement
+`CellBridgeOptions.EnableOfficeCollaboration` enables the Office Collaboration
+Service (OCS) by default for eligible `.xlsx` and `.pptx` files. Word uses
+MS-FSSHTTP and RTC by default. CellBridge skips Word OCS discovery, including
+the conversion between DOCX and the binary Word streams.
+
+The built-in in-memory, PostgreSQL and SQL Server document repositories implement
 `ICollaborationRepository`. Custom repositories need that interface for OCS
 discovery and endpoints.
 
@@ -485,7 +488,15 @@ builder.Services.AddCellBridge(provider, requireDurability: true, configure: opt
 });
 ```
 
-To disable OCS, set `EnableOfficeCollaboration = false` in the options,
+To offer Word `ocsb2`, set `options.EnableWordCollaboration = true`,
+`Protocol:EnableWordCollaboration=true` in WebDemo, or
+`Parameters:EnableWordCollaboration=true` in AppHost. This option defaults
+to `false` and requires `EnableOfficeCollaboration` on every replica.
+Finish pending saves before turning either option off. Disabling a format
+rejects further OCS requests for it, including requests with older tickets.
+It preserves pending edits.
+
+To disable all OCS formats, set `EnableOfficeCollaboration = false` in the options,
 `Protocol:EnableOfficeCollaboration=false` in WebDemo, or
 `Parameters:EnableOfficeCollaboration=false` in AppHost configuration.
 Keep RTC enabled for the tested desktop workflow. Office chooses whether to
@@ -496,9 +507,10 @@ Read-only participants can join, poll and fetch blobs. Uploads and updates
 require write access. Updates also require the writer's matching schema lease.
 RTC has separate authorization requirements.
 
-OCS supports eligible indexed `.xlsx` files, `.pptx` files with supported
-slide, master and layout identities, and single-section `.docx` files with
-text and direct formatting. Other Word documents use MS-FSSHTTP.
+OCS supports eligible indexed `.xlsx` files and `.pptx` files with supported
+slide, master and layout identities. With Word OCS enabled, only single-section
+`.docx` files with supported text and direct formatting qualify.
+Other Word documents use MS-FSSHTTP.
 Presentations without the required creation IDs, macro-enabled files and
 opaque host content are ineligible for OCS. See
 [desktop evidence](interoperability.md#office-collaboration).
@@ -540,17 +552,59 @@ retry that update with the same new ticket and the previous proof. This
 works until Office uses the replacement proof or the previous proof expires.
 A participant whose only proof has expired must join again.
 
+#### Recover abandoned edits
+
+Ticket expiry, cache eviction and host restarts never authorize a discard.
+First try to rejoin and publish the edits. If that is impossible, the document
+owner with current write access can deliberately discard the unpublished edits.
+The service exposes this operation to the host even when OCS is disabled.
+There is no public recovery HTTP route.
+
+1. Call `CellBridgeDocumentService.GetPendingCollaborationAsync(resourceId, actor)`.
+   A null result means the service found no pending room for the current
+   document version or the document changed during inspection.
+   Check `CanDiscard` and `LastParticipantExpiresUtc`. All participants,
+   including readers, must have left or expired. The host clock and repository
+   clock must both have reached the last ticket deadline. Active editors,
+   schema leases, exclusive locks and host locks also block recovery.
+2. Show the owner the selected document and published version. Obtain explicit
+   confirmation that all unpublished edits and staged uploads in this room
+   can be lost. Pass that same snapshot to
+   `TryDiscardPendingCollaborationAsync(snapshot, actor)`. The service checks
+   authorization and leases again. A new join, ticket renewal, edit or change
+   to the document head invalidates the selection.
+3. On `false`, inspect the room again before offering another discard. Never
+   retry automatically against a newer selection. On `true`, the room is gone.
+   The last published file and its history are unchanged. A subsequent save,
+   restore, rename or delete still needs its usual permissions and version checks.
+
+#### Process limits
+
 The endpoint has a separate request admission pool that uses the configured
 protocol request limits. There is no dedicated per-room user count cap. A room
 keeps up to 64 changes and 4,096 changed names. A client with a base older than
 the retained history receives a full dictionary. `MaxRequestBytes` limits
-incoming requests. A framed response can be up to 128 MiB. Control JSON is
-limited to 64 KiB on requests and 4 MiB on responses. The upload and room staging limits
+both incoming requests and framed responses. It defaults to 128 MiB.
+CellBridge checks the reply size before committing a join, ticket renewal
+or checkpoint. If the reply is too large, the endpoint returns HTTP 413.
+The client can retry a revision poll with fewer blobs and the same valid proof.
+
+Control JSON is limited to 64 KiB on requests and 4 MiB on responses.
+The upload and room staging limits
 are 1,024 blobs and 16 MiB each. Retained alternate parts are limited to 16 MiB of
 pooled storage and 64 MiB expanded. PowerPoint relationship and content type
 XML is limited to 1 MiB per part. Word stream updates are limited to 1 MiB per
-stream. Blob pages share a 128 MiB host budget. A dictionary can contain up to
-4,094 entries.
+stream. A dictionary can contain up to 4,094 entries.
+
+Each process caches up to 128 rooms. At the count limit or under pressure on
+the 96 MiB room and upload page budget, it evicts the least recently used
+idle rooms first. Requests holding or waiting for a room keep it in memory.
+An in-flight response retains its pages until delivery finishes. If all slots
+are busy, opening a different room returns HTTP 503. Reopening an evicted
+room loads its state from the repository. Catalog reads use a separate
+32 MiB for discovery. Generated parts start with 256-byte pages and grow to
+16 KiB pages. The budgets count rented page capacity. Other process memory
+is outside these limits.
 See the [protocol details](office-protocol-profiles.md#office-collaboration).
 
 ## Manage named-user document access

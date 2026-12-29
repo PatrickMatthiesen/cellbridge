@@ -1,4 +1,5 @@
 using CellBridge.Client;
+using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 
@@ -16,27 +17,31 @@ internal sealed class OcsCheckpoint(CellBridgeDocumentService documents)
                 string.Equals(owner.Id, CellBridgeDocumentSession.ExcelSchemaLockId, StringComparison.OrdinalIgnoreCase));
     }
 
-    internal async ValueTask<AcceptedSave?> PublishAsync(OfficeRealTimeAdmission admission, OcsTicket ticket,
+    internal async ValueTask<OcsReply> PublishAsync(OcsRoom room, OfficeRealTimeAdmission admission, OcsTicket ticket,
         string client, Dictionary<string, CompressedPackagePart?> changes, OcsPresentation.Edit? presentation,
-        Func<CollaborationChange> prepareRoom, CancellationToken ct)
+        Action apply, Func<ulong, ValueTask<OcsReply>> createReply, OcsFrameLimits limits, CancellationToken ct)
     {
         var head = admission.Control.Head;
         var provider = documents.Provider;
         await using var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
-        if (selection is not ChunkMapStream { ZipIndex: not null } parent) return null;
+        if (selection is not ChunkMapStream { ZipIndex: not null } parent) return new(409);
         if (presentation is not null) await presentation.PrepareAsync(parent, changes, ct);
         using var view = parent.CreatePrefetchedView();
         using var edit = await CompressedPackageEdit.CreateAsync(view, changes, provider.Limits.MaxDocumentBytes, ct);
-        if (edit.ParentPackage != head.Package) return null;
+        if (edit.ParentPackage != head.Package) return new(409);
         await OfficePackagePrefetch.WarmEditEdgesAsync(edit, ct);
         var delta = await CellBridgeDocumentSession.PrepareDeltaAsync(edit, head.Package,
             provider.Documents, provider.Limits.MaxGraphBytes, ct);
-        if (delta is not { } proposal) return null;
+        if (delta is not { } proposal) return new(409);
 
+        apply();
+        var change = room.PrepareChange();
+        OcsReply? prepared = null;
+        ulong? preparedSerial = null;
         var actor = admission.Actor with
         {
             CollaborationScope = new(ticket.ResourceId, ticket.LifecycleGeneration, head.ContentVersion, ticket.PolicyBinding,
-                head.Path, ticket.ExpiresUtc, prepareRoom()),
+                head.Path, ticket.ExpiresUtc, change, PrepareResponseAsync),
         };
         var attributes = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -46,13 +51,42 @@ internal sealed class OcsCheckpoint(CellBridgeDocumentService documents)
             ["Coalesce"] = "true",
             ["CoauthVersioning"] = admission.Control.Coordination.SchemaOwners.Length > 1 ? "true" : "false",
         };
-        var result = await documents.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, proposal.Binary,
-            attributes, actor, expectedPackage: null, ct, head, ownsPackage: true, expectedHostPackage: head.Package);
-        if (result.AcceptedSaves is not [var receipt] || receipt.ResourceId != ticket.ResourceId ||
-            receipt.LifecycleGeneration != ticket.LifecycleGeneration || receipt.ContentVersion != head.ContentVersion + 1 ||
-            receipt.Package.PackageDigest != proposal.Digest ||
-            receipt.Package.Length != edit.Length || receipt.Package != result.State.Package)
-            return null;
-        return receipt;
+        try
+        {
+            var result = await documents.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, proposal.Binary,
+                attributes, actor, expectedPackage: null, ct, head, ownsPackage: true, expectedHostPackage: head.Package);
+            if (result.AcceptedSaves is not [var receipt] || receipt.ResourceId != ticket.ResourceId ||
+                receipt.LifecycleGeneration != ticket.LifecycleGeneration || receipt.ContentVersion != head.ContentVersion + 1 ||
+                receipt.Package.PackageDigest != proposal.Digest || receipt.Package.Length != edit.Length ||
+                receipt.Package != result.State.Package || receipt.FileKnowledge is not { } serial)
+                return new(409);
+
+            // A replay can return an existing receipt without preparing a new publication.
+            if (!await PrepareResponseAsync(serial)) return new(409);
+            room.Committed(change);
+            room.Word?.Published();
+            var reply = prepared!;
+            prepared = null;
+            return reply;
+        }
+        finally
+        {
+            if (prepared is not null) await prepared.DisposeAsync();
+        }
+
+        async ValueTask<bool> PrepareResponseAsync(ulong serial)
+        {
+            if (preparedSerial == serial) return true;
+            if (prepared is not null)
+            {
+                await prepared.DisposeAsync();
+                prepared = null;
+            }
+            prepared = await createReply(serial);
+            if (prepared.Status != 200) return false;
+            prepared.PrepareResponse(limits);
+            preparedSerial = serial;
+            return true;
+        }
     }
 }

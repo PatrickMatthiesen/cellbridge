@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using CellBridge.Storage.Abstractions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -6,76 +5,138 @@ using Microsoft.Extensions.Logging;
 namespace CellBridge.AspNetCore;
 
 /// <summary>Serializes local commands. The repository owns the room and arbitrates writes across hosts.</summary>
-internal sealed class OcsRoomRegistry(TimeProvider time) : IDisposable
+internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomRegistry.MaxRooms) : IDisposable
 {
-    private readonly ConcurrentDictionary<Guid, Slot> rooms = new();
+    internal const int MaxRooms = 128;
+    private readonly object sync = new();
+    private readonly Dictionary<Guid, Slot> rooms = [];
+    private readonly LinkedList<Slot> idle = [];
+    private bool disposed;
 
     internal sealed class Slot
     {
+        internal Slot(Guid id)
+        {
+            Id = id;
+            Idle = new(this);
+        }
+
+        internal readonly Guid Id;
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal readonly OcsRoom Room = new();
+        internal readonly LinkedListNode<Slot> Idle;
+        internal int Users;
         internal DateTimeOffset LastUse;
     }
 
-    internal sealed class Lease(OcsRoomRegistry owner, Guid id, Slot slot) : IDisposable
+    internal sealed class Lease(OcsRoomRegistry owner, Slot slot) : IDisposable
     {
         private OcsRoomRegistry? store = owner;
         internal OcsRoom Room => slot.Room;
-        public void Dispose() => Interlocked.Exchange(ref store, null)?.Release(id, slot);
+        public void Dispose() => Interlocked.Exchange(ref store, null)?.Release(slot, entered: true);
     }
 
     internal async ValueTask<Lease> EnterAsync(Guid id, CancellationToken ct)
     {
-        while (true)
+        Slot slot;
+        lock (sync)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
             ct.ThrowIfCancellationRequested();
-            var slot = rooms.GetOrAdd(id, static _ => new Slot());
-            await slot.Gate.WaitAsync(ct);
-            // A previous holder may have evicted this slot while we waited.
-            if (rooms.TryGetValue(id, out var current) && current == slot)
-                return new(this, id, slot);
-            slot.Gate.Release();
+            if (!rooms.TryGetValue(id, out slot!))
+            {
+                if (rooms.Count >= maxRooms)
+                {
+                    if (idle.First is not { } oldest) throw new OfficeRealTimeAdmissionBusyException();
+                    Evict(oldest.Value);
+                }
+                rooms.Add(id, slot = new(id));
+            }
+            RemoveIdle(slot);
+            // Count waiters as well as the holder so the gate stays valid while
+            // admitted requests for this document are sharing it.
+            slot.Users++;
         }
-    }
 
-    private void Release(Guid id, Slot slot)
-    {
         try
         {
-            if (slot.Room.IsEmpty) Evict(id, slot);
-            else slot.LastUse = time.GetUtcNow();
+            await slot.Gate.WaitAsync(ct);
         }
-        finally { slot.Gate.Release(); }
+        catch
+        {
+            Release(slot, entered: false);
+            throw;
+        }
+        return new(this, slot);
     }
 
-    private void Evict(Guid id, Slot slot)
+    private void Release(Slot slot, bool entered)
     {
-        if (rooms.TryRemove(new KeyValuePair<Guid, Slot>(id, slot))) slot.Room.Clear();
+        lock (sync)
+        {
+            if (entered) slot.Gate.Release();
+            if (--slot.Users != 0) return;
+            if (disposed || slot.Room.IsEmpty) Evict(slot);
+            else
+            {
+                slot.LastUse = time.GetUtcNow();
+                idle.AddLast(slot.Idle);
+            }
+        }
     }
 
-    // Eviction releases only cached pages. The next operation can resume on any host.
+    // Called only under sync, with no holder or waiter using the slot.
+    private void Evict(Slot slot)
+    {
+        RemoveIdle(slot);
+        rooms.Remove(slot.Id);
+        slot.Room.Clear();
+        slot.Gate.Dispose();
+    }
+
+    private void RemoveIdle(Slot slot)
+    {
+        if (slot.Idle.List is not null) idle.Remove(slot.Idle);
+    }
+
+    internal bool TryReserveUnderPressure(OcsBlobBudget budget, int bytes)
+    {
+        lock (sync)
+        {
+            while (!budget.TryReserve(bytes))
+            {
+                if (idle.First is not { } oldest) return false;
+                // Clear releases the room's references. Bytes retained by a
+                // response still count, so retry against the actual budget.
+                Evict(oldest.Value);
+            }
+            return true;
+        }
+    }
+
+    // The repository still has the room after eviction.
     internal void Sweep()
     {
-        var idle = time.GetUtcNow().AddMinutes(-1);
-        foreach (var (id, slot) in rooms)
+        var cutoff = time.GetUtcNow().AddMinutes(-1);
+        lock (sync)
         {
-            if (!slot.Gate.Wait(0)) continue;
-            try
+            var node = idle.First;
+            while (node is not null)
             {
-                if (slot.LastUse <= idle || slot.Room.Count == 0) Evict(id, slot);
+                var next = node.Next;
+                if (node.Value.LastUse <= cutoff || node.Value.Room.Count == 0) Evict(node.Value);
+                node = next;
             }
-            finally { slot.Gate.Release(); }
         }
     }
 
     public void Dispose()
     {
-        foreach (var slot in rooms.Values)
+        lock (sync)
         {
-            slot.Room.Clear();
-            slot.Gate.Dispose();
+            disposed = true;
+            while (idle.First is { } oldest) Evict(oldest.Value);
         }
-        rooms.Clear();
     }
 }
 
@@ -167,7 +228,7 @@ internal sealed partial class OcsRoom
         if (!members.Remove(participant, out var member)) return;
         participants.Remove((member.Ticket, member.ClientId));
         deadlines.Remove((member.Expires, participant));
-        Remove("m:" + participant);
+        Remove(PendingCollaborationRead.MemberPrefix + participant);
         if (member.Receipts.Count != 0) Remove(ReceiptKey(participant));
         foreach (var blob in member.Staged.Values)
             DropUpload(participant, blob);

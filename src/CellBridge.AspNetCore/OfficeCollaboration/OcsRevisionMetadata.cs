@@ -27,63 +27,55 @@ internal readonly record struct OcsRevisionMetadata(long Last, long? Saved)
     };
 
     internal static OcsRevisionMetadata? ValidateAlternate(string key, OcsZipAttributes attributes, OcsBlob blob,
-        CancellationToken ct)
+        CancellationToken ct) => ValidateMemberCore(attributes, blob, ct, key);
+
+    private static OcsRevisionMetadata? ReadIndex(XmlReader reader, CancellationToken ct)
     {
-        ValidateMember(attributes, blob, ct);
-        if (key.StartsWith(StreamPrefix, StringComparison.Ordinal))
-        {
-            var last = ReadHint<long>(attributes, blob, ct, ReadStreamRevision, revisionStream: true);
-            return new(last ?? throw new OcsUnsupportedException(), null);
-        }
-        if (key != IndexPath || attributes.UncompressedBytes > MaxMetadataBytes ||
-            attributes.CompressedBytes > MaxMetadataBytes)
+        if (!reader.IsStartElement("revHdrs", RevisionNamespace) ||
+            !TryReadRevision(reader, "maxRev", out long last) ||
+            !TryReadRevision(reader, "savedRev", out long saved) || saved > last)
             return null;
 
-        return ReadHint<OcsRevisionMetadata>(attributes, blob, ct, static (reader, cancellation) =>
-        {
-            if (!reader.IsStartElement("revHdrs", RevisionNamespace) ||
-                !TryReadRevision(reader, "maxRev", out long last) ||
-                !TryReadRevision(reader, "savedRev", out long saved) || saved > last)
-                return null;
-
-            // Check the small index for well-formed XML without interpreting its children.
-            while (reader.Read()) cancellation.ThrowIfCancellationRequested();
-            return new(last, saved);
-        });
+        // Check the small index for well-formed XML without interpreting its children.
+        while (reader.Read()) ct.ThrowIfCancellationRequested();
+        return new(last, saved);
     }
 
     // The index can arrive late or cover only a prefix of the changed streams.
     // Read just the revision numbers, without interpreting the worksheet edits.
-    private static long? ReadStreamRevision(XmlReader reader, CancellationToken ct)
+    private static OcsRevisionMetadata? ReadStreamRevision(XmlReader reader, CancellationToken ct)
     {
         if (!reader.IsStartElement("revStream", RevisionNamespace)) return null;
         long highest = 0;
         while (reader.Read())
         {
             ct.ThrowIfCancellationRequested();
-            if (reader.Depth != 1 || reader.NodeType != XmlNodeType.Element) continue;
-            if (reader.LocalName != "xrr" || reader.NamespaceURI != RevisionNamespace ||
-                !TryReadRevision(reader, "rev", out long revision) || revision == 0) return null;
+            if (reader.Depth != 1 || reader.NodeType != XmlNodeType.Element ||
+                reader.LocalName != "xrr" || reader.NamespaceURI != RevisionNamespace) continue;
+            if (!TryReadRevision(reader, "rev", out long revision) || revision == 0) return null;
             highest = Math.Max(highest, revision);
         }
-        return highest == 0 ? null : highest;
+        return highest == 0 ? null : new(highest, null);
     }
 
-    internal static long? ReadSavedRevision(OcsZipAttributes attributes, OcsBlob blob, CancellationToken ct) =>
-        ReadHint<long>(attributes, blob, ct, static (reader, cancellation) =>
+    private static long? ReadWorkbookRevision(XmlReader reader, CancellationToken ct)
+    {
+        if (!reader.IsStartElement("workbook", SpreadsheetNamespace)) return null;
+        while (reader.Read())
         {
-            if (!reader.IsStartElement("workbook", SpreadsheetNamespace)) return null;
-            while (reader.Read())
-            {
-                cancellation.ThrowIfCancellationRequested();
-                if (reader.Depth == 1 && reader.NodeType == XmlNodeType.Element &&
-                    reader.LocalName == "revisionPtr" && reader.NamespaceURI == RevisionNamespace)
-                    return TryReadRevision(reader, "revIDLastSave", out long saved) ? saved : null;
-            }
-            return null;
-        });
+            ct.ThrowIfCancellationRequested();
+            if (reader.Depth == 1 && reader.NodeType == XmlNodeType.Element &&
+                reader.LocalName == "revisionPtr" && reader.NamespaceURI == RevisionNamespace)
+                return TryReadRevision(reader, "revIDLastSave", out long saved) ? saved : null;
+        }
+        return null;
+    }
 
-    internal static void ValidateMember(OcsZipAttributes attributes, OcsBlob blob, CancellationToken ct)
+    internal static void ValidateMember(OcsZipAttributes attributes, OcsBlob blob, CancellationToken ct) =>
+        ValidateMemberCore(attributes, blob, ct);
+
+    private static OcsRevisionMetadata? ValidateMemberCore(OcsZipAttributes attributes, OcsBlob blob, CancellationToken ct,
+        string? alternateKey = null)
     {
         ct.ThrowIfCancellationRequested();
         if (!blob.Complete || attributes.CompressedBytes != blob.Length || attributes.Method is not (0 or 8) ||
@@ -95,21 +87,91 @@ internal readonly record struct OcsRevisionMetadata(long Last, long? Saved)
             requireDeflateEnd: attributes.Method == 8);
         using var inflater = attributes.Method == 8
             ? new DeflateStream(bounded, CompressionMode.Decompress, leaveOpen: true) : null;
-        var payload = (Stream?)inflater ?? bounded;
-        var crc = new Crc32();
-        long expanded = 0;
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferBytes);
+        using var payload = new MemberPayload((Stream?)inflater ?? bounded, attributes, ct);
+        bool revisionStream = alternateKey?.StartsWith(StreamPrefix, StringComparison.Ordinal) == true;
+        bool readIndex = alternateKey == IndexPath && attributes.UncompressedBytes <= MaxMetadataBytes &&
+            attributes.CompressedBytes <= MaxMetadataBytes;
+        OcsRevisionMetadata? metadata = null;
+        if ((revisionStream && attributes.CompressedBytes <= OcsBlobBudget.MaxRoomBytes) || readIndex)
+        {
+            try
+            {
+                using var reader = XmlReader.Create(payload, revisionStream ? StreamSettings : MetadataSettings);
+                metadata = revisionStream ? ReadStreamRevision(reader, ct) : ReadIndex(reader, ct);
+            }
+            catch (XmlException)
+            {
+                // ZIP validation still applies even when XML metadata cannot be read.
+            }
+        }
+
+        payload.ValidateToEnd(bounded);
+        return revisionStream && metadata is null ? throw new OcsUnsupportedException() : metadata;
+    }
+
+    internal static long? ReadSavedRevision(OcsZipAttributes attributes, OcsBlob blob, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!blob.Complete || attributes.Method is not (0 or 8)) return null;
+
+        // Bound compressed input as well as parsed XML. A workbook pointer usually appears near the start.
+        using var source = blob.OpenRead();
+        using var bounded = new OfficePackageValidation.BoundedSubStream(source, 0, Math.Min(blob.Length, MaxMetadataBytes));
+        using var inflater = attributes.Method == 8
+            ? new DeflateStream(bounded, CompressionMode.Decompress, leaveOpen: true) : null;
         try
         {
-            while (true)
+            using var reader = XmlReader.Create((Stream?)inflater ?? bounded, MetadataSettings);
+            var hint = ReadWorkbookRevision(reader, ct);
+            ct.ThrowIfCancellationRequested();
+            return hint;
+        }
+        catch (Exception exception) when (exception is XmlException or InvalidDataException)
+        {
+            // The saved revision pointer is optional.
+            ct.ThrowIfCancellationRequested();
+            return null;
+        }
+    }
+
+    private static bool TryReadRevision(XmlReader reader, string attribute, out long value) =>
+        long.TryParse(reader.GetAttribute(attribute), NumberStyles.None, CultureInfo.InvariantCulture, out value);
+
+    private sealed class MemberPayload(Stream inner, OcsZipAttributes attributes, CancellationToken ct) : Stream
+    {
+        private readonly Crc32 crc = new();
+        private long expanded;
+        private bool eof;
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            ct.ThrowIfCancellationRequested();
+            if (count == 0 || eof) return 0;
+
+            int read = inner.Read(buffer, offset, Math.Min(count, BufferBytes));
+            expanded += read;
+            if (expanded > attributes.UncompressedBytes)
+                throw new InvalidDataException("OCS ZIP member exceeds its expanded length.");
+            crc.Append(buffer.AsSpan(offset, read));
+            eof = read == 0;
+            return read;
+        }
+
+        internal void ValidateToEnd(OfficePackageValidation.BoundedSubStream bounded)
+        {
+            if (!eof)
             {
-                ct.ThrowIfCancellationRequested();
-                int count = payload.Read(buffer, 0, BufferBytes);
-                if (count == 0) break;
-                expanded += count;
-                if (expanded > attributes.UncompressedBytes)
-                    throw new InvalidDataException("OCS ZIP member exceeds its expanded length.");
-                crc.Append(buffer.AsSpan(0, count));
+                // XML can stop before consuming the member, even when the XML reader has buffered ahead.
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferBytes);
+                try
+                {
+                    while (Read(buffer, 0, BufferBytes) != 0) { }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+                }
             }
 
             ct.ThrowIfCancellationRequested();
@@ -119,39 +181,19 @@ internal readonly record struct OcsRevisionMetadata(long Last, long? Saved)
             if (crc.GetCurrentHashAsUInt32() != attributes.Crc32)
                 throw new InvalidDataException("OCS ZIP member CRC-32 mismatch.");
         }
-        finally
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
         {
-            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
         }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
-
-    private static T? ReadHint<T>(OcsZipAttributes attributes, OcsBlob blob, CancellationToken ct,
-        Func<XmlReader, CancellationToken, T?> read, bool revisionStream = false) where T : struct
-    {
-        ct.ThrowIfCancellationRequested();
-        if (!blob.Complete || attributes.Method is not (0 or 8)) return null;
-
-        // Bound compressed input as well as parsed XML. A workbook pointer usually appears near the start.
-        using var source = blob.OpenRead();
-        var limit = revisionStream ? OcsBlobBudget.MaxRoomBytes : MaxMetadataBytes;
-        using var bounded = new OfficePackageValidation.BoundedSubStream(source, 0, Math.Min(blob.Length, limit));
-        using var inflater = attributes.Method == 8
-            ? new DeflateStream(bounded, CompressionMode.Decompress, leaveOpen: true) : null;
-        try
-        {
-            using var reader = XmlReader.Create((Stream?)inflater ?? bounded, revisionStream ? StreamSettings : MetadataSettings);
-            var hint = read(reader, ct);
-            ct.ThrowIfCancellationRequested();
-            return hint;
-        }
-        catch (Exception exception) when (exception is XmlException or InvalidDataException)
-        {
-            // The caller decides whether the XML is required. ZIP validation runs separately.
-            ct.ThrowIfCancellationRequested();
-            return null;
-        }
-    }
-
-    private static bool TryReadRevision(XmlReader reader, string attribute, out long value) =>
-        long.TryParse(reader.GetAttribute(attribute), NumberStyles.None, CultureInfo.InvariantCulture, out value);
 }

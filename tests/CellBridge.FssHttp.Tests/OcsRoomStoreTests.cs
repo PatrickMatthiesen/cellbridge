@@ -3,7 +3,7 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.FssHttp.Tests;
 
-public sealed class OcsRoomStoreTests
+public sealed partial class OcsRoomStoreTests
 {
     [Fact]
     public async Task First_joins_share_a_room_without_blocking_another_document()
@@ -126,19 +126,24 @@ public sealed class OcsRoomStoreTests
     }
 
     [Fact]
-    public async Task Cache_can_evict_idle_rooms_without_a_limit_on_open_documents()
+    public async Task Count_pressure_evicts_the_least_recently_used_idle_room()
     {
         var clock = new ManualClock();
-        using var store = new OcsRoomRegistry(clock);
+        using var store = new OcsRoomRegistry(clock, maxRooms: 2);
         var head = await CreateDocumentAsync(new(TestStorage.Memory()), "plain");
         var ticket = IssueTicket(head, clock.Now.AddHours(1));
+        var older = head with { ResourceId = Guid.NewGuid() };
+        var next = head with { ResourceId = Guid.NewGuid() };
         var first = await JoinAsync(store, head, ticket, "first");
-        for (int i = 0; i < 300; i++)
-        {
-            var active = head with { ResourceId = Guid.NewGuid() };
-            Assert.Equal(200, (await JoinAsync(store, active, IssueTicket(active, ticket.ExpiresUtc), "other")).Status);
-        }
+        await JoinAsync(store, older, IssueTicket(older, ticket.ExpiresUtc), "second");
         Assert.Equal(first.Session, (await JoinAsync(store, head, ticket, "first")).Session);
+        await JoinAsync(store, next, IssueTicket(next, ticket.ExpiresUtc), "third");
+        using (var kept = await store.EnterAsync(head.ResourceId, default))
+        {
+            Assert.Equal(first.Session, kept.Room.Id);
+            using var evicted = await store.EnterAsync(older.ResourceId, default);
+            Assert.True(evicted.Room.IsEmpty);
+        }
         clock.Now += TimeSpan.FromMinutes(2);
         store.Sweep();
         using var lease = await store.EnterAsync(head.ResourceId, default);

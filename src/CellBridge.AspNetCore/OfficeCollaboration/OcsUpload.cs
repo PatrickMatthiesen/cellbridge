@@ -5,40 +5,56 @@ using CellBridge.FssHttpB.OfficeCollaboration;
 
 namespace CellBridge.AspNetCore;
 
-/// <summary>Accounts for pooled pages across active requests, staged uploads and room revisions.</summary>
-internal sealed class OcsBlobBudget
+/// <summary>Accounts for the actual lengths of rented blob pages.</summary>
+internal sealed class OcsBlobBudget(OcsRoomRegistry? rooms = null, int capacity = OcsBlobBudget.MaxRoomPoolBytes)
 {
     internal const int MaxRoomBytes = 16 * 1024 * 1024;
     internal const int MaxExpandedBytes = 64 * 1024 * 1024;
     internal const int MaxBlobCount = 1024;
-    private const int MaxHostBytes = 128 * 1024 * 1024;
+    internal const int MaxRoomPoolBytes = 96 * 1024 * 1024;
     private long used;
 
     internal byte[] Rent(int size)
     {
+        if (size > capacity) throw new OcsCapacityException();
         byte[] buffer = ArrayPool<byte>.Shared.Rent(size);
-        if (Interlocked.Add(ref used, buffer.Length) <= MaxHostBytes) return buffer;
-        Return(buffer);
+        if (TryReserve(buffer.Length) ||
+            buffer.Length <= capacity && rooms?.TryReserveUnderPressure(this, buffer.Length) == true)
+            return buffer;
+
+        ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         throw new OcsCapacityException();
+    }
+
+    internal bool TryReserve(int size)
+    {
+        while (true)
+        {
+            long current = Interlocked.Read(ref used);
+            if (size > capacity - current) return false;
+            if (Interlocked.CompareExchange(ref used, current + size, current) == current) return true;
+        }
     }
 
     internal void Return(byte[] buffer)
     {
-        Interlocked.Add(ref used, -buffer.Length);
         ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        Interlocked.Add(ref used, -buffer.Length);
     }
 }
 
 internal sealed class OcsCapacityException : Exception;
 
 /// <summary>Owns compressed part bytes. Pages stay private until the complete message is validated.</summary>
-internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget, int pageBytes = 16 * 1024) : IDisposable
+internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget, bool generated = false) : IDisposable
 {
+    private const int PageBytes = 16 * 1024;
+    private const int FirstGeneratedPage = 256;
     private readonly List<ReadOnlyMemory<byte>> blocks = [];
     private int written;
+    private int lastPageStart;
     private int references = 1;
 
-    private readonly int pageSize = pageBytes;
     internal string Id => id;
     internal int Length => length;
     internal int ReservedBytes { get; private set; }
@@ -58,11 +74,15 @@ internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget, int p
 
     private Memory<byte> NextPage()
     {
+        // Start with two small pages, then double page sizes to 16 KiB.
+        // This keeps the prefix aligned with fixed-size pages after 16 KiB.
+        int pageSize = generated ? Math.Clamp(written, FirstGeneratedPage, PageBytes) : PageBytes;
         int size = Math.Min(pageSize, length - written);
         var buffer = budget.Rent(size);
         ReservedBytes += buffer.Length;
         var page = buffer.AsMemory(0, size);
         blocks.Add(page);
+        lastPageStart = written;
         return page;
     }
 
@@ -71,8 +91,9 @@ internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget, int p
         if (bytes.Length > length - written) throw new InvalidDataException("Invalid OCS blob size.");
         while (!bytes.IsEmpty)
         {
-            int offset = written % pageSize;
-            var destination = offset == 0 ? NextPage().Span : MemoryMarshal.AsMemory(blocks[^1]).Span[offset..];
+            int offset = written - lastPageStart;
+            var destination = blocks.Count == 0 || offset == blocks[^1].Length
+                ? NextPage().Span : MemoryMarshal.AsMemory(blocks[^1]).Span[offset..];
             int count = Math.Min(bytes.Length, destination.Length);
             bytes[..count].CopyTo(destination);
             written += count;
@@ -85,8 +106,7 @@ internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget, int p
         if (id.Length != 0 || written == 0) throw new InvalidOperationException();
         id = reference;
         length = written;
-        int last = written % pageSize;
-        if (last != 0) blocks[^1] = blocks[^1][..last];
+        blocks[^1] = blocks[^1][..(written - lastPageStart)];
     }
 
     internal OcsBlob Retain()
@@ -95,11 +115,49 @@ internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget, int p
         return this;
     }
 
-    internal bool SameBytes(OcsBlob other) =>
-        length == other.Length && blocks.Count == other.blocks.Count &&
-        blocks.Zip(other.blocks).All(pair => pair.First.Span.SequenceEqual(pair.Second.Span));
+    internal bool SameBytes(OcsBlob other)
+    {
+        if (length != other.Length) return false;
+        int index = 0, offset = 0;
+        foreach (var block in blocks)
+        {
+            var source = block.Span;
+            while (!source.IsEmpty)
+            {
+                var target = other.blocks[index].Span[offset..];
+                int count = Math.Min(source.Length, target.Length);
+                if (!source[..count].SequenceEqual(target[..count])) return false;
+                source = source[count..];
+                offset += count;
+                if (offset == other.blocks[index].Length)
+                {
+                    index++;
+                    offset = 0;
+                }
+            }
+        }
+        return true;
+    }
 
     internal Stream OpenRead() => new Reader(this);
+
+    private ReadOnlySpan<byte> PageAt(int position)
+    {
+        int index = 0;
+        if (generated)
+        {
+            if (position < FirstGeneratedPage) return blocks[0].Span[position..];
+            position -= FirstGeneratedPage;
+            index++;
+            for (int size = FirstGeneratedPage; size < PageBytes; size *= 2)
+            {
+                if (position < size) return blocks[index].Span[position..];
+                position -= size;
+                index++;
+            }
+        }
+        return blocks[index + position / PageBytes].Span[(position % PageBytes)..];
+    }
 
     private sealed class Reader(OcsBlob blob) : Stream
     {
@@ -118,7 +176,7 @@ internal sealed class OcsBlob(string id, int length, OcsBlobBudget budget, int p
         public override int Read(Span<byte> buffer)
         {
             if (position == Length) return 0;
-            var source = blob.blocks[position / blob.pageSize].Span[(position % blob.pageSize)..];
+            var source = blob.PageAt(position);
             int count = Math.Min(source.Length, buffer.Length);
             source[..count].CopyTo(buffer);
             position += count;

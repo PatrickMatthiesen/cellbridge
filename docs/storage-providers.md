@@ -87,6 +87,38 @@ The host must authorize document creation and provide the authenticated actor.
 GUID-first creation/import overloads preserve a host's stable resource identity.
 Unknown resource IDs never fall back to a path or create a document.
 
+### Pending Office edits
+
+The in-memory repository holds OCS rooms until they are closed or the
+repository is disposed. PostgreSQL and SQL Server keep rooms across restarts.
+Room cache eviction has no effect on stored edits. A pending room has no
+expiry. The repository refuses competing file changes, restores, renames and
+deletion until a writer publishes the edits or the owner
+[discards the abandoned room](package-integration.md#recover-abandoned-edits).
+An owner with write access can discard only after all participant tickets,
+editor leases, schema leases, exclusive locks and host locks have expired
+or been released. Discard removes the selected room and its records in one
+operation. The published file, content version and history stay intact.
+
+Implement `ICollaborationRepository.ReadPendingCollaborationAsync` using one
+consistent view of the pending room and its participant headers. Return the
+latest participant expiry in UTC, including readers. A null expiry means the
+room has no participants. Reject malformed membership data. The built-in
+providers select the existing `PendingCollaborationRead.MemberPrefix` records
+and apply `PendingCollaborationRead.LatestExpiry` to each header, starting
+with null. They read no file or upload pages. Document schema version 2
+already stores these headers.
+
+Under the same document guard used for publication, compare the expected
+resource ID and head state version and call `CollaborationChange.Matches`
+against the current head and room before applying a change. These checks
+bind a discard to the selected lifecycle, content version, room epoch and
+room version. Joins, renewals and edits advance the room cursor. Changes
+to editors, locks and stored grants invalidate the head selection. A failed
+comparison must leave the entire room intact.
+
+### SQL Server setup
+
 For SQL Server, initialize separately:
 
 ```csharp

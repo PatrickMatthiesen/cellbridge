@@ -90,13 +90,18 @@ before the file revision advances. Save, download the workbook and verify
 the same cells after reopening in a new Excel process.
 
 Use a windowed PowerPoint session with AutoSave and a native `.pptx`
-containing slide creation IDs. Check that the session negotiates
+containing slide creation IDs. Join a second writer. A
+`CellBridgeDocumentSession` in `EagerWriter` mode can act as the peer.
+Check that the session negotiates
 `ppt.wire-ooxml.2.0` or `ppt.wire-ooxml.1.0`. Add a slide, edit a title,
 then check the downloaded presentation and reopen it in a new process.
 If Office tries to rejoin a closed session, check that it returns to the
 host and that a subsequent save advances the stored file version.
 
-For Word, use a single-section `.docx` with plain text and direct formatting.
+For Word, use two writers on a single-section `.docx` with plain text and direct formatting.
+With the default options, check for MS-FSSHTTP, RTC and no Word OCS requests.
+Verify that a saved edit survives a download and a fresh Word process.
+Repeat with `EnableWordCollaboration = true` on all replicas.
 Check that the session negotiates `ocsb2`, changes reach the peer, and a
 download after checkpoint retains both writers' edits. With a text edit still
 pending, insert a table. Check that Word learns the saved text revision before

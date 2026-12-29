@@ -11,13 +11,40 @@ using Microsoft.Extensions.Logging;
 
 namespace CellBridge.AspNetCore;
 
-internal sealed record OcsReply(int Status, object? Control = null, string? Session = null, string? Participant = null)
+internal sealed record OcsReply(int Status, object? Control = null, string? Session = null, string? Participant = null) : IAsyncDisposable
 {
     internal IReadOnlyList<OcsBlobSource> Blobs { get; init; } = [];
     internal OcsReadLease? Lease { get; init; }
     internal string? FailureReason { get; init; }
     internal string? SessionToken { get; init; }
     internal bool ParticipantLeft { get; init; }
+    internal OcsResponseControl? EncodedControl { get; private set; }
+    internal long ContentLength { get; private set; }
+
+    public ValueTask DisposeAsync()
+    {
+        EncodedControl?.Dispose();
+        return Lease?.DisposeAsync() ?? ValueTask.CompletedTask;
+    }
+
+    internal OcsResponseControl PrepareResponse(OcsFrameLimits limits)
+    {
+        if (EncodedControl is not null) return EncodedControl;
+        int maxControlBytes = Math.Clamp(limits.MaxMessageBytes - 2 * OcsFrameHeader.Length, 0, 4 * 1024 * 1024);
+        OcsResponseControl? control = null;
+        try
+        {
+            control = OcsResponseControl.Serialize(Control!, maxControlBytes);
+            ContentLength = OcsPipeCodec.MeasureResponse(control.Length, Blobs, limits);
+            EncodedControl = control;
+            return control;
+        }
+        catch (InvalidDataException)
+        {
+            control?.Dispose();
+            throw new OcsCapacityException();
+        }
+    }
 }
 
 internal sealed class OcsEndpoint(OcsAccess access, CellBridgeOptions options, IOcsRoomStore rooms, OcsBlobBudget budget,
@@ -90,17 +117,16 @@ internal sealed class OcsEndpoint(OcsAccess access, CellBridgeOptions options, I
             using var upload = operation is "PUT_BLOBS" or "UPDATE" ? new OcsUpload(budget) : null;
             using var control = await OcsPipeCodec.ReadAsync(request.BodyReader,
                 upload is null ? RejectBlob : upload.ReceiveAsync, limits, 64 * 1024, ct);
-            var reply = await rooms.ExecuteAsync(new(operation, ticket, client, session, participant, proofTicket,
-                control, upload), ct);
-            await using var source = reply.Lease;
+            await using var reply = await rooms.ExecuteAsync(new(operation, ticket, client, session, participant, proofTicket,
+                control, upload), limits, ct);
+            var bytes = reply.Status == 200 ? reply.PrepareResponse(limits) : null;
             logger.LogDebug("Office collaboration {Operation} for {ResourceId} received {FieldCount} control fields and returned {Status} with {BlobCount} blobs.",
                 operation, ticket.ResourceId, control.RootElement.GetPropertyCount(), reply.Status, reply.Blobs.Count);
             response.StatusCode = reply.Status;
             if (reply.FailureReason is { } reason) response.Headers["MOCSI-BadRequestFailureReason"] = reason;
-            if (reply.Status != 200) return;
+            if (bytes is null) return;
             sending = true;
-            using var bytes = OcsResponseControl.Serialize(reply.Control!, 4 * 1024 * 1024);
-            response.ContentLength = OcsPipeCodec.MeasureResponse(bytes.Length, reply.Blobs, OcsFrameLimits.Default);
+            response.ContentLength = reply.ContentLength;
             response.ContentType = MediaType;
             if (reply.SessionToken is { } rotated) response.Headers["MOCSI-SessionToken"] = rotated;
             if (reply.Session is { } id && reply.Participant is { } member)
@@ -114,7 +140,7 @@ internal sealed class OcsEndpoint(OcsAccess access, CellBridgeOptions options, I
                 response.Headers["RenewAccessTokenSoon"] = "True";
                 response.Headers["MinimumAccessTokenExpiryInSeconds"] = "60";
             }
-            await OcsPipeCodec.WriteAsync(response.BodyWriter, bytes, reply.Blobs, OcsFrameLimits.Default, ct);
+            await OcsPipeCodec.WriteAsync(response.BodyWriter, bytes, reply.Blobs, limits, ct);
         }
         catch (BadHttpRequestException error) { Fail(error.StatusCode); }
         catch (Exception error) when (error is JsonException or InvalidDataException or FormatException or System.Xml.XmlException)
@@ -179,7 +205,7 @@ internal static class OcsRegistration
         services.AddSingleton<OcsAccess>();
         services.AddSingleton<IOfficeCollaborationPropertiesProvider>(sp => sp.GetRequiredService<OcsAccess>());
         services.AddSingleton<OcsEndpoint>();
-        services.AddSingleton<OcsBlobBudget>();
+        services.AddSingleton(sp => new OcsBlobBudget(sp.GetRequiredService<OcsRoomRegistry>()));
         services.AddSingleton<OcsPackage>();
         services.AddSingleton<OcsCheckpoint>();
         services.AddSingleton<OcsUpdates>();

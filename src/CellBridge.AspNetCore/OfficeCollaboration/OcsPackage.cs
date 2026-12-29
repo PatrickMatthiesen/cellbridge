@@ -35,15 +35,30 @@ internal sealed class OcsReadLease : IAsyncDisposable
 }
 
 /// <summary>Serves the original ZIP payload of each part, excluding its local header and descriptor.</summary>
-internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget) : IDisposable
+internal sealed class OcsPackage : IDisposable
 {
-    private OcsPresentationCatalog Presentations { get; } = new(provider, budget);
-    private OcsWordCatalog Documents { get; } = new(provider, budget);
+    private readonly StorageProvider provider;
+    private readonly OcsBlobBudget budget;
+    private readonly OcsPresentationCatalog presentations;
+    private readonly OcsWordCatalog documents;
+
+    public OcsPackage(StorageProvider provider, OcsBlobBudget budget)
+        : this(provider, budget, new(capacity: 32 * 1024 * 1024)) { }
+
+    internal OcsPackage(StorageProvider provider, OcsBlobBudget budget, OcsBlobBudget discovery)
+    {
+        this.provider = provider;
+        this.budget = budget;
+        // Both catalogs release scratch pages before generating a manifest. Allow
+        // for pool rounding on a 16 MiB selection without using room or upload pages.
+        presentations = new(provider, discovery);
+        documents = new(provider, discovery, budget);
+    }
 
     internal ValueTask<bool> CanOpenAsync(DocumentHead head, CancellationToken ct)
     {
-        if (head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase)) return Documents.CanOpenAsync(head, ct);
-        if (head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase)) return Presentations.CanOpenAsync(head, ct);
+        if (head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase)) return documents.CanOpenAsync(head, ct);
+        if (head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase)) return presentations.CanOpenAsync(head, ct);
         // A new package gets collaboration IDs only if its directory fits the
         // wire limits. Older packages need a metadata check before discovery.
         return head.Package.ZipCollaborationIdsSha256 is not null ? ValueTask.FromResult(true) :
@@ -62,8 +77,8 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
 
     public void Dispose()
     {
-        Presentations.Dispose();
-        Documents.Dispose();
+        presentations.Dispose();
+        documents.Dispose();
     }
 
     internal async ValueTask<OcsManifest> ReadManifestAsync(DocumentHead head, CancellationToken ct)
@@ -74,7 +89,7 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
             throw new OcsUnsupportedException();
 
         if (head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase))
-            return await Documents.OpenAsync(head.ResourceId, chunks, zip, ct);
+            return await documents.OpenAsync(head.ResourceId, chunks, zip, ct);
 
         bool slides = head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase);
         string prefix = slides ? "" : "main/";
@@ -104,7 +119,7 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
         OcsPresentation? presentation = null;
         if (slides)
         {
-            var aliases = await Presentations.GetAsync(head, chunks, zip, ct);
+            var aliases = await presentations.GetAsync(head, chunks, zip, ct);
             presentation = await OcsPresentation.CreateAsync(chunks, zip, entries, aliases, budget, ct);
         }
         return new(entries, presentation);

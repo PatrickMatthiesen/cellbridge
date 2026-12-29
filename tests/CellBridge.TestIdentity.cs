@@ -29,11 +29,11 @@ internal static class TestActor
 
 internal static class TestStorage
 {
-    public static StorageProvider Memory(StorageLimits? limits = null)
+    public static StorageProvider Memory(StorageLimits? limits = null, TimeProvider? clock = null)
     {
         limits ??= new();
         var content = new CellBridge.Storage.InMemory.InMemoryContentStore(limits.MaxObjectBytes);
-        return new(new CellBridge.Storage.InMemory.InMemoryDocumentRepository(content, limits), content, limits);
+        return new(new CellBridge.Storage.InMemory.InMemoryDocumentRepository(content, limits, clock), content, limits);
     }
 
     public static DocumentActorAdmission Admit(DocumentHead head, CellBridgeActor? actor = null) => new((actor ?? TestActor.Value).Identity,

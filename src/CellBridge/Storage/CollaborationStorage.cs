@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace CellBridge.Storage.Abstractions;
 
 /// <summary>Identifies a specific state of a collaboration room. A new room starts with a new epoch.</summary>
@@ -8,6 +10,33 @@ public sealed record CollaborationState(CollaborationCursor Cursor, long Lifecyc
     DateTime? ExpiresUtc)
 {
     public bool Pending => !ExpiresUtc.HasValue;
+}
+
+/// <summary>Pending room metadata and the latest participant deadline from the same snapshot.</summary>
+public sealed record PendingCollaborationRead(CollaborationState State, DateTime? LastParticipantExpiresUtc)
+{
+    /// <summary>Prefix of the room records whose headers contain participant leases.</summary>
+    public const string MemberPrefix = "m:";
+    private sealed record ParticipantLease(DateTimeOffset Expires);
+
+    /// <summary>Include one membership header in the maximum UTC deadline. Start with null.
+    /// Throws StorageCorruptionException if the participant has no valid expiry.</summary>
+    public static DateTime LatestExpiry(DateTime? latest, ReadOnlySpan<byte> header)
+    {
+        try
+        {
+            if (JsonSerializer.Deserialize<ParticipantLease>(header) is { } member && member.Expires != default)
+            {
+                var expires = member.Expires.UtcDateTime;
+                return latest is { } prior && prior > expires ? prior : expires;
+            }
+        }
+        catch (JsonException error)
+        {
+            throw new StorageCorruptionException("Invalid collaboration participant header.", error);
+        }
+        throw new StorageCorruptionException("Missing collaboration participant expiry.");
+    }
 }
 
 /// <summary>One replaceable item. The header describes its optional binary pages.</summary>
@@ -21,7 +50,7 @@ public sealed record CollaborationRead(CollaborationState? State, bool IsSnapsho
     public static CollaborationRead Empty { get; } = new(null, true, [], []);
 }
 
-/// <summary>Apply a room change only at the given cursor. A null next state closes an empty room.</summary>
+/// <summary>Apply a room change only at the given cursor. A null next state closes the room.</summary>
 public sealed record CollaborationChange(CollaborationCursor? Expected, CollaborationState? Next,
     IReadOnlyList<CollaborationRecord> Records, IReadOnlyList<string> Removed)
 {
@@ -32,6 +61,10 @@ public sealed record CollaborationChange(CollaborationCursor? Expected, Collabor
     // change. In that case the existing package is already the checkpoint.
     internal bool RestoresPublishedContent { get; init; }
 
+    // Only the document service issues this after checking all leases at Expected.
+    // The head version fences editor and lock changes. The cursor fences joins, renewals and edits.
+    internal DocumentActorAdmission? DiscardBy { get; init; }
+
     /// <summary>Validate the room against the head under the document guard before writing anything.</summary>
     public bool Matches(CollaborationState? current, DocumentHead head, uint nextContentVersion)
     {
@@ -39,6 +72,10 @@ public sealed record CollaborationChange(CollaborationCursor? Expected, Collabor
             current is not null && (current.LifecycleGeneration != head.LifecycleGeneration ||
                                     current.ContentVersion != head.ContentVersion))
             return false;
+        if (DiscardBy is { } owner)
+            return current is { Pending: true } && Next is null && Records.Count == 0 && Removed.Count == 0 &&
+                nextContentVersion == head.ContentVersion && owner.Actor.Subject == head.Security.Owner &&
+                DocumentControlReducer.Access(head, owner).HasFlag(DocumentAccess.Write);
         // A final writer may close the room in the same commit that publishes
         // its edits. A membership change alone must never discard pending edits.
         if (current is { Pending: true } && Next is not { Pending: true } &&
@@ -78,6 +115,11 @@ public sealed record CollaborationChange(CollaborationCursor? Expected, Collabor
 /// A repository that does not implement this contract cannot host Office collaboration rooms.</remarks>
 public interface ICollaborationRepository
 {
+    /// <summary>Read the pending room and maximum participant expiry together, without loading edit or upload pages.
+    /// Return null for an absent or clean room. Include all live membership headers, even for read-only sessions.</summary>
+    ValueTask<PendingCollaborationRead?> ReadPendingCollaborationAsync(Guid resourceId,
+        CancellationToken cancellationToken = default);
+
     ValueTask<CollaborationRead> ReadCollaborationAsync(Guid resourceId, CollaborationCursor? after,
         CancellationToken cancellationToken = default);
 

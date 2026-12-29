@@ -19,7 +19,7 @@ SharePoint Online tenant or Office Online Server.
 | FSSHTTP request/response version | Versions the outer request collection. | `RequestVersion` and `ResponseVersion` are distinct from both SOAP's version and the HTTP discovery value. |
 | FSSHTTPB | Synchronizes file graphs, application metadata and editor information. | CellBridge accepts request versions 12, 13 and 14 with minimum 11, using its implemented common subset. The HTTP processor writes the `SharePoint13_11` response profile. |
 | RTC | Transfers transient typing, presence and notifications. | The observed service uses SignalR over a WebSocket. CellBridge's relay is enabled by default and implements a bounded observed subset. Multiple hosts require explicit Redis coordination. RTC does not publish file revisions. |
-| OCS | Maintains an active collaboration session and checkpoints edits to the host. | The endpoint is enabled by default and supports Excel `revStream`, PowerPoint `ppt.wire-ooxml` and Word `ocsb2` for eligible packages. It stores pending edits in the document repository. |
+| OCS | Maintains an active collaboration session and checkpoints edits to the host. | Eligible Excel `revStream` and PowerPoint `ppt.wire-ooxml` sessions are enabled by default. Word `ocsb2` requires an explicit opt-in. The document repository stores pending edits. |
 | WOPI | Connects an Office client/service to a host's file, identity and lock operations. | CellBridge supplies execution and shared-authority integration APIs, rather than WOPI HTTP endpoints. |
 
 Examined personal OneDrive exchanges used SOAP 1.1, binary requests with
@@ -70,7 +70,7 @@ update establishing its semantics.
 
 ### Office collaboration
 
-On an OCS-enabled host, `PropertyGet` at `/_vti_bin/cellstorage.svc` supplies
+When OCS is enabled for the document format, `PropertyGet` at `/_vti_bin/cellstorage.svc` supplies
 `OfficeCollaborationServiceEndpointUrl`, `WopiSrc`, `WopiAccessToken` and
 `DocumentAccessTokenTtl` for eligible Excel, PowerPoint and Word documents. The
 TTL is an absolute UTC Unix timestamp in milliseconds. The source is
@@ -155,9 +155,12 @@ optimization. The server never executes client-supplied regular expressions.
 Excel negotiates `revStream`. The `main/` keys refer to workbook ZIP
 members. The `alt/` keys hold the live revision stream. CellBridge checks
 the uploaded bytes and ZIP attributes without interpreting worksheet
-operations. For each changed `revStreamN.xml`, it reads the revision number
-on each top-level `xrr` element. It rejects a stream if it cannot identify
-the revisions. The highest revision in the streams or in the index's
+operations. For each changed `revStreamN.xml`, a single decompression pass
+checks the expanded length and CRC-32 and reads `rev` on direct `xrr`
+children in the 2014 revision namespace. Unrecognized children and their
+descendants do not contribute revision numbers. A stream still needs at
+least one recognized revision and valid revision numbers on all recognized
+entries. The highest revision in the streams or in the index's
 `maxRev` stays pending until Excel publishes a workbook that covers it.
 
 The `revIDLastSave` value in the workbook's `revisionPtr` identifies the
@@ -189,9 +192,12 @@ deleted overrides and restores supported part types
 such as `ppt/revisionInfo.xml`. Conflicting or unknown required types
 fail the save. See Microsoft's [PowerPoint revision information](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-pptx/ca43e072-32cf-47db-99e2-f751fa624118).
 
-Word negotiates `ocsb2` for supported single-section text and direct
-formatting. The binary streams carry the text. From the first revision,
-the session's ZIP contains only `[Content_Types].xml`, `_rels/.rels` and
+By default Word uses MS-FSSHTTP and RTC. The host skips the Word catalog
+and binary conversion. With both `EnableOfficeCollaboration` and
+`EnableWordCollaboration` enabled, Word can negotiate `ocsb2` for supported
+single-section text and direct formatting. The binary streams carry the text.
+From the first revision, the session's ZIP contains only
+`[Content_Types].xml`, `_rels/.rels` and
 an empty `word/document.xml`. The host rejects updates that delete a
 `pkg/` entry, including deletions sent together with text edits.
 
@@ -200,6 +206,11 @@ checkpoint it updates `word/document.xml` in the original DOCX and
 preserves the other parts. It retains the session's dictionary and blob
 bytes so another host can serve the same revision. Other Word documents
 use MS-FSSHTTP.
+
+Word can include a [language auto-detection table](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/9bf2a120-1c29-49fe-b54c-f9be4398d87c)
+in `1Table`. The reader checks the range positions and detection states.
+These entries describe Word's language checks and do not change the
+language formatting of text runs.
 See [desktop evidence](interoperability.md#office-collaboration).
 
 The Word reader accepts the native `ocsb2` layout. Some fields differ
@@ -257,9 +268,10 @@ a valid participant. See [host request limits](package-integration.md).
 Coauthor exit retries retain up to 128 recent exit receipts for the current
 MS-FSSHTTP shared session. A new shared session resets the receipts.
 
-RTC and OCS have separate switches and are enabled by default with the
-built-in repositories and stored grants. Use `EnableOfficeRealTime = false`
-for RTC or `EnableOfficeCollaboration = false` for OCS.
+RTC and OCS have separate switches. With the built-in repositories and stored
+grants, RTC is enabled by default. So is OCS for Excel and PowerPoint. Use
+`EnableOfficeRealTime = false` to disable RTC or `EnableOfficeCollaboration = false`
+to disable OCS for all formats, including an opted-in Word host.
 
 Excel's RTC channel 4 accepts a receive-latency report. With OCS enabled,
 it also accepts an `OnBehalfOfOcs` save report from a writer. File publication

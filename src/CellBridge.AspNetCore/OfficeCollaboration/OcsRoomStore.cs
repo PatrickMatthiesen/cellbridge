@@ -11,13 +11,13 @@ internal sealed record OcsCommand(string Operation, OcsTicket Ticket, string Cli
 
 internal interface IOcsRoomStore
 {
-    ValueTask<OcsReply> ExecuteAsync(OcsCommand command, CancellationToken ct);
+    ValueTask<OcsReply> ExecuteAsync(OcsCommand command, OcsFrameLimits limits, CancellationToken ct);
 }
 
 internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, ICollaborationRepository repository,
     OcsPackage package, OcsUpdates updates, OcsBlobBudget budget, TimeProvider time) : IOcsRoomStore
 {
-    public async ValueTask<OcsReply> ExecuteAsync(OcsCommand command, CancellationToken ct)
+    public async ValueTask<OcsReply> ExecuteAsync(OcsCommand command, OcsFrameLimits limits, CancellationToken ct)
     {
         var (operation, ticket, client, session, participant, _, control, _) = command;
         var json = control.RootElement;
@@ -123,7 +123,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                             manifest = null;
                             room.InstallManifest(selected);
                         }
-                        reply = await ExecuteMemberAsync(room, authorized, command, ct);
+                        reply = await ExecuteMemberAsync(room, authorized, command, limits, ct);
                     }
 
                     if (reply.Status != 200 && !reply.ParticipantLeft)
@@ -141,6 +141,9 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     }
                     if (room.Modified)
                     {
+                        // A rejected join or ticket renewal must not leave the caller
+                        // registered with a session proof it never received.
+                        if (reply.Status == 200) reply.PrepareResponse(limits);
                         var change = room.PrepareChange();
                         if (!await repository.TryApplyCollaborationAsync(ticket.ResourceId, head.StateVersion, change, ct))
                         {
@@ -158,7 +161,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     if (!keep)
                     {
                         room.Clear();
-                        if (reply?.Lease is { } pending) await pending.DisposeAsync();
+                        if (reply is not null) await reply.DisposeAsync();
                     }
                 }
             }
@@ -167,7 +170,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
     }
 
     private async ValueTask<OcsReply> ExecuteMemberAsync(OcsRoom room, OfficeRealTimeAdmission authorized,
-        OcsCommand command, CancellationToken ct)
+        OcsCommand command, OcsFrameLimits limits, CancellationToken ct)
     {
         var (operation, ticket, client, session, participant, proof, control, upload) = command;
         var json = control.RootElement;
@@ -182,7 +185,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     OcsControl.Boolean(field.Value);
                 else if (!OcsControl.IsMetadata(field.Name)) return new(400);
             }
-            return await updates.LeaveAsync(room, authorized, ticket, participant, client, ct);
+            return await updates.LeaveAsync(room, authorized, ticket, participant, client, limits, ct);
         }
 
         var rotated = proof == ticket.Id ? null : access.IssueSession(ticket, client, session, participant);
@@ -192,8 +195,8 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
         {
             "PUT_BLOBS" => upload!.Matches(json) ? room.Stage(participant, upload, time.GetUtcNow()) : new OcsReply(400),
             "GET_BLOBS" => await GetBlobsAsync(room, head, json, ct),
-            "GET_REVISION" => await GetRevisionAsync(room, authorized, command, ct),
-            "UPDATE" => await updates.ExecuteAsync(room, authorized, ticket, participant, client, control, upload!, ct),
+            "GET_REVISION" => await GetRevisionAsync(room, authorized, command, limits, ct),
+            "UPDATE" => await updates.ExecuteAsync(room, authorized, ticket, participant, client, control, upload!, limits, ct),
             _ => new OcsReply(501),
         };
         if (rotated is null || reply.Status != 200) return reply;
@@ -269,7 +272,6 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
     {
         var (requested, formats, readOnly) = offer;
         var head = admission.Control.Head;
-        if (!CellBridgeDocumentService.SupportsOfficeCollaboration(head)) return new(501);
         bool active = !room.IsEmpty && room.Matches(head);
         if (existing && (!active || requested is not null && requested != room.Id)) return new(410);
         var format = active ? room.Format :
@@ -294,7 +296,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
     }
 
     private async ValueTask<OcsReply> GetRevisionAsync(OcsRoom room, OfficeRealTimeAdmission admission,
-        OcsCommand command, CancellationToken ct)
+        OcsCommand command, OcsFrameLimits limits, CancellationToken ct)
     {
         var json = command.Control.RootElement;
         ulong? requiredSerial = null;
@@ -374,20 +376,23 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
         if (room.Word is not null && room.Pending && room.CanWrite(command.Participant) &&
             (flush || room.WordSaveDue(time.GetUtcNow(), idle: true) && OcsCheckpoint.IsWriter(admission, command.Client)))
         {
-            var saved = await updates.SaveWordAsync(room, admission, command.Ticket, command.Client, serial, ct);
-            if (saved is null) return new(409);
-            serial = saved.Value;
+            return await updates.SaveWordAsync(room, admission, command.Ticket, command.Client, serial, ReadRevisionAsync, limits, ct);
         }
         // A workbook needs the native main/ changes to publish a checkpoint.
         if (flush && room.Pending) return new(409);
-        var items = room.Select(from?.SequenceNumber, out var overlay);
-        return await package.ReadAsync(room, admission.Control.Head, items, options, new
+        return await ReadRevisionAsync(serial);
+
+        ValueTask<OcsReply> ReadRevisionAsync(ulong knowledge)
         {
-            RevisionContent = new { Items = items },
-            NewRevisionId = room.Revision,
-            RevisionContentFormat = overlay ? 1 : 2,
-            RevisionFormat = room.Format,
-            LastKnownHostState = room.HostState(serial),
-        }, ct);
+            var items = room.Select(from?.SequenceNumber, out var overlay);
+            return package.ReadAsync(room, admission.Control.Head, items, options, new
+            {
+                RevisionContent = new { Items = items },
+                NewRevisionId = room.Revision,
+                RevisionContentFormat = overlay ? 1 : 2,
+                RevisionFormat = room.Format,
+                LastKnownHostState = room.HostState(knowledge),
+            }, ct);
+        }
     }
 }

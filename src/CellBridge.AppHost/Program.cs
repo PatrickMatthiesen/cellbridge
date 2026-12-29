@@ -88,6 +88,8 @@ if (builder.Configuration["Parameters:MaxCaptureBytes"] is { Length: > 0 } captu
 webdemo.WithEnvironment("Protocol__EnableOfficeRealTime", builder.Configuration["Parameters:EnableOfficeRealTime"] ?? "true");
 webdemo.WithEnvironment("Protocol__EnableOfficeCollaboration",
     builder.Configuration["Parameters:EnableOfficeCollaboration"] ?? "true");
+webdemo.WithEnvironment("Protocol__EnableWordCollaboration",
+    builder.Configuration["Parameters:EnableWordCollaboration"] ?? "false");
 webdemo.WithEnvironment("Protocol__EnableOneNoteDiscovery", builder.Configuration["Parameters:EnableOneNoteDiscovery"] ?? "false");
 webdemo.WithEnvironment("Protocol__ConcealUnauthorizedDownloads", builder.Configuration["Parameters:ConcealUnauthorizedDownloads"] ?? "true");
 if (builder.Configuration["Parameters:DocumentLibraryId"] is { Length: > 0 } libraryId)

@@ -401,6 +401,7 @@ public sealed partial class OcsEndpointTests
                     <sheetInsert sh="{secondSheetUid}" name="Inputs" after="1"/>
                     <c r="B2"><c s="1"><f>Inputs!A2*2</f><v>42</v></c></c>
                   </xrr>
+                  <ext:metadata xmlns:ext="urn:extension"><xrr rev="999"/></ext:metadata>
                   <xrr rev="2" uid="{SecondEditId}" sh="{secondSheetUid}" genVer="47" genBld="16.0.0.0" author="Example" time="{EditTime}">
                     <rowInsert ref="2:2"/><c r="A2"><c><v>21</v></c></c>
                   </xrr>

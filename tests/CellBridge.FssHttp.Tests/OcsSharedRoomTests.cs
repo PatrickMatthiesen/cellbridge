@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using System.Xml.Linq;
+using CellBridge.AspNetCore;
 using CellBridge.Client;
 using CellBridge.Client.Excel;
 using CellBridge.Storage.Abstractions;
@@ -26,6 +27,9 @@ public sealed partial class OcsEndpointTests
     {
         internal int Attempts { get; private set; }
 
+        public ValueTask<PendingCollaborationRead?> ReadPendingCollaborationAsync(Guid resourceId, CancellationToken ct) =>
+            ValueTask.FromResult<PendingCollaborationRead?>(null);
+
         public ValueTask<CollaborationRead> ReadCollaborationAsync(Guid resourceId, CollaborationCursor? after,
             CancellationToken cancellationToken) => ValueTask.FromResult(CollaborationRead.Empty);
 
@@ -38,6 +42,81 @@ public sealed partial class OcsEndpointTests
 
         public ValueTask<int> ExpireCollaborationAsync(DateTime utcNow, int limit,
             CancellationToken cancellationToken) => ValueTask.FromResult(0);
+    }
+
+    [Fact]
+    public async Task Owner_can_discard_a_crashed_Excel_room_after_its_renewed_ticket_expires()
+    {
+        var clock = new TicketClock();
+        await using var first = await Fixture.StartAsync(clock: clock);
+        await using var peer = await Fixture.StartAsync(clock: clock, shared: first);
+        using var owner = first.Client("writer");
+        using var ocs = first.Client();
+        using var remote = peer.Client();
+        var documents = peer.Services.GetRequiredService<CellBridgeDocumentService>();
+        var ticket = await first.GetTicketAsync(owner);
+        Guid resource;
+        Session session;
+        Ticket replacement;
+        await using (var excel = await OpenExcelWriterAsync(owner))
+        {
+            Assert.True(Guid.TryParse(excel.ResourceId, out resource));
+            session = await JoinAsync(ocs, ticket, excel.ClientId.ToString("B"));
+            var (initial, _) = await GetRevisionAsync(ocs, ticket, session);
+            await AcceptPendingCellEditAsync(ocs, ticket, session, initial.GetProperty("NewRevisionId"));
+            var active = await documents.GetPendingCollaborationAsync(resource, TestActor.Value);
+            Assert.NotNull(active);
+            Assert.Equal(ticket.Expires.UtcDateTime, active.LastParticipantExpiresUtc);
+            Assert.False(active.CanDiscard);
+            Assert.False(await documents.TryDiscardPendingCollaborationAsync(active, TestActor.Value));
+            clock.Now += TimeSpan.FromMinutes(1);
+            replacement = await first.GetTicketAsync(owner);
+            using var renew = RevisionRequest(replacement, session);
+            using var renewed = await remote.SendAsync(renew);
+            Assert.Equal(HttpStatusCode.OK, renewed.StatusCode);
+            Assert.NotEmpty(ReadResponseHeader(renewed, SessionTokenHeader));
+            // Close the native writer without an OCS leave or a main/* checkpoint.
+        }
+
+        clock.Now = ticket.Expires;
+        var waiting = await documents.GetPendingCollaborationAsync(resource, TestActor.Value);
+        Assert.NotNull(waiting);
+        Assert.Equal(replacement.Expires.UtcDateTime, waiting.LastParticipantExpiresUtc);
+        Assert.False(waiting.CanDiscard);
+        Assert.False(await documents.TryDiscardPendingCollaborationAsync(waiting, TestActor.Value));
+        clock.Now = replacement.Expires;
+        await using var maintenance = await Fixture.StartAsync(enabled: false, shared: peer, clock: clock);
+        var recovery = maintenance.Services.GetRequiredService<CellBridgeDocumentService>();
+        var behind = new TicketClock { Now = replacement.Expires.AddSeconds(-1) };
+        var lagging = new CellBridgeDocumentService(recovery.Provider, authorizationTimeProvider: behind);
+        Assert.False((await lagging.GetPendingCollaborationAsync(resource, TestActor.Value))!.CanDiscard);
+        await using (var activeEditor = await OpenExcelWriterAsync(owner))
+        {
+            var held = await recovery.GetPendingCollaborationAsync(resource, TestActor.Value);
+            Assert.NotNull(held);
+            Assert.False(held.CanDiscard);
+            Assert.False(await recovery.TryDiscardPendingCollaborationAsync(held, TestActor.Value));
+        }
+        var abandoned = await recovery.GetPendingCollaborationAsync(resource, TestActor.Value);
+        Assert.NotNull(abandoned);
+        Assert.True(abandoned.CanDiscard);
+        var knowledge = await first.FileKnowledgeAsync();
+        Assert.True(await recovery.TryDiscardPendingCollaborationAsync(abandoned, TestActor.Value));
+        Assert.Equal(knowledge, await first.FileKnowledgeAsync());
+        Assert.Equal(first.Workbook, await owner.GetByteArrayAsync(WorkbookPath));
+
+        // Both hosts had the pending edit cached. Rejoining must select the published workbook.
+        var freshTicket = await first.GetTicketAsync(owner);
+        var fresh = await JoinAsync(ocs, freshTicket);
+        Assert.NotEqual(session.SessionId, fresh.SessionId);
+        var (snapshot, blobs) = await GetRevisionAsync(remote, freshTicket, fresh);
+        AssertWorkbookBlob(snapshot, blobs, ReadZipMember(first.Workbook, WorkbookPart));
+        Assert.Null(await recovery.GetPendingCollaborationAsync(resource, TestActor.Value));
+        await using var reopened = await OpenExcelWriterAsync(owner);
+        var before = reopened.GetSnapshot();
+        var change = EditCell(before.Package, "C2", 73);
+        Assert.Equal(CellBridgeCommitStatus.Committed, (await reopened.TryCommitAsync(before.Revision, change)).Status);
+        Assert.Equal(change, await owner.GetByteArrayAsync(WorkbookPath));
     }
 
     [Fact]

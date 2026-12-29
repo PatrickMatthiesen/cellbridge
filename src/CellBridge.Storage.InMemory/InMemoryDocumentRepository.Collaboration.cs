@@ -11,6 +11,26 @@ public sealed partial class InMemoryDocumentRepository
         ImmutableDictionary<string, CollaborationRecord> Records,
         ImmutableDictionary<long, ImmutableList<string>> Changes);
 
+    public async ValueTask<PendingCollaborationRead?> ReadPendingCollaborationAsync(Guid resourceId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryDocument(resourceId, cancellationToken, out var entry)) return null;
+        CollaborationRoom? room;
+        await entry.Guard.WaitAsync(cancellationToken);
+        try { room = entry.Collaboration; }
+        finally { entry.Guard.Release(); }
+        if (room is not { State.Pending: true }) return null;
+
+        DateTime? latest = null;
+        foreach (var record in room.Records.Values)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (record.Key.StartsWith(PendingCollaborationRead.MemberPrefix, StringComparison.Ordinal))
+                latest = PendingCollaborationRead.LatestExpiry(latest, record.Header.Span);
+        }
+        return new(room.State, latest);
+    }
+
     public async ValueTask<CollaborationRead> ReadCollaborationAsync(Guid resourceId, CollaborationCursor? after,
         CancellationToken cancellationToken = default)
     {

@@ -386,6 +386,7 @@ public sealed partial class OcsEndpointTests
             builder.Services.AddCellBridge(provider, requireDurability: false, configure: options =>
             {
                 options.PublicOrigin = Origin;
+                options.EnableWordCollaboration = documentPath.EndsWith(".docx", StringComparison.OrdinalIgnoreCase);
             });
             builder.Services.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider());
 

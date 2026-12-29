@@ -123,7 +123,7 @@ public sealed partial class CellBridgeDocumentService
             {
                 validatedDoc = await OfficePackageValidation.ValidateWholeFileAsync(staged, before.Head.Path,
                     provider.Limits.MaxDocumentBytes, cancellationToken,
-                    CollectOfficeCollaborationIds && sha256 != before.Head.Package.ContentSha256);
+                    CollectOfficeCollaborationIdsFor(before.Head.Path) && sha256 != before.Head.Package.ContentSha256);
             }
             else if (before.Head.Package.IsOneNoteOnline)
                 await OneNoteOnlinePackage.ReadAsync(staged, hostExtension, provider.Limits, cancellationToken);

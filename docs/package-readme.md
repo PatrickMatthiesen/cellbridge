@@ -380,12 +380,14 @@ and custom templates remain unchanged. See the embedding guide below for usage.
 
 Desktop Word, Excel and PowerPoint have been tested for authenticated editing,
 saving and reopening on a PostgreSQL-backed host. Native two-writer runs on
-Windows verified OCS in Excel, PowerPoint and Word for eligible files. Word OCS
-covers single-section text and direct formatting. Other Word documents use
-MS-FSSHTTP.
+Windows verified OCS in Excel, PowerPoint and Word for eligible files.
+`EnableOfficeCollaboration` enables OCS by default for Excel and PowerPoint.
+Word uses MS-FSSHTTP and RTC by default. Also set `EnableWordCollaboration = true`
+to offer `ocsb2` for single-section text and direct formatting.
 
-OCS is enabled by default through `EnableOfficeCollaboration`. PostgreSQL and
-SQL Server store pending edits across host restarts. Multiple hosts use a shared
+PostgreSQL and SQL Server store pending edits across host restarts. An owner
+with write access can discard an abandoned room once all participants,
+editors and locks have expired or left. Multiple hosts use a shared
 document database, content, Data Protection configuration and canonical HTTPS URL.
 Office RTC uses Redis coordination across hosts. Multi-host tests covered
 simulated clients and desktop Excel, Word and PowerPoint on Windows.
