@@ -1,5 +1,6 @@
 using System.Text;
 using CellBridge.Storage.Abstractions;
+using CellBridge.Storage.Shared;
 using CellBridge.Storage.SqlServer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -9,6 +10,18 @@ namespace CellBridge.SqlServer.Tests;
 
 public sealed class SqlServerDocumentModelTests
 {
+    [Fact]
+    public void CollaborationPagesWithCaseDistinctKeysCanBeTrackedTogether()
+    {
+        using var db = new SqlServerDocumentDbContext(new DbContextOptionsBuilder<SqlServerDocumentDbContext>()
+            .UseSqlServer("Server=localhost;Database=model_inspection;Integrated Security=true").Options);
+        var id = Guid.NewGuid();
+        var pages = db.Set<RepositoryCollaborationPageRow>();
+        pages.Add(new() { ResourceId = id, Key = "binary", Page = 0 });
+        pages.Add(new() { ResourceId = id, Key = "Binary", Page = 0 });
+        Assert.Equal(2, pages.Local.Count);
+    }
+
     [Fact]
     public void RepositoryKeysAndDigestsUseOrdinalCollationAndAppropriateLength()
     {

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using CellBridge.Storage.Abstractions;
 
@@ -128,7 +129,9 @@ internal static class RepositoryModel
         model.Entity<RepositoryCollaborationPageRow>(entity =>
         {
             entity.HasKey(x => new { x.ResourceId, x.Key, x.Page });
-            entity.Property(x => x.Key).HasMaxLength(80).UseCollation(postgres ? "C" : BinaryKeyCollation);
+            var key = entity.Property(x => x.Key).HasMaxLength(80).UseCollation(postgres ? "C" : BinaryKeyCollation);
+            // SQL Server's EF provider otherwise tracks string keys case-insensitively even with BIN2.
+            if (!postgres) key.Metadata.SetValueComparer(ValueComparer.CreateDefault<string>(favorStructuralComparisons: false));
             entity.Property(x => x.Data).HasMaxLength(CollaborationChange.MaxPageBytes);
             entity.HasIndex(x => new { x.ResourceId, x.Version }).HasDatabaseName("IX_repository_collaboration_pages_version");
             entity.HasOne<RepositoryCollaborationRow>().WithMany().HasForeignKey(x => x.ResourceId)

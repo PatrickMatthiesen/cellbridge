@@ -95,7 +95,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task VersionOneWithoutNormalizedStorageRejectsSetupAndHealthBeforeWrites()
+    public async Task MissingNormalizedTableRejectsSetupAndHealthBeforeWrites()
     {
         var documents = await SqlServerDocuments.CreateAsync(fixture);
         var options = documents.Options(admin: true);
@@ -106,7 +106,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         await Assert.ThrowsAsync<StorageUnavailableException>(() => new SqlServerStorageMigrator(options).MigrateAsync());
         var provider = documents.Provider();
         await Assert.ThrowsAsync<StorageUnavailableException>(() => provider.CheckHealthAsync().AsTask());
-        Assert.Single(await admin.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(admin.Database.GetMigrations(), await admin.Database.GetAppliedMigrationsAsync());
         Assert.Equal(0, await ScalarAsync<int>(documents.Admin, "SELECT COUNT(*) FROM cellbridge_documents.objects"));
     }
 
@@ -145,7 +145,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         await Assert.ThrowsAsync<StorageUnavailableException>(() => new SqlServerStorageMigrator(options).MigrateAsync());
         Assert.Equal(0, await ScalarAsync<int>(documents.Admin,
             "SELECT CAST(snapshot_isolation_state AS int) FROM sys.databases WHERE database_id = DB_ID()"));
-        Assert.Single(await admin.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(admin.Database.GetMigrations(), await admin.Database.GetAppliedMigrationsAsync());
         Assert.Equal(0, await ScalarAsync<int>(documents.Admin, "SELECT COUNT(*) FROM cellbridge_documents.objects"));
     }
 

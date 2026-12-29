@@ -56,7 +56,7 @@ public sealed class DocumentConsumerTests(ITestOutputHelper output)
         await migrator.MigrateAsync();
         await migrator.MigrateAsync();
         var normalizedGrants = string.Join('\n',
-            new[] { "heads", "coordination", "editors", "partitions", "bindings", "paths", "deliveries", "references", "mappings" }
+            new[] { "heads", "coordination", "editors", "partitions", "bindings", "paths", "deliveries", "references", "mappings", "collaboration", "collaboration_pages" }
                 .Select(table => $"GRANT SELECT,INSERT,UPDATE,DELETE ON cellbridge_documents.[repository_{table}] TO [runtime];")
                 .Concat(new[] { "elements", "graph", "binding_changes", "checkpoints", "revisions", "receipts", "deltas", "mapping_roots", "mapping_claims", "package_indexes" }
                     .Select(table => $"GRANT SELECT,INSERT ON cellbridge_documents.[repository_{table}] TO [runtime];"))) + """
