@@ -162,10 +162,13 @@ the revisions. The highest revision in the streams or in the index's
 
 The `revIDLastSave` value in the workbook's `revisionPtr` identifies the
 saved revision. If the same update includes a lower `savedRev` in
-`alt/xl/revisionEx/revIndex.xml`, CellBridge uses the lower number. A
-partial checkpoint advances only the saved prefix. A new index alone or
-a package change without a workbook pointer leaves pending edits in the
-room. CellBridge does not reconstruct worksheets from revision streams.
+`alt/xl/revisionEx/revIndex.xml`, CellBridge uses the lower number even
+when the update refers to the index already in the room. A partial save
+advances only the saved prefix. Excel can finish the save with the same
+workbook pointer by sending the remaining workbook changes and referencing
+both the workbook and the updated index. A new index or file properties
+alone leave the pending edits in the room. CellBridge does not reconstruct
+worksheets from revision streams.
 
 PowerPoint offers `ppt.wire-ooxml.2.0` and `ppt.wire-ooxml.1.0`. It
 uses bare package paths and can append a 16-byte merge hash to the ZIP

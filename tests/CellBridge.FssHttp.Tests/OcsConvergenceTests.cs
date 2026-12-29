@@ -203,6 +203,68 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
+    public async Task Repeated_index_limits_a_partial_checkpoint_across_hosts()
+    {
+        await using var fixture = await Fixture.StartAsync();
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        await using var excel = await OpenExcelWriterAsync(owner);
+        var ticket = await fixture.GetTicketAsync(owner);
+        var writer = await JoinAsync(ocs, ticket, excel.ClientId.ToString("B"));
+        var (baseline, _) = await GetRevisionAsync(ocs, ticket, writer);
+        var current = baseline.GetProperty("NewRevisionId");
+        var prefix = Guid.NewGuid();
+        var known = new HashSet<string>();
+        int clock = 0;
+
+        async Task<JsonElement> SendAsync(HttpClient client, Session session, UpdatePart[] parts)
+        {
+            await StageAsync(client, ticket, session, parts.Where(part => known.Add(part.BlobReference)).ToArray());
+            var edit = UpdateControl(current, session.ClientId, prefix, ++clock, $"change-{clock}", parts);
+            var reply = await AcceptUpdateAsync(client, ticket, session, edit);
+            current = AssertNextRevision(current, reply);
+            return SavedRevision(reply);
+        }
+
+        await SendAsync(ocs, writer, CreateRevisionParts());
+        var first = current;
+        var suffix = AppendSecondEdit();
+        await SendAsync(ocs, writer, suffix);
+        var index = CreateTwoEditRevisionIndex(saved: 1);
+        await SendAsync(ocs, writer, [index]);
+
+        await using var peer = await Fixture.StartAsync(shared: fixture);
+        using var remote = peer.Client();
+        var checkpoint = CreateTwoEditCheckpoint();
+        var workbook = checkpoint.Single(part => part.Key == "main/" + WorkbookPart);
+        var saved = await SendAsync(remote, writer, [CreateWorksheetPart(), workbook, index]);
+        Assert.True(JsonElement.DeepEquals(first, saved));
+        var partial = await owner.GetByteArrayAsync(WorkbookPath);
+        Assert.Equal(ExcelCellValue.Blank, Assert.Single(ExcelWorkbook.ReadRange(partial, 1, "C3")).Value);
+
+        // Updating the index and file properties alone still does not publish the second cell.
+        var core = CreatePart("main/docProps/core.xml",
+            """<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>""");
+        var metadata = await SendAsync(remote, writer, [core, workbook, CreateTwoEditRevisionIndex(saved: 2)]);
+        Assert.True(JsonElement.DeepEquals(first, metadata));
+        using (var last = SessionRequest(ticket, writer, "LEAVE_SESSION", "{}"))
+            await AssertRejectedAsync(remote, last, HttpStatusCode.Conflict);
+
+        await using var fresh = await Fixture.StartAsync(shared: fixture);
+        using var resumed = fresh.Client();
+        var recovered = await JoinAsync(resumed, ticket, writer.ClientId);
+        Assert.Equal(writer.SessionId, recovered.SessionId);
+        var (revision, blobs) = await GetRevisionAsync(resumed, ticket, recovered, PollControl(first));
+        Assert.True(JsonElement.DeepEquals(current, revision.GetProperty("NewRevisionId")));
+        var stream = suffix.Single(part => part.Key == RevisionStreamPart);
+        Assert.Equal(stream.Payload, Assert.Single(blobs, blob => blob.Reference == stream.BlobReference).Payload.ToArray());
+        var final = await SendAsync(resumed, recovered, checkpoint);
+        Assert.True(JsonElement.DeepEquals(current, final));
+        var after = await owner.GetByteArrayAsync(WorkbookPath);
+        Assert.Equal(ExcelCellValue.Boolean(true), Assert.Single(ExcelWorkbook.ReadRange(after, 1, "C3")).Value);
+    }
+
+    [Fact]
     public async Task Reject_ambiguous_revision_stream_without_advancing_the_pending_edit()
     {
         await using var fixture = await Fixture.StartAsync();

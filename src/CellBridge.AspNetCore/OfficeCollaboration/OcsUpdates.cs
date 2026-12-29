@@ -106,7 +106,7 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
                 main.Add(path, new(attr.Method, blob.Blocks, attr.Crc32, attr.UncompressedBytes));
                 if (presentation is not null && OcsPresentation.IsMetadata(key))
                     presentation.Record(key, new(value, blob, attr.UncompressedBytes));
-                if (key == "main/xl/workbook.xml")
+                if (key == OcsRevisionMetadata.WorkbookPath)
                     workbookRevision = OcsRevisionMetadata.ReadSavedRevision(attr, blob, ct);
             }
             else

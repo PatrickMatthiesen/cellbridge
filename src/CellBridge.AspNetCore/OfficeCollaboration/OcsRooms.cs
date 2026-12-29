@@ -194,7 +194,7 @@ internal sealed partial class OcsRoom
         removedWordParts.Clear();
         pendingSince = lastWordEdit = null;
         history.Clear();
-        lastRevision = null;
+        lastRevision = indexSavedRevision = partialWorkbookRevision = null;
         Sequence = HostSequence = 0;
         Id = "";
         Generation = ContentVersion = 0;
