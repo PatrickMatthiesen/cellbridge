@@ -55,8 +55,8 @@ Hosts provide their own customer lifecycle and user interface.
 | Revision history | Native Word, Excel and PowerPoint version listing, historical open and restore tested on Microsoft 365 16.0.20527. Authorized SOAP and reusable APIs use the same history. Hosts can opt in to [retaining recent revisions](docs/revision-history.md#retention-and-upgrades). |
 | Incremental transfers | Reuse stored file parts and send parts the client does not already have. |
 | Coauthoring | Two Windows desktops exchanged saved Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See [client coverage](docs/interoperability.md#client-coverage). |
-| Real-time collaboration | RTC is enabled by default. Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. Tests observed remote Excel selections and Word cursor indicators. Reliable startup across all three apps remains unverified. |
-| Experimental Office Collaboration Service | Off by default. A single host can enable `CellBridgeOptions.EnableExperimentalOfficeCollaboration` for indexed `.xlsx` files and supported `.pptx` files. Excel writers can see each other's edits before Excel saves the workbook. Pending edits live only in memory. See [configuration and limits](docs/package-integration.md#experimental-office-collaboration) and [desktop evidence](docs/interoperability.md#experimental-office-collaboration). |
+| Office RTC | The relay is enabled by default for stored grants and immutable versioned policies. It carries presence, typing and notifications. Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. |
+| Office collaboration | OCS is enabled by default. On Windows, three Excel writers, three Word writers and two PowerPoint writers shared edits in separate tests across two hosts. There is no fixed user limit per document. Word OCS covers single-section text and direct formatting. Other Word documents use MS-FSSHTTP. PostgreSQL and SQL Server store pending edits separately from published files. See [configuration and limits](docs/package-integration.md#office-collaboration) and [desktop evidence](docs/interoperability.md#office-collaboration). |
 | Programmatic Office editing | The .NET client, CellBridge CLI and opt-in MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md), [MCP Office tools](docs/mcp-workbooks.md) and [migration plan](docs/document-client-migration.md). The .NET client also supports [macro-enabled Office files](docs/macro-enabled-office.md). |
 
 Direct personal Microsoft accounts are currently unsupported in CellBridge's
@@ -88,10 +88,9 @@ aspire wait webdemo --apphost src/CellBridge.AppHost/CellBridge.AppHost.csproj -
 aspire ps --non-interactive
 ```
 
-Aspire starts PostgreSQL with persistent storage, initializes the schema and
-then starts WebDemo. This beta requires a fresh document schema or a database
-already initialized with the normalized schema version 1. Setup rejects older
-document migrations and leaves their data in place. See the
+Aspire starts PostgreSQL with persistent storage, runs setup and then starts
+WebDemo. Setup initializes document schema version 2 or upgrades an existing
+normalized version 1 database in place. See the
 [storage guide](docs/storage-providers.md#updating-a-host).
 [Provision an account](docs/authentication.md#first-setup), then open
 the HTTPS endpoint shown for `webdemo`, followed by `/library`. Sign in, create

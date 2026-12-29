@@ -129,10 +129,10 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         var peer = Member(member.Room, "peer");
         await f.Broker.ConnectAsync(member, default);
         await f.Broker.ConnectAsync(peer, default);
-        var before = (await f.Broker.ObserveMembersAsync(member.Room, default)).Members.Single(x => x.Incarnation == peer.Incarnation);
+        var before = Assert.Single((await f.Broker.ObserveMembersAsync(member.Room, [peer.ConnectionId], default)).Members);
         var result = await f.Broker.HeartbeatAsync([member, peer with { ConnectionId = member.ConnectionId }], default);
         Assert.Equal(member.Incarnation, Assert.Single(result.CurrentIncarnations));
-        var after = (await f.Broker.ObserveMembersAsync(member.Room, default)).Members.Single(x => x.Incarnation == peer.Incarnation);
+        var after = Assert.Single((await f.Broker.ObserveMembersAsync(member.Room, [peer.ConnectionId], default)).Members);
         Assert.Equal(before.LeaseExpiresUnixMilliseconds, after.LeaseExpiresUnixMilliseconds);
     }
 
@@ -242,17 +242,18 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
     }
 
     [Fact]
-    public async Task Room_admission_and_replacement_preserve_limits_and_fence_stale_cleanup()
+    public async Task Large_room_admission_and_replacement_fence_stale_cleanup()
     {
         await using var f = await Fixture.Start(backend);
         var room = new OfficeRealTimeRoomKey(Guid.NewGuid(), 1);
-        var members = Enumerable.Range(0, 32).Select(i => Member(room, "subject-" + i)).ToArray();
+        var members = Enumerable.Range(0, 135).Select(i => Member(room, "subject-" + i)).ToArray();
         foreach (var member in members)
             Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, (await f.Broker.ConnectAsync(member, default)).Status);
-        Assert.Equal(OfficeRealTimeBackplaneStatus.Denied,
-            (await f.Broker.ConnectAsync(Member(room, "overflow"), default)).Status);
+        var roomHeartbeat = await f.Broker.HeartbeatAsync(members, default);
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, roomHeartbeat.Status);
+        Assert.True(roomHeartbeat.CurrentIncarnations.SetEquals(members.Select(member => member.Incarnation)));
         var original = members[0];
-        var epoch = (await f.Broker.ObserveMembersAsync(room, default)).Epoch!;
+        var epoch = (await f.Broker.ObserveMembersAsync(room, [original.ConnectionId], default)).Epoch!;
         var presence = await f.Broker.MutateAsync(original, epoch, "presence", "presence", ClientKey(original),
             "presenceUpdated", "{}", default);
         Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, presence.Status);
@@ -266,7 +267,7 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         var snapshot = (await f.Broker.ReadSnapshotAsync(room, default)).Snapshot!;
         Assert.Equal(admitted.Watermark, snapshot.Watermark);
         Assert.Empty(snapshot.Presence);
-        Assert.Equal(32, snapshot.Members.Count);
+        Assert.Equal(members.Length, snapshot.Members.Count);
         Assert.DoesNotContain(snapshot.Members, member => member.Incarnation == original.Incarnation);
         Assert.Equal(OfficeRealTimeBackplaneStatus.Missing,
             (await f.Broker.RemoveAsync(original, ClientKey(original), "late-disconnect", default)).Status);
@@ -274,6 +275,46 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, heartbeat.Status);
         Assert.DoesNotContain(original.Incarnation, heartbeat.CurrentIncarnations);
         Assert.Contains(replacement.Incarnation, heartbeat.CurrentIncarnations);
+    }
+
+    [Fact]
+    public async Task Large_room_snapshots_and_expiration_cover_multiple_redis_batches()
+    {
+        await using var f = await Fixture.Start(backend);
+        var room = new OfficeRealTimeRoomKey(Guid.NewGuid(), 1);
+        var members = Enumerable.Range(0, 140).Select(i => Member(room, "participant-" + i)).ToArray();
+        string? epoch = null;
+        foreach (var member in members)
+        {
+            var admitted = await f.Broker.ConnectAsync(member, default);
+            Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, admitted.Status);
+            epoch ??= admitted.Epoch;
+            Assert.Equal(epoch, admitted.Epoch);
+            var written = await f.Broker.MutateAsync(member, epoch!, member.ConnectionId, "presence", ClientKey(member),
+                "presenceUpdated", "{}", default);
+            Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, written.Status);
+        }
+
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, (await f.Broker.HeartbeatAsync(members, default)).Status);
+        var snapshot = (await f.Broker.ReadSnapshotAsync(room, default)).Snapshot!;
+        Assert.Equal(members.Select(member => ClientKey(member)).Order(), snapshot.Presence.Select(entry => entry.ClientKey).Order());
+
+        var expired = members.Take(101).ToArray();
+        await f.Database.SortedSetAddAsync(f.RoomPrefix(room) + ":expiry",
+            expired.Select(member => new SortedSetEntry(member.ConnectionId, 0)).ToArray());
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Busy, (await f.Broker.ReapExpiredAsync(room, default)).Status);
+        Assert.Equal(108, await f.Database.HashLengthAsync(f.RoomPrefix(room) + ":members"));
+        var live = members.Skip(expired.Length).ToArray();
+        var selected = await f.Broker.ObserveMembersAsync(room, [expired[^1].ConnectionId, live[^1].ConnectionId], default);
+        Assert.Equal(live[^1].Incarnation, Assert.Single(selected.Members).Incarnation);
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Busy, (await f.Broker.ReapExpiredAsync(room, default)).Status);
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Busy, (await f.Broker.ReapExpiredAsync(room, default)).Status);
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, (await f.Broker.ReapExpiredAsync(room, default)).Status);
+
+        snapshot = (await f.Broker.ReadSnapshotAsync(room, default)).Snapshot!;
+        Assert.Equal(live.Select(member => member.Incarnation).Order(), snapshot.Members.Select(member => member.Incarnation).Order());
+        Assert.Equal(live.Select(member => ClientKey(member)).Order(), snapshot.Presence.Select(entry => entry.ClientKey).Order());
+        Assert.Equal(members.Length + expired.Length, snapshot.Watermark);
     }
 
     [Fact]

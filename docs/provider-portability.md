@@ -18,9 +18,9 @@ dotnet build CellBridge.slnx -c Release
 ```
 
 Initialize the destination with `CellBridge.Storage.Setup` and its own connection
-string. PostgreSQL and SQL Server use the normalized document schema version 1.
+string. PostgreSQL and SQL Server require document schema version 2.
 PostgreSQL also records recovery schema 1. Setup rejects older document
-migration histories without resetting the database.
+migration histories that predate the normalized schema.
 Export/import never initialize a database implicitly. Missing, future or multiple
 recovery schema versions fail before import writes content.
 

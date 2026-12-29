@@ -72,7 +72,7 @@ public sealed class OfficeDocumentDiscoveryTests
     [InlineData(false, false, false)]
     public async Task NotebookDiscoveryReturnsOnlyAuthorizedImmediateSections(bool mounted, bool rtc, bool trailingSlash)
     {
-        await using var fixture = await Fixture.Start(enabled: rtc, mounted: mounted, notebooks: true);
+        await using var fixture = await Fixture.Start(rtc, mounted, notebooks: true);
         const string prefix = "/shared/Team notes/";
         var service = fixture.Service;
         var other = new CellBridgeActor(new("tests:other", "other", "Other"), CanCreate: true);
@@ -136,7 +136,7 @@ public sealed class OfficeDocumentDiscoveryTests
     [InlineData(true, false)]
     public async Task NotebookFolderRequiresOptInAndIndex(bool notebooks, bool indexed)
     {
-        await using var fixture = await Fixture.Start(enabled: false, notebooks: notebooks);
+        await using var fixture = await Fixture.Start(rtc: false, notebooks: notebooks);
         const string prefix = "/shared/Notes/";
         await fixture.Service.CreateAsync(prefix + "Notes.one", OneNoteFixture.Create(".one"), TestActor.Value);
         if (indexed)
@@ -149,11 +149,14 @@ public sealed class OfficeDocumentDiscoveryTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AllpropReturnsAuthorizedPersistedFileMetadataWithCanonicalHref(bool mounted)
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public async Task AllpropReturnsAuthorizedPersistedFileMetadataWithCanonicalHref(bool mounted, bool rtc, bool ocs)
     {
-        await using var fixture = await Fixture.Start(enabled: true, mounted);
+        await using var fixture = await Fixture.Start(rtc, mounted, ocs: ocs);
         var head = (await fixture.Service.CreateAsync("/shared/annual report.docx", [1, 2, 3, 4, 5], TestActor.Value))!;
         using var client = fixture.Client("writer");
         using var response = await fixture.PropFind(client, head.Path, "<D:propfind xmlns:D='DAV:'><D:allprop/></D:propfind>");
@@ -270,9 +273,9 @@ public sealed class OfficeDocumentDiscoveryTests
     }
 
     [Fact]
-    public async Task DisabledExperimentDoesNotMapPropfind()
+    public async Task DisablingOfficeDiscoveryDoesNotMapPropfind()
     {
-        await using var fixture = await Fixture.Start(enabled: false);
+        await using var fixture = await Fixture.Start(rtc: false);
         using var client = fixture.Client("writer");
         using var response = await fixture.PropFind(client, fixture.Head.Path,
             "<D:propfind xmlns:D='DAV:'><D:allprop/></D:propfind>");
@@ -305,7 +308,7 @@ public sealed class OfficeDocumentDiscoveryTests
         internal bool Mounted { get; init; }
         public async ValueTask DisposeAsync() { client.Dispose(); await app.DisposeAsync(); }
 
-        internal static async Task<Fixture> Start(bool enabled = true, bool mounted = false, bool notebooks = false)
+        internal static async Task<Fixture> Start(bool rtc = true, bool mounted = false, bool notebooks = false, bool ocs = false)
         {
             var content = new InMemoryContentStore();
             var provider = new StorageProvider(new InMemoryDocumentRepository(content), content);
@@ -315,7 +318,8 @@ public sealed class OfficeDocumentDiscoveryTests
             TestActor.Register(builder.Services);
             builder.Services.AddCellBridge(provider, requireDurability: false, configure: options =>
             {
-                options.EnableOfficeRealTime = enabled;
+                options.EnableOfficeRealTime = rtc;
+                options.EnableOfficeCollaboration = ocs;
                 options.EnableOneNoteDiscovery = notebooks;
                 options.PublicOrigin = "https://office.example";
             });

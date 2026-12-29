@@ -60,7 +60,7 @@ public sealed partial class CellBridgeDocumentService
     }
 
     private async ValueTask<CellExecution> QueryOneNoteAsync(Guid id, FsshttpbCellSubRequest operation,
-        CellBridgeActor actor, DocumentPackage? expected, ulong? revision, CancellationToken ct,
+        CellBridgeActor actor, DocumentPackage? expected, ulong? revision, bool includeKnownIndex, CancellationToken ct,
         QueryResponseSpool? querySpool = null)
     {
         await using var opened = await OpenDocumentAsync(new DocumentIdentity.Resource(id), revision, actor, ct);
@@ -99,7 +99,8 @@ public sealed partial class CellBridgeDocumentService
         var payloadLengths = request?.MaxDataElements is > 0 && deferred.Count > 0
             ? deferred.ToDictionary(pair => pair.Key, pair => (long)pair.Value.PayloadLength) : null;
         var selection = FileQueryResponseBuilder.Select(elements, index, cell, opened.Package.RevisionNumber,
-            request, mappings, cellStorageId: store.DataCell.ShortId, payloadLengths: payloadLengths);
+            request, mappings, cellStorageId: store.DataCell.ShortId, payloadLengths: payloadLengths,
+            includeKnownIndex: includeKnownIndex);
         if (selection.Error is { } selectionError)
             return new(FileQueryResponseBuilder.Unsupported(operation.RequestId, selectionError), head);
 

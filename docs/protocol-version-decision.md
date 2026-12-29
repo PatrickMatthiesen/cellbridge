@@ -192,9 +192,10 @@ continues to take precedence.
 
 The [protocol requirements ledger](protocol-requirements.md) records normative
 requirements, selected fallbacks, fixture scope and unresolved acceptance checks.
-OneNote desktop synchronization and Office RTC collaboration remain unqualified.
-The bounded two-desktop saved-change checks are recorded in
-[client coverage](interoperability.md#client-coverage).
+See [client coverage](interoperability.md#client-coverage) for saved-change
+checks and [Office collaboration](interoperability.md#office-collaboration) for
+native OCS runs. [Multi-host RTC](multi-host-rtc.md#qualification) describes
+the relay checks. OneNote has separate [desktop coverage](onenote-online.md).
 
 - [MS-OCPROTO](https://learn.microsoft.com/en-us/openspecs/office_protocols/ms-ocproto/)
 - [MS-FSSHTTP](https://learn.microsoft.com/en-us/openspecs/sharepoint_protocols/ms-fsshttp/)

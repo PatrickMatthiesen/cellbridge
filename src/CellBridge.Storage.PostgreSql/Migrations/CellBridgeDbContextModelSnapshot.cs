@@ -16,7 +16,7 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261227120000_InitialNormalizedDocumentStorage";
+    public override string LastMigrationId => "20261229064851_AddRepositoryCollaboration";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -195,6 +195,71 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
                     .HasName("PK_repository_checkpoints");
 
                 b.ToTable("cellbridge_repository_checkpoints");
+            });
+
+        modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryCollaborationPageRow", b =>
+            {
+                b.Property<Guid>("ResourceId")
+                    .HasColumnType("uuid");
+
+                b.Property<string>("Key")
+                    .HasMaxLength(80)
+                    .IsUnicode(false)
+                    .HasColumnType("character varying(80)")
+                    .UseCollation("C");
+
+                b.Property<int>("Page")
+                    .HasColumnType("integer");
+
+                b.Property<byte[]>("Data")
+                    .HasMaxLength(65536)
+                    .HasColumnType("bytea");
+
+                b.Property<long>("Version")
+                    .HasColumnType("bigint");
+
+                b.HasKey("ResourceId", "Key", "Page")
+                    .HasName("PK_repository_collaboration_pages");
+
+                b.HasIndex("ResourceId", "Version")
+                    .HasDatabaseName("IX_repository_collaboration_pages_version");
+
+                b.ToTable("cellbridge_repository_collaboration_pages", t =>
+                    {
+                        t.HasCheckConstraint("CK_repository_collaboration_pages_data", "octet_length(\"Data\") <= 65536");
+
+                        t.HasCheckConstraint("CK_repository_collaboration_pages_key", "\"Key\" ~ '^[A-Za-z0-9:-]+$'");
+                    });
+            });
+
+        modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryCollaborationRow", b =>
+            {
+                b.Property<Guid>("ResourceId")
+                    .HasColumnType("uuid");
+
+                b.Property<long>("ContentVersion")
+                    .HasColumnType("bigint");
+
+                b.Property<Guid>("Epoch")
+                    .HasColumnType("uuid");
+
+                b.Property<DateTime?>("ExpiresUtc")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<long>("Lifecycle")
+                    .HasColumnType("bigint");
+
+                b.Property<long>("Version")
+                    .IsConcurrencyToken()
+                    .HasColumnType("bigint");
+
+                b.HasKey("ResourceId")
+                    .HasName("PK_repository_collaboration");
+
+                b.HasIndex("ExpiresUtc")
+                    .HasDatabaseName("IX_repository_collaboration_expires");
+
+                b.ToTable("cellbridge_repository_collaboration");
             });
 
         modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryCoordinationRow", b =>
@@ -791,6 +856,16 @@ partial class CellBridgeDbContextModelSnapshot : ModelSnapshot
                     .OnDelete(DeleteBehavior.NoAction)
                     .IsRequired()
                     .HasConstraintName("cellbridge_chunks_object_key_fkey");
+            });
+
+        modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryCollaborationPageRow", b =>
+            {
+                b.HasOne("CellBridge.Storage.Shared.RepositoryCollaborationRow", null)
+                    .WithMany()
+                    .HasForeignKey("ResourceId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired()
+                    .HasConstraintName("FK_repository_collaboration_pages_room");
             });
 #pragma warning restore 612, 618
     }

@@ -26,7 +26,8 @@ public sealed class EfPostgreSqlMigrationTests
                 postgres => postgres.MigrationsHistoryTable("__CellBridgeDocumentMigrationsHistory"))
             .Options);
         Assert.False(context.Database.HasPendingModelChanges());
-        Assert.Equal("20261227120000_InitialNormalizedDocumentStorage", Assert.Single(context.Database.GetMigrations()));
+        Assert.Equal(["20261227120000_InitialNormalizedDocumentStorage", "20261229064851_AddRepositoryCollaboration"],
+            context.Database.GetMigrations());
     }
 
     [Fact]
@@ -52,7 +53,7 @@ public sealed class EfPostgreSqlMigrationTests
             await future.ExecuteNonQueryAsync();
         await Assert.ThrowsAsync<StorageUnavailableException>(() => migrator.MigrateAsync());
         await using var count = source.CreateCommand("SELECT count(*) FROM \"__CellBridgeDocumentMigrationsHistory\"");
-        Assert.Equal(2L, await count.ExecuteScalarAsync());
+        Assert.Equal(3L, await count.ExecuteScalarAsync());
     });
 
     [PostgreSqlFact]
@@ -67,12 +68,37 @@ public sealed class EfPostgreSqlMigrationTests
         await store.InitializeAsync();
         await ((IDocumentRepository)store).CheckHealthAsync();
         await using (var history = source.CreateCommand("SELECT count(*) FROM \"__CellBridgeDocumentMigrationsHistory\""))
-            Assert.Equal(1L, await history.ExecuteScalarAsync());
+            Assert.Equal(2L, await history.ExecuteScalarAsync());
         var service = new CellBridgeDocumentService(new(store, new PostgreSqlContentStore(source)));
         var created = (await service.CreateAsync("/empty-ef.docx", MinimalDocx.Create("EF"), TestActor.Value))!;
         await store.InitializeAsync();
         Assert.Equal(JsonSerializer.Serialize(created),
             JsonSerializer.Serialize(await ((IDocumentRepository)store).FindAsync(new DocumentIdentity.Resource(created.ResourceId))));
+    });
+
+    [PostgreSqlFact]
+    public Task InitialNormalizedStorageUpgradesInPlace() => WithEmptyDatabase(async source =>
+    {
+        var options = new DbContextOptionsBuilder<CellBridgeDbContext>()
+            .UseNpgsql(source, pg => pg.MigrationsHistoryTable("__CellBridgeDocumentMigrationsHistory")).Options;
+        await using var context = new CellBridgeDbContext(options);
+        await context.GetService<IMigrator>().MigrateAsync("20261227120000_InitialNormalizedDocumentStorage");
+        await using (var seed = source.CreateCommand("""
+            INSERT INTO cellbridge_objects VALUES (repeat('a',64), 2, repeat('a',64));
+            INSERT INTO cellbridge_chunks VALUES (repeat('a',64), 0, decode('0102','hex'));
+            """))
+            await seed.ExecuteNonQueryAsync();
+
+        var migrator = new PostgreSqlStorageMigrator(options);
+        await migrator.MigrateAsync();
+        await migrator.MigrateAsync();
+        Assert.Empty(await context.Database.GetPendingMigrationsAsync());
+        await using var check = source.CreateCommand("""
+            SELECT (SELECT version FROM cellbridge_schema) = 2 AND
+                (SELECT length FROM cellbridge_objects WHERE object_key = repeat('a',64)) = 2 AND
+                (SELECT bytes FROM cellbridge_chunks WHERE object_key = repeat('a',64)) = decode('0102','hex')
+            """);
+        Assert.Equal(true, await check.ExecuteScalarAsync());
     });
 
     [PostgreSqlFact]

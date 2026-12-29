@@ -1,0 +1,294 @@
+using System.Text;
+using System.Text.Json;
+using System.Xml;
+using CellBridge.Client;
+using CellBridge.FssHttpB.OfficeCollaboration;
+
+namespace CellBridge.AspNetCore;
+
+// Word's ocsb2 dictionary contains a binary document and a skeletal ZIP.
+// The skeletal document.xml is empty, even when the binary document has text.
+// It is only for exchange with Word. Publication edits the original package.
+internal sealed class OcsWord : IDisposable
+{
+    internal const string DocumentPath = "word/document.xml";
+    internal const string Body = "stg/WordDocument";
+    internal const string Table = "stg/1Table";
+    internal const string Data = "stg/Data";
+    private static readonly byte[] SessionFormat =
+        Encoding.Unicode.GetBytes("{\"OcsFormat\":\"ocsb2\",\"OriginalFtyp\":0}\0");
+    internal const string Clock = "wocs/vclok/";
+    private readonly Dictionary<string, OcsStoredPart> generated = new(StringComparer.Ordinal);
+    private readonly OcsBlobBudget budget;
+    private readonly OcsWordDefaults defaults;
+    private readonly uint documentId;
+    private OcsWordXml original;
+
+    private OcsWord(OcsWordXml xml, OcsWordDocument document, OcsBlobBudget budget) =>
+        (original, defaults, documentId, this.budget) = (xml, document.Defaults, document.DocumentId, budget);
+
+    internal static OcsWord Create(OcsWordXml xml, OcsWordDocument document, Dictionary<string, OcsValue> entries,
+        OcsBlobBudget budget, CancellationToken ct)
+    {
+        var result = new OcsWord(xml, document, budget);
+        try
+        {
+            using var body = new OcsPartBuffer(budget);
+            using var table = new OcsPartBuffer(budget);
+            using var styles = new OcsPartBuffer(budget);
+            using var fonts = new OcsPartBuffer(budget);
+            using var properties = new OcsPartBuffer(budget);
+            using var paragraphs = new OcsPartBuffer(budget);
+            using var session = new OcsPartBuffer(budget);
+            OcsWordBinaryWriter.Write(document, new(body, table, styles, fonts, properties, paragraphs), ct);
+            session.Write(SessionFormat);
+            Add(Body, body);
+            Add(Table, table);
+            Add("Stsh", styles);
+            Add("Sttbfffn", fonts);
+            Add("Dop", properties);
+            Add("Parids", paragraphs);
+            Add("SessionFormat", session);
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
+
+        void Add(string name, OcsPartBuffer source)
+        {
+            var part = source.Finish(raw: true);
+            result.generated.Add(name, part);
+            entries.Add(name, part.Value);
+        }
+    }
+
+    internal OcsStoredPart? GetOverride(string name) => generated.GetValueOrDefault(name);
+
+    internal static bool IsPackagePart(string name) => name is
+        "[Content_Types].xml" or "_rels/.rels" or DocumentPath or "word/_rels/document.xml.rels" or
+        "word/settings.xml" or "word/styles.xml" or "word/theme/theme1.xml" or "word/fontTable.xml" or
+        "word/webSettings.xml" or "docProps/core.xml" or "docProps/app.xml";
+
+    internal static string ReadKey(JsonElement item)
+    {
+        var name = OcsControl.Required(item, "Key", JsonValueKind.String).GetString()!;
+        // The two property set streams start with the actual OLE control character.
+        if (name is Body or Table or Data or "stg/\u0005DocumentSummaryInformation" or
+            "stg/\u0005SummaryInformation" or "SessionFormat" or "CoauthContent" or "Dop" or
+            "ColorSchemeMapping" or "Oss" or "wpm/fallout-metadata" or "Parids" or "Rsid" or "Stsh" or "Sttbfffn") return name;
+        if (name.StartsWith("pkg/", StringComparison.Ordinal))
+        {
+            if (name.Length > 516 || name.Any(char.IsControl) || name.Contains(':'))
+                throw new InvalidDataException("Invalid Word package name.");
+            // New Word parts can require a native save. Parse the dictionary
+            // first so we can check its base and blob references before leaving.
+            if (IsPackagePart(name[4..]) || name.StartsWith("pkg/word/", StringComparison.Ordinal)) return name;
+        }
+        if (name.Length == Clock.Length + 36 && name.StartsWith(Clock, StringComparison.Ordinal) &&
+            Guid.TryParseExact(name.AsSpan(Clock.Length), "D", out var id) && id != Guid.Empty) return name;
+        throw new OcsUnsupportedException();
+    }
+
+    internal static OcsChange ReadStream(string key, JsonElement value, string id)
+    {
+        // Word omits BlobSize for the empty Data stream, and ZIP attributes
+        // are absent on all non-package streams.
+        bool sized = value.TryGetProperty("BlobSize", out var length);
+        long size = sized ? OcsControl.Number(length) : 0;
+        if (value.GetPropertyCount() != (sized ? 2 : 1) || size > OcsWordDocument.MaxStreamBytes ||
+            key != Data && size == 0 ||
+            key.StartsWith(Clock, StringComparison.Ordinal) && size != 4)
+            throw new InvalidDataException("Invalid Word collaboration stream.");
+        return new(key, new(id, size, null), new(0, 0, (uint)size, (uint)size));
+    }
+
+    internal static void ValidatePart(string key, OcsStoredPart? part, OcsStoredPart? prior, CancellationToken ct)
+    {
+        if (part is null)
+        {
+            if (key is Body or Table or "Stsh" or "Sttbfffn" or "Dop" or "Parids" or "SessionFormat" or "pkg/word/document.xml" or "pkg/[Content_Types].xml"
+                or "pkg/_rels/.rels") throw new OcsUnsupportedException();
+            return;
+        }
+
+        if (key.StartsWith("pkg/", StringComparison.Ordinal))
+        {
+            ValidateShell(key, part, ct);
+            return;
+        }
+        if (key == "wpm/fallout-metadata")
+        {
+            using var input = part.Blob.OpenRead();
+            OcsWordBinaryReader.ValidateFallout(input);
+            return;
+        }
+        if (key == "SessionFormat")
+        {
+            if (part.Blob.Length > 256 || part.Blob.Length % 2 != 0) throw new OcsUnsupportedException();
+            Span<byte> data = stackalloc byte[part.Blob.Length];
+            using var input = part.Blob.OpenRead();
+            input.ReadExactly(data);
+            using var json = JsonDocument.Parse(Encoding.Unicode.GetString(data).TrimEnd('\0'));
+            var root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || root.GetPropertyCount() != 2 ||
+                OcsControl.String(root, "OcsFormat", 16) != OcsFormats.Word ||
+                OcsControl.Number(OcsControl.Required(root, "OriginalFtyp", JsonValueKind.Number)) != 0)
+                throw new OcsUnsupportedException();
+        }
+        if (prior is null || prior.Value.BlobReference == part.Value.BlobReference) return;
+        if (key is "Oss" or "ColorSchemeMapping") throw new OcsUnsupportedException();
+    }
+
+    private static void ValidateShell(string key, OcsStoredPart part, CancellationToken ct)
+    {
+        if (part.ExpandedBytes > 64 * 1024) throw new OcsUnsupportedException();
+        using var input = OcsPartBuffer.Open(part, ct);
+        using var xml = XmlReader.Create(input, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = 64 * 1024,
+        });
+        const string main = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+        const string rels = "application/vnd.openxmlformats-package.relationships+xml";
+        const string office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+        const string types = "http://schemas.openxmlformats.org/package/2006/content-types";
+        const string relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
+        const string word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        const string compatibility = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+        const string xmlns = "http://www.w3.org/2000/xmlns/";
+        bool found = false;
+        bool defaultRels = false, defaultXml = false;
+        while (xml.Read())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (xml.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.ProcessingInstruction)
+                throw new OcsUnsupportedException();
+            if (xml.NodeType != XmlNodeType.Element) continue;
+            int attributes = 0;
+            while (xml.MoveToNextAttribute())
+            {
+                if (xml.NamespaceURI == xmlns) continue;
+                if (key == "pkg/word/document.xml" && xml.NamespaceURI == compatibility &&
+                    xml.LocalName == "Ignorable") continue;
+                if (xml.NamespaceURI.Length != 0) throw new OcsUnsupportedException();
+                attributes++;
+            }
+            xml.MoveToElement();
+            bool valid = (key, xml.Depth, xml.NamespaceURI, xml.LocalName, attributes) switch
+            {
+                ("pkg/word/document.xml", 0, word, "document", 0) => found = true,
+                ("pkg/_rels/.rels", 0, relationships, "Relationships", 0) => true,
+                ("pkg/_rels/.rels", 1, relationships, "Relationship", 3) when !found &&
+                    xml.GetAttribute("Id") is { Length: > 0 } id && XmlConvert.VerifyNCName(id) == id &&
+                    xml.GetAttribute("Type") == office && xml.GetAttribute("Target") == DocumentPath => found = true,
+                ("pkg/[Content_Types].xml", 0, types, "Types", 0) => true,
+                ("pkg/[Content_Types].xml", 1, types, "Default", 2) =>
+                    (xml.GetAttribute("Extension"), xml.GetAttribute("ContentType")) switch
+                    {
+                        ("rels", rels) when !defaultRels => defaultRels = true,
+                        ("xml", "application/xml") when !defaultXml => defaultXml = true,
+                        _ => false,
+                    },
+                ("pkg/[Content_Types].xml", 1, types, "Override", 2) when !found &&
+                    xml.GetAttribute("PartName") == "/" + DocumentPath && xml.GetAttribute("ContentType") == main => found = true,
+                _ => false,
+            };
+            if (!valid) throw new OcsUnsupportedException();
+        }
+        if (!found || key == "pkg/[Content_Types].xml" && !defaultRels) throw new OcsUnsupportedException();
+    }
+
+    // Only the most recent projection is useful. A peer can reconstruct it from
+    // the journaled streams after a restart without reading any other ZIP part.
+    private long preparedSequence;
+    private OcsStoredPart? projected;
+    private OcsWordXml? projectedXml;
+
+    internal bool TryPrepareUpdate(long sequence, IReadOnlyDictionary<string, OcsStoredPart> current,
+        IReadOnlyDictionary<string, OcsStoredPart?> changes, CancellationToken ct, out CompressedPackagePart? part)
+    {
+        part = null;
+        try
+        {
+            // A nonempty Data stream or a new Word part can carry content
+            // such as tables and comments that a text projection would omit.
+            if (changes.GetValueOrDefault(Data) is { Blob.Length: > 0 } ||
+                changes.Keys.Any(key => key.StartsWith("pkg/", StringComparison.Ordinal) && !IsPackagePart(key[4..])))
+            {
+                if (changes.GetValueOrDefault(Body) is null)
+                    throw new InvalidDataException("Additional Word content requires an updated document.");
+                return false;
+            }
+            foreach (var (key, value) in changes)
+                ValidatePart(key, value, current.GetValueOrDefault(key), ct);
+            part = Prepare(sequence, current, changes, ct);
+            return true;
+        }
+        catch (OcsWordUnsupportedFeatureException)
+        {
+            return false;
+        }
+    }
+
+    internal CompressedPackagePart? Prepare(long sequence, IReadOnlyDictionary<string, OcsStoredPart> current,
+        IReadOnlyDictionary<string, OcsStoredPart?>? changes, CancellationToken ct)
+    {
+        // A new candidate can target the same sequence after a rejected publication.
+        // Reuse a projection only to flush the accepted version of that candidate.
+        if (changes is not null || sequence != preparedSequence)
+        {
+            using var body = Resolve(Body) ?? throw new InvalidDataException("Missing Word document stream.");
+            using var table = Resolve(Table) ?? throw new InvalidDataException("Missing Word table stream.");
+            using var previousStyles = changes?.GetValueOrDefault("Stsh") is { } styles &&
+                current.GetValueOrDefault("Stsh") is { } prior &&
+                prior.Value.BlobReference != styles.Value.BlobReference
+                ? prior.Blob.OpenRead() : null;
+            var document = OcsWordBinaryReader.Read(body, table, ct, Resolve, defaults, documentId, previousStyles);
+            using var output = new OcsPartBuffer(budget);
+            ClearProjection();
+            if (original.Write(document, output, ct))
+            {
+                projected = output.Finish();
+                using var input = projected.Blob.OpenRead();
+                projectedXml = OcsWordXml.Read(input, ct);
+            }
+            preparedSequence = sequence;
+        }
+
+        if (projected is null) return null;
+        var attributes = OcsZipAttributes.Decode(projected.Value.Attributes);
+        return new(attributes.Method, projected.Blob.Blocks, attributes.Crc32, attributes.UncompressedBytes);
+
+        Stream? Resolve(string key)
+        {
+            var part = changes is not null && changes.TryGetValue(key, out var changed)
+                ? changed : current.GetValueOrDefault(key) ?? generated.GetValueOrDefault(key);
+            return part?.Blob.OpenRead();
+        }
+    }
+
+    internal void Published()
+    {
+        if (projectedXml is not null) original = projectedXml;
+        ClearProjection();
+    }
+
+    private void ClearProjection()
+    {
+        projected?.Blob.Dispose();
+        projected = null;
+        projectedXml = null;
+        preparedSequence = 0;
+    }
+
+    public void Dispose()
+    {
+        ClearProjection();
+        foreach (var part in generated.Values) part.Blob.Dispose();
+        generated.Clear();
+    }
+}

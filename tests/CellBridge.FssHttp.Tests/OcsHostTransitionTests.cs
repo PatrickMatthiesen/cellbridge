@@ -13,7 +13,8 @@ public sealed partial class OcsEndpointTests
     [Theory]
     [InlineData(true, WorkbookPath, 14, true)]
     [InlineData(false, WorkbookPath, 14, false)]
-    [InlineData(true, "/shared/document.docx", 14, false)]
+    [InlineData(true, "/shared/document.docx", 14, true)]
+    [InlineData(false, "/shared/document.docx", 14, false)]
     [InlineData(true, WorkbookPath, 12, false)]
     public async Task Returning_to_the_host_requires_an_enabled_file_profile_and_protocol_14(
         bool enabled, string path, ushort version, bool supported)
@@ -44,6 +45,42 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
+    public async Task Host_transition_with_current_knowledge_returns_the_same_file_index()
+    {
+        const string path = "/shared/document.docx";
+        await using var fixture = await Fixture.StartAsync(enabled: true, documentPath: path, originalWorkbook: MinimalDocx.Create());
+        using var owner = fixture.Client("writer");
+        var firstParts = await ReadHostTransitionAsync(owner, path, 14);
+        var first = FsshttpbResponse.FromBytes(firstParts[1].ContentMemory);
+        var initial = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(first.SubResponses).Data);
+        Assert.False(initial.StorageIndexExtendedGuid.IsNull);
+        var index = Assert.Single(first.DataElementPackage!.DataElements,
+            element => element.DataElementExtendedGuid.Equals(initial.StorageIndexExtendedGuid));
+        Assert.False(index.SerialNumber.IsNull);
+        var knowledge = ClientKnowledge.Deserialize(new(initial.KnowledgeBytes!));
+        Assert.False(knowledge.RequiresFullResponse);
+        Assert.True(knowledge.Contains(index.SerialNumber));
+
+        var parts = await ReadHostTransitionAsync(owner, path, 14, knowledge);
+        Assert.Equal(3, parts.Count);
+        var cached = FsshttpbResponse.FromBytes(parts[1].ContentMemory);
+        var query = Assert.Single(cached.SubResponses);
+        Assert.False(query.Status);
+        var known = Assert.IsType<QueryChangesSubResponseData>(query.Data);
+        Assert.False(known.PartialResult);
+        Assert.Equal(initial.StorageIndexExtendedGuid, known.StorageIndexExtendedGuid);
+        Assert.Equal(initial.KnowledgeBytes, known.KnowledgeBytes);
+        var knownIndex = Assert.Single(cached.DataElementPackage!.DataElements);
+        Assert.Equal(DataElementType.StorageIndexDataElementData, knownIndex.DataElementType);
+        Assert.Equal(index.DataElementExtendedGuid, knownIndex.DataElementExtendedGuid);
+        Assert.Equal(index.SerialNumber, knownIndex.SerialNumber);
+        Assert.Equal(index.Data, knownIndex.Data);
+        var clock = Assert.Single(FsshttpbResponse.FromBytes(parts[2].ContentMemory).SubResponses);
+        Assert.False(clock.Status);
+        Assert.IsType<GetCollabVectorClockResponseData>(clock.Data);
+    }
+
+    [Fact]
     public async Task Host_transition_requires_read_access_for_both_queries()
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
@@ -60,7 +97,8 @@ public sealed partial class OcsEndpointTests
         }
     }
 
-    private static async Task<IReadOnlyList<MtomPart>> ReadHostTransitionAsync(HttpClient client, string path, ushort version)
+    private static async Task<IReadOnlyList<MtomPart>> ReadHostTransitionAsync(HttpClient client, string path, ushort version,
+        ClientKnowledge? knowledge = null)
     {
         var request = new CellStorageRequest
         {
@@ -73,6 +111,7 @@ public sealed partial class OcsEndpointTests
                     {
                         IncludeStorageManifest = true, IncludeCellChanges = true,
                         CollaborationSessionId = Guid.NewGuid(), Version = new(null, null, [0, 0, 0]),
+                        Knowledge = knowledge,
                     }),
                     Cell(2, RequestTypes.GetCollabVectorClock, new GetCollabVectorClockRequestData()),
                 ],

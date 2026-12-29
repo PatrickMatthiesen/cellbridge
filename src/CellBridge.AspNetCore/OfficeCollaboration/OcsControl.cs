@@ -7,6 +7,7 @@ namespace CellBridge.AspNetCore;
 internal static class OcsFormats
 {
     internal const string Excel = "revStream";
+    internal const string Word = "ocsb2";
     internal const string SlidesV2 = "ppt.wire-ooxml.2.0";
     internal const string SlidesV1 = "ppt.wire-ooxml.1.0";
 
@@ -48,7 +49,7 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
         }
         var requestId = OcsControl.String(json, "RequestId", 128);
         var revision = OcsControl.ReadBase(json) ?? throw new InvalidDataException("A base revision is required.");
-        var changes = ReadChanges(json, OcsFormats.IsPresentation(sessionFormat));
+        var changes = ReadChanges(json, sessionFormat);
         OcsClock? clock = null;
         if (OcsControl.Optional(json, "ClockData") is { } data)
         {
@@ -64,8 +65,10 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
             Convert.ToHexString(SHA256.HashData(control.Utf8Bytes)));
     }
 
-    private static OcsChange[] ReadChanges(JsonElement json, bool presentation)
+    private static OcsChange[] ReadChanges(JsonElement json, string sessionFormat)
     {
+        bool presentation = OcsFormats.IsPresentation(sessionFormat);
+        bool word = sessionFormat == OcsFormats.Word;
         long format = OcsControl.Number(OcsControl.Required(json, "UpdateDictionaryFormat", JsonValueKind.Number));
         // A post-save poll can omit the entire dictionary. No blob may accompany it.
         if (!json.TryGetProperty("UpdateDictionary", out var updates))
@@ -81,7 +84,7 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
         int i = 0;
         foreach (var item in items.EnumerateArray())
         {
-            var key = OcsControl.String(item, "Key", 517);
+            var key = word ? OcsWord.ReadKey(item) : OcsControl.String(item, "Key", 517);
             if (key.Contains('\\')) throw new InvalidDataException("Invalid OCS part name.");
             foreach (var range in key.AsSpan().Split('/'))
                 if (key.AsSpan(range) is "" or "." or "..")
@@ -90,9 +93,9 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
             bool hasValue = item.TryGetProperty("Value", out _);
             if (item.GetPropertyCount() != (hasValue ? 2 : 1) || !keys.Add(key))
                 throw new InvalidDataException("Invalid or duplicate OCS item.");
-            if (presentation ? key.Length > 512 || key.StartsWith("main/", StringComparison.Ordinal) ||
+            if (!word && (presentation ? key.Length > 512 || key.StartsWith("main/", StringComparison.Ordinal) ||
                     key.StartsWith("alt/", StringComparison.Ordinal) :
-                !key.StartsWith("main/", StringComparison.Ordinal) && !key.StartsWith("alt/", StringComparison.Ordinal))
+                !key.StartsWith("main/", StringComparison.Ordinal) && !key.StartsWith("alt/", StringComparison.Ordinal)))
                 throw new OcsUnsupportedException();
             if (!hasValue)
             {
@@ -104,6 +107,11 @@ internal sealed record OcsUpdate(string RequestId, OcsRevision Base, OcsChange[]
                 throw new InvalidDataException("An OCS item value must contain one blob.");
             var id = OcsControl.String(value, "BlobReference", 24);
             OcsFrameCodec.ValidateBlobReference(id);
+            if (word && !key.StartsWith("pkg/", StringComparison.Ordinal))
+            {
+                changes[i++] = OcsWord.ReadStream(key, value, id);
+                continue;
+            }
             var size = OcsControl.Number(OcsControl.Required(value, "BlobSize", JsonValueKind.Number));
             var encoded = OcsControl.String(value, "Attributes", presentation ? 44 : 24);
             var attributes = OcsZipAttributes.Decode(encoded, allowMergeHash: presentation);

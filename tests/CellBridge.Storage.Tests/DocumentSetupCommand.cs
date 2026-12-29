@@ -27,6 +27,6 @@ internal static class DocumentSetupCommand
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         await Task.WhenAll(output, errors);
         Assert.Equal(expectSuccess ? 0 : 1, process.ExitCode);
-        if (expectSuccess) Assert.Contains("schema version 1", await output);
+        if (expectSuccess) Assert.Contains("schema version 2", await output);
     }
 }

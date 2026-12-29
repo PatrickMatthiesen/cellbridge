@@ -220,10 +220,6 @@ public sealed partial class CellBridgeDocumentService
             current.Package.HostFileExtension is { } storedExtension && storedExtension != currentHostExtension ||
             currentFormat != nextFormat && (currentFormat?.MacroEnabled == true || nextFormat?.MacroEnabled == true))
             throw new DocumentOperationLockException("InvalidRequest");
-        using var lease = CollaborationWrites is { } writes && path != current.Path && SupportsOfficeCollaboration(current)
-            ? await writes.TryAcquireWriteAsync(current, cancellationToken) ??
-                throw new DocumentOperationLockException("CoherencyFailure")
-            : null;
         var result = await provider.Documents.ChangePathAsync(new(resourceId, Admission(actor, current), path,
             StorageIds.PathKey(path), (lockAttributes ?? ImmutableDictionary<string, string>.Empty).ToImmutableDictionary(StringComparer.Ordinal)), cancellationToken);
         if (result.ErrorCode is { } error) throw new DocumentOperationLockException(error);

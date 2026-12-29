@@ -225,7 +225,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                     // When a cached room has ended, Office downloads the current file
                     // and asks for optional host properties and a collaboration clock.
                     // Neither is stored with CellBridge's published file partition.
-                    if (CollaborationWrites is null || request.ProtocolVersion != 14 ||
+                    if (!CollectOfficeCollaborationIds || request.ProtocolVersion != 14 ||
                         selectedKind != DocumentPartitionKind.FileContents || !SupportsOfficeCollaboration(state) ||
                         request.SubRequests.Count != 1 || request.DataElementPackage?.DataElements.Count > 0)
                     {
@@ -251,13 +251,9 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                     try
                     {
                         var query = await QueryPartitionAsync(id, selectedKind, operation, operationActor, state,
-                            selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null, cancellationToken, querySpool);
+                            selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null,
+                            includeKnownIndex: request.ProtocolVersion == 14, cancellationToken, querySpool);
                         state = query.State;
-                        // Desktop Office (protocol 14) resolves this ID in the response package.
-                        // Naming an absent index makes it discard its knowledge and download again.
-                        if (request.ProtocolVersion == 14 && query.Response.DataElementPackage is { DataElements.Count: 0 } &&
-                            query.Response.SubResponses is [{ Data: QueryChangesSubResponseData data }])
-                            data.StorageIndexExtendedGuid = ExGuid.Null;
                         retainQueryPayloads = queries.Append(query.Response, operation.Data as QueryChangesSubRequestData, cancellationToken);
                     }
                     catch (StorageQuotaExceededException ex) when (querySpool is not null)

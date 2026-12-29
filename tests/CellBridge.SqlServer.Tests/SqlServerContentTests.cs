@@ -111,7 +111,7 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
     }
 
     [Theory]
-    [InlineData("UPDATE cellbridge_documents.schema_version SET Version = 2")]
+    [InlineData("UPDATE cellbridge_documents.schema_version SET Version = 3")]
     [InlineData("DELETE FROM cellbridge_documents.schema_version")]
     [InlineData("DROP INDEX IX_repository_references_pending ON cellbridge_documents.repository_references")]
     [InlineData("ALTER TABLE cellbridge_documents.objects DROP CONSTRAINT objects_length")]

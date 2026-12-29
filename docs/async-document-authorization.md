@@ -25,9 +25,12 @@ sealed class HostPermissions(IHostPermissionStore store) : IDocumentAuthorizatio
 services.AddCellBridgeWithExternalAuthorization<HostPermissions>(storageProvider);
 ```
 
-This registration disables Office real-time collaboration by default. RTC requires
+This registration disables Office RTC by default. RTC requires
 stored grants or an immutable versioned policy. Explicitly enabling it with an
-ordinary external provider fails during registration. CellBridge also checks
+ordinary external provider fails during registration. Office collaboration
+uses the configured authorization provider to recheck access on each request.
+See [Office collaboration](package-integration.md#office-collaboration).
+CellBridge checks
 `CellBridgeOptions` during registration and names the invalid property in the
 exception. For remote Office clients, configure an HTTPS `PublicOrigin` or
 restrict `AllowedHosts` to the published host. With only a wildcard and no fixed

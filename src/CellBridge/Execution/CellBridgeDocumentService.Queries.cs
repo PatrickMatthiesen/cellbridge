@@ -9,7 +9,7 @@ public sealed partial class CellBridgeDocumentService
 {
     private async ValueTask<CellExecution> QueryPartitionAsync(Guid id, DocumentPartitionKind kind,
         FsshttpbCellSubRequest operation, CellBridgeActor actor, DocumentHead state, DocumentPackage? expectedPackage,
-        CancellationToken cancellationToken, QueryResponseSpool? querySpool)
+        bool includeKnownIndex, CancellationToken cancellationToken, QueryResponseSpool? querySpool)
     {
         var request = operation.Data as QueryChangesSubRequestData;
         ulong? revisionNumber = null;
@@ -26,7 +26,7 @@ public sealed partial class CellBridgeDocumentService
         if (kind == DocumentPartitionKind.FileContents && state.Package.IsOneNoteOnline)
         {
             if (unsupportedControls) return new(FileQueryResponseBuilder.Unsupported(operation.RequestId), state);
-            try { return await QueryOneNoteAsync(id, operation, actor, expectedPackage, revisionNumber, cancellationToken, querySpool); }
+            try { return await QueryOneNoteAsync(id, operation, actor, expectedPackage, revisionNumber, includeKnownIndex, cancellationToken, querySpool); }
             catch (KeyNotFoundException) when (revisionNumber.HasValue) { return await MissingRevisionAsync(); }
         }
         if (kind == DocumentPartitionKind.EditorsTable)
@@ -51,7 +51,7 @@ public sealed partial class CellBridgeDocumentService
             var document = StoredDocument.RestoreControl(controls);
             var editors = document.EditorsTablePartition;
             return new(ShapeGeneratedPartition(EditorsQuery(document, editors, operation.RequestId, controls.Head), editors,
-                operation), controls.Head);
+                operation, includeKnownIndex), controls.Head);
         }
         var isScoped = FileQueryResponseBuilder.IsScoped(request);
         var read = await provider.Documents.ReadPartitionAsync(id,
@@ -86,7 +86,7 @@ public sealed partial class CellBridgeDocumentService
                 new ExGuid(1, generated.ProtocolIdentity.SerialGuid), generated.KnowledgeSequence,
                 emitNullManifestMapping: true, includeCellKnowledge: true,
                 waterlineCellStorage: generated.FssHttpBIdentity.CellId.ShortId);
-            return new(ShapeGeneratedPartition(generatedResponse, generated, operation), read.Current);
+            return new(ShapeGeneratedPartition(generatedResponse, generated, operation, includeKnownIndex), read.Current);
         }
         var scope = new IndexedGraphScope(id, read.Current.LifecycleGeneration, (int)kind);
         var indexId = partition.StorageIndex ?? throw new StorageCorruptionException("Missing selected storage index.");
@@ -180,13 +180,19 @@ public sealed partial class CellBridgeDocumentService
         var mappingSerials = new Dictionary<ExGuid, IReadOnlyList<SerialNumber>>(1)
         { [index.DataElementExtendedGuid] = indexMappingSerials };
         var selection = FileQueryResponseBuilder.Select(metadata, index.DataElementExtendedGuid, cell, partition.Knowledge,
-            request, mappingSerials, required, StorageIds.Restore(partition.Identity.CellShort), payloadLengths);
+            request, mappingSerials, required, StorageIds.Restore(partition.Identity.CellShort), payloadLengths,
+            includeKnownIndex);
         if (selection.Error is { } selectionError)
             return new(FileQueryResponseBuilder.Unsupported(operation.RequestId, selectionError), read.Current);
         IReadOnlyList<DataElement> payloads;
         if (selection.PayloadIds.Count == 0)
         {
             payloads = [];
+        }
+        else if (selection.PayloadIds.Count == 1 && selection.PayloadIds.Contains(index.DataElementExtendedGuid))
+        {
+            SerializeIndex();
+            payloads = [index];
         }
         else
         {

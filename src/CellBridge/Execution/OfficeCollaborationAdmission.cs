@@ -4,15 +4,8 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
-/// <summary>Holds the document's room gate for publication, or refuses a write over pending edits.</summary>
-internal interface IOfficeCollaborationWriteFence
-{
-    ValueTask<IDisposable?> TryAcquireWriteAsync(DocumentHead head, CancellationToken cancellationToken);
-    ValueTask<IDisposable> AcquirePolicyChangeAsync(Guid resourceId, CancellationToken cancellationToken);
-}
-
 internal sealed record OfficeCollaborationScope(Guid Resource, long Generation, uint ContentVersion,
-    DocumentAuthorizationBinding? Policy, string Path, DateTimeOffset Expires)
+    DocumentAuthorizationBinding? Policy, string Path, DateTimeOffset Expires, CollaborationChange Change)
 {
     internal bool Permits(DocumentHead head, DateTimeOffset now) =>
         head.ResourceId == Resource && head.LifecycleGeneration == Generation && head.Path == Path &&
@@ -21,10 +14,7 @@ internal sealed record OfficeCollaborationScope(Guid Resource, long Generation, 
 
 public sealed partial class CellBridgeDocumentService
 {
-    internal IOfficeCollaborationWriteFence? CollaborationWrites { get; set; }
-
-    // Preparing the graph or streaming an upload can take much longer than publication. Only
-    // serialize the commit with room transitions. An OCS checkpoint already holds the gate.
+    // The repository compares the room cursor under the same guard as the document head.
     private ValueTask<PublicationResult> PublishWithCollaborationFenceAsync(DocumentHead head, CellBridgeActor actor,
         DocumentStagingContent staging, PreparedDocumentPublication publication, CancellationToken cancellationToken)
     {
@@ -43,39 +33,29 @@ public sealed partial class CellBridgeDocumentService
                     ErrorCode = "CoherencyFailure",
                     ErrorMessage = "The selected collaboration version changed.",
                 });
-            return staging.PublishAsync(publication, cancellationToken);
+            publication = publication with { Collaboration = scope.Change };
         }
-        if (CollaborationWrites is not { } fence || publication.Package is null || !SupportsOfficeCollaboration(head))
-            return staging.PublishAsync(publication, cancellationToken);
-        return PublishAsync(fence);
-
-        async ValueTask<PublicationResult> PublishAsync(IOfficeCollaborationWriteFence writes)
-        {
-            using var lease = await writes.TryAcquireWriteAsync(head, cancellationToken);
-            if (lease is null)
-                return new(PublicationStatus.ProtocolError, head)
-                {
-                    ErrorCode = "CoherencyFailure",
-                    ErrorMessage = "The workbook has pending collaboration edits.",
-                };
-            return await staging.PublishAsync(publication, cancellationToken);
-        }
+        return staging.PublishAsync(publication, cancellationToken);
     }
 
     internal static bool SupportsOfficeCollaboration(DocumentHead head) =>
         head.Package.HostFileExtension is null && head.Package.ZipIndexSha256 is not null &&
-        OfficeDocumentFormat.ForPath(head.Path)?.Extension is ".xlsx" or ".pptx";
+        OfficeDocumentFormat.ForPath(head.Path)?.Extension is ".xlsx" or ".pptx" or ".docx";
 
-    internal async ValueTask<OfficeRealTimeAdmission?> AuthorizeOfficeCollaborationAsync(Guid resourceId,
+    internal async ValueTask<(OfficeRealTimeAdmission Admission, DocumentAccess Access)?> AuthorizeOfficeCollaborationAsync(Guid resourceId,
         long lifecycleGeneration, CellBridgeActor actor, CancellationToken cancellationToken,
-        Func<DocumentHead, bool>? matchesTicket = null)
+        DocumentAccess requiredAccess = DocumentAccess.None, Func<DocumentHead, bool>? matchesTicket = null)
     {
+        // Discovery probes both capabilities unless the host has already capped the actor at read.
+        var requested = requiredAccess == DocumentAccess.None && actor.AccessLimit?.Access == DocumentAccess.Read
+            ? DocumentAccess.Read : requiredAccess;
+        var required = DocumentAccess.Read | requiredAccess;
         for (var attempt = 0; attempt < 4; attempt++)
         {
             var observed = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
             if (!MatchesDocument(observed)) return null;
 
-            var authorized = await AuthorizeActorAsync(actor, observed.Head, DocumentAccess.Write, cancellationToken,
+            var authorized = await AuthorizeActorAsync(actor, observed.Head, requested, cancellationToken,
                 fresh: true).ConfigureAwait(false);
 
             // Stored grants and immutable policies are evaluated entirely from the
@@ -84,9 +64,10 @@ public sealed partial class CellBridgeDocumentService
                 await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
             if (!MatchesDocument(current)) return null;
             if (!SameAuthorizationState(observed.Head, current.Head)) continue;
-            if (!Access(authorized, current.Head).HasFlag(DocumentAccess.Write)) return null;
+            var access = Access(authorized, current.Head);
+            if ((access & required) != required) return null;
 
-            return new(authorized, DocumentControlReducer.ExpireForPublication(current).Current);
+            return (new(authorized, DocumentControlReducer.ExpireForPublication(current).Current), access);
         }
 
         throw new OfficeRealTimeAdmissionBusyException();

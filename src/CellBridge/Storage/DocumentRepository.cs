@@ -176,6 +176,8 @@ public sealed record PreparedDocumentPublication(Guid ResourceId, DocumentActorA
     public string? HostLockToken { get; init; }
     public ValidatedZipIndex? ZipIndex { get; init; }
     internal bool SignalBrowserSave { get; init; }
+    /// <summary>The room transition to commit atomically with an Office checkpoint.</summary>
+    public CollaborationChange? Collaboration { get; internal init; }
 }
 public sealed record DocumentCounterChange
 {

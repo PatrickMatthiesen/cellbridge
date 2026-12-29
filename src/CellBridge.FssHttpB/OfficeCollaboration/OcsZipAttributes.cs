@@ -16,12 +16,12 @@ internal readonly record struct OcsZipAttributes(ushort Method, uint Crc32, uint
         return Convert.ToBase64String(data);
     }
 
-    internal static OcsZipAttributes Decode(string value, bool allowMergeHash = false)
+    internal static OcsZipAttributes Decode(string? value, bool allowMergeHash = false)
     {
         // PowerPoint may append an opaque 16-byte merge hash to the ZIP fields.
         Span<byte> data = stackalloc byte[32];
         Span<char> canonical = stackalloc char[44];
-        if (value.Length != 24 && (!allowMergeHash || value.Length != 44) ||
+        if (value is null || value.Length != 24 && (!allowMergeHash || value.Length != 44) ||
             !Convert.TryFromBase64String(value, data, out int size) ||
             size != 16 && (!allowMergeHash || size != 32) ||
             !Convert.TryToBase64Chars(data[..size], canonical, out int written) ||

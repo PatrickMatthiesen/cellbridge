@@ -8,20 +8,52 @@ internal sealed partial class OcsRoom
     // under this room's gate, and a client older than the history receives the current dictionary.
     private const int MaxHistory = 64;
     private const int MaxHistoryKeys = 4096;
+    private const int MaxReceipts = 64;
     private sealed record Delta(long Sequence, string[] ChangedKeys, long? LastRevision);
-    private sealed record Receipt(string Participant, string RequestId, string Fingerprint, long Sequence);
-    private readonly Queue<Receipt> receipts = new();
+    private sealed record Receipt(string RequestId, string Fingerprint, long Sequence);
 
-    private readonly Queue<Delta> history = new();
+    private readonly SortedDictionary<long, Delta> history = new();
     internal Dictionary<string, OcsValue> Main { get; set; } = new(StringComparer.Ordinal);
     internal OcsPresentation? Presentation { get; set; }
+    internal OcsWord? Word { get; private set; }
+    private readonly HashSet<string> removedWordParts = new(StringComparer.Ordinal);
+    private DateTimeOffset? pendingSince;
+    private DateTimeOffset? lastWordEdit;
     internal Dictionary<string, OcsStoredPart> Alternate { get; } = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (OcsBlob Blob, int Count)> clockValues = new(StringComparer.Ordinal);
     internal int AlternateBytes { get; private set; }
     internal long ExpandedBytes { get; private set; }
     private long? lastRevision;
     internal bool Pending => Sequence > HostSequence;
     internal long HostSequence { get; private set; }
     internal OcsRevision Revision => new(Sequence, Id);
+
+    internal bool WordSaveDue(DateTimeOffset now, bool idle) =>
+        Pending && (now - pendingSince >= TimeSpan.FromSeconds(10) ||
+            idle && now - lastWordEdit >= TimeSpan.FromSeconds(2));
+
+    internal void WordMatchesHost()
+    {
+        restoresPublishedContent = true;
+        WordSaved(ContentVersion);
+    }
+
+    internal void WordSaved(uint version)
+    {
+        ContentVersion = version;
+        HostSequence = Sequence;
+        pendingSince = lastWordEdit = null;
+        RecordSession();
+    }
+
+    private void ReleaseManifest()
+    {
+        Main.Clear();
+        Presentation?.Dispose();
+        Presentation = null;
+        Word?.Dispose();
+        Word = null;
+    }
 
     internal OcsKnownState HostState(ulong serial)
     {
@@ -31,7 +63,7 @@ internal sealed partial class OcsRoom
 
     internal List<OcsItem> Select(long? from, out bool overlay)
     {
-        overlay = from == Sequence || from.HasValue && history.TryPeek(out var oldest) && from >= oldest.Sequence - 1;
+        overlay = from == Sequence || from.HasValue && history.Count > 0 && from >= history.First().Key - 1;
         if (!overlay)
         {
             var full = new List<OcsItem>(Main.Count + Alternate.Count);
@@ -42,7 +74,7 @@ internal sealed partial class OcsRoom
 
         if (from == Sequence) return [];
         var keys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var delta in history)
+        foreach (var delta in history.Values)
             if (delta.Sequence > from) keys.UnionWith(delta.ChangedKeys);
         var items = new List<OcsItem>(keys.Count);
         foreach (var key in keys)
@@ -56,10 +88,11 @@ internal sealed partial class OcsRoom
     internal bool IsReplay(string participant, OcsUpdate update, out long sequence)
     {
         sequence = 0;
-        foreach (var delta in receipts)
+        if (!members.TryGetValue(participant, out var member)) return false;
+        foreach (var receipt in member.Receipts)
         {
-            if (delta.Participant != participant || delta.RequestId != update.RequestId) continue;
-            if (delta.Fingerprint == update.Fingerprint) sequence = delta.Sequence;
+            if (receipt.RequestId != update.RequestId) continue;
+            if (receipt.Fingerprint == update.Fingerprint) sequence = receipt.Sequence;
             return true;
         }
         return false;
@@ -71,14 +104,66 @@ internal sealed partial class OcsRoom
 
     internal OcsBlob? FindUpload(string participant, string id) => members[participant].Staged.GetValueOrDefault(id);
 
+    // Word can reference the same four-byte clock from several keys and omit
+    // the frame when another key already has that value.
+    internal OcsBlob? FindClock(string id) => clockValues.GetValueOrDefault(id).Blob;
+
+    private void AddAlternate(string key, OcsStoredPart part)
+    {
+        if (key.StartsWith(OcsWord.Clock, StringComparison.Ordinal))
+        {
+            var id = part.Blob.Id;
+            var previous = clockValues.GetValueOrDefault(id);
+            if (previous.Count != 0 && previous.Blob != part.Blob)
+            {
+                part.Blob.Dispose();
+                part = part with { Blob = previous.Blob.Retain() };
+            }
+            clockValues[id] = (part.Blob, previous.Count + 1);
+        }
+        Alternate.Add(key, part);
+        AlternateBytes += part.Blob.ReservedBytes;
+        ExpandedBytes += part.ExpandedBytes;
+    }
+
+    private void RemoveAlternate(string key)
+    {
+        if (!Alternate.Remove(key, out var part)) return;
+        if (key.StartsWith(OcsWord.Clock, StringComparison.Ordinal))
+        {
+            var id = part.Blob.Id;
+            var count = clockValues[id].Count;
+            if (count == 1) clockValues.Remove(id);
+            else clockValues[id] = (part.Blob, count - 1);
+        }
+        AlternateBytes -= part.Blob.ReservedBytes;
+        ExpandedBytes -= part.ExpandedBytes;
+        part.Blob.Dispose();
+    }
+
+    private void ClearAlternates()
+    {
+        foreach (var part in Alternate.Values) part.Blob.Dispose();
+        Alternate.Clear();
+        clockValues.Clear();
+        AlternateBytes = 0;
+        ExpandedBytes = 0;
+    }
+
     // Excel supplies a checkpoint as changed main/ entries. The optional index only
     // identifies the prefix covered by that save. Never interpret the operations.
     internal void Apply(string participant, OcsUpdate update, Dictionary<string, OcsStoredPart?> alternate,
-        OcsRevisionMetadata? index, long? pointer, uint? publishedVersion, string[] changedKeys)
+        OcsRevisionMetadata? index, long? pointer, uint? publishedVersion, string[] changedKeys,
+        DateTimeOffset? wordEdit = null)
     {
         if (changedKeys.Length != 0)
         {
             Sequence++;
+            if (wordEdit is { } now)
+            {
+                pendingSince ??= now;
+                lastWordEdit = now;
+            }
             if (alternate.ContainsKey(OcsRevisionMetadata.IndexPath)) lastRevision = index?.Last;
             if (publishedVersion.HasValue || Presentation is not null)
             {
@@ -87,7 +172,7 @@ internal sealed partial class OcsRoom
                 if (saved is null || lastRevision is null || saved >= lastRevision)
                     HostSequence = Sequence;
                 else
-                    foreach (var delta in history)
+                    foreach (var delta in history.Values)
                         if (delta.LastRevision <= saved && delta.Sequence > HostSequence)
                             HostSequence = delta.Sequence;
 
@@ -96,45 +181,58 @@ internal sealed partial class OcsRoom
                     if (Presentation is null && !change.Key.StartsWith("main/", StringComparison.Ordinal)) continue;
                     if (change.Value is null) Main.Remove(change.Key);
                     else Main[change.Key] = change.Value;
+                    if (Presentation is not null)
+                        RecordWirePart(change.Key, change.Value, Presentation.GetOverride(change.Key));
                 }
             }
 
             foreach (var (key, part) in alternate)
             {
-                if (Alternate.Remove(key, out var previous))
+                if (Word is not null)
                 {
-                    AlternateBytes -= previous.Blob.ReservedBytes;
-                    ExpandedBytes -= previous.ExpandedBytes;
-                    previous.Blob.Dispose();
+                    Main.Remove(key);
+                    // A deleted package key stays hidden when another host
+                    // rebuilds the dictionary from the saved DOCX.
+                    if (part is null && key.StartsWith("pkg/", StringComparison.Ordinal)) removedWordParts.Add(key);
+                    else removedWordParts.Remove(key);
                 }
-                if (part is null) continue;
-                Alternate[key] = part;
-                part.Blob.Retain();
-                AlternateBytes += part.Blob.ReservedBytes;
-                ExpandedBytes += part.ExpandedBytes;
+                RemoveAlternate(key);
+                if (part is not null)
+                {
+                    part.Blob.Retain();
+                    AddAlternate(key, part);
+                }
+                RecordAlternate(key, Alternate.GetValueOrDefault(key));
             }
-            history.Enqueue(new(Sequence, changedKeys, lastRevision));
-            while (history.Count > MaxHistory || history.Sum(d => d.ChangedKeys.Length) > MaxHistoryKeys)
-                history.Dequeue();
+            var next = new Delta(Sequence, changedKeys, lastRevision);
+            history.Add(Sequence, next);
+            Record($"h:{Sequence}", next);
+            while (history.Count > MaxHistory || history.Values.Sum(d => d.ChangedKeys.Length) > MaxHistoryKeys)
+            {
+                var oldest = history.First().Key;
+                history.Remove(oldest);
+                Remove($"h:{oldest}");
+            }
+            RecordSession();
         }
 
         // Even a dictionary whose values were already current consumes its request ID.
-        receipts.Enqueue(new(participant, update.RequestId, update.Fingerprint, Sequence));
-        if (receipts.Count > MaxHistory) receipts.Dequeue();
         var member = members[participant];
+        if (member.Receipts.Count == MaxReceipts) member.Receipts.Dequeue();
+        member.Receipts.Enqueue(new(update.RequestId, update.Fingerprint, Sequence));
+        Record(ReceiptKey(participant), member.Receipts);
         if (update.Clock is { } clock)
         {
             var key = (clock.Client, clock.Prefix);
             if (member.Clocks.Count >= MaxHistory && !member.Clocks.ContainsKey(key))
                 member.Clocks.Remove(member.Clocks.Keys.First());
             member.Clocks[key] = clock.Value;
+            RecordMember(participant);
         }
         foreach (var change in update.Changes)
         {
             if (change.Value is not { } value || !member.Staged.Remove(value.BlobReference, out var blob)) continue;
-            stagedBytes -= blob.ReservedBytes;
-            stagedCount--;
-            blob.Dispose();
+            DropUpload(participant, blob);
         }
     }
 }

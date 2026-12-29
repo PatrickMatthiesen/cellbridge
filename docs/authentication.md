@@ -263,8 +263,8 @@ discovery as described below.
 
 ## First setup
 
-Start the sample through Aspire. Its `storage-init` job initializes storage
-schema version 1 and authentication schema version 1. The web host checks the
+Start the sample through Aspire. Its `storage-init` job initializes document
+schema version 2 and authentication schema version 1. The web host checks the
 schema at startup. Creating a document records the signed-in user as its owner.
 
 Retrieve `ConnectionStrings__cellbridge` privately from the web resource's

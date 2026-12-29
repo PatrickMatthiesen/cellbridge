@@ -68,7 +68,7 @@ public sealed class EditorsTableStateTests
     [InlineData(DocumentPartitionKind.FileContents)]
     [InlineData(DocumentPartitionKind.Metadata)]
     [InlineData(DocumentPartitionKind.EditorsTable)]
-    public async Task UnchangedPartitionDoesNotPointOfficeAtAnAbsentIndex(DocumentPartitionKind partition)
+    public async Task UnchangedPartitionIncludesTheCurrentIndexOnlyOnProtocol14(DocumentPartitionKind partition)
     {
         var service = new CellBridgeDocumentService(TestStorage.Memory());
         var state = (await service.CreateAsync("/shared/known.docx", MinimalDocx.Create(), TestActor.Value))!;
@@ -83,16 +83,22 @@ public sealed class EditorsTableStateTests
 
         var first = await Query();
         var initial = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(first.SubResponses).Data);
+        Assert.False(initial.StorageIndexExtendedGuid.IsNull);
         var index = Assert.Single(first.DataElementPackage!.DataElements,
             element => element.DataElementExtendedGuid.Equals(initial.StorageIndexExtendedGuid));
+        Assert.False(index.SerialNumber.IsNull);
         controls.Knowledge = ClientKnowledge.Deserialize(new(initial.KnowledgeBytes!));
         Assert.True(controls.Knowledge.Contains(index.SerialNumber));
 
         var second = await Query();
         var known = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(second.SubResponses).Data);
         Assert.False(known.PartialResult);
-        Assert.True(known.StorageIndexExtendedGuid.IsNull);
-        Assert.Empty(second.DataElementPackage!.DataElements);
+        Assert.Equal(initial.StorageIndexExtendedGuid, known.StorageIndexExtendedGuid);
+        var knownIndex = Assert.Single(second.DataElementPackage!.DataElements);
+        Assert.Equal(DataElementType.StorageIndexDataElementData, knownIndex.DataElementType);
+        Assert.Equal(index.DataElementExtendedGuid, knownIndex.DataElementExtendedGuid);
+        Assert.Equal(index.SerialNumber, knownIndex.SerialNumber);
+        Assert.Equal(index.Data, knownIndex.Data);
         Assert.Equal(initial.KnowledgeBytes, known.KnowledgeBytes);
 
         foreach (ushort version in new ushort[] { 12, 13 })
@@ -102,6 +108,7 @@ public sealed class EditorsTableStateTests
             var result = Assert.IsType<QueryChangesSubResponseData>(Assert.Single(cached.SubResponses).Data);
             Assert.Equal(initial.StorageIndexExtendedGuid, result.StorageIndexExtendedGuid);
             Assert.Empty(cached.DataElementPackage!.DataElements);
+            Assert.Equal(initial.KnowledgeBytes, result.KnowledgeBytes);
         }
     }
 

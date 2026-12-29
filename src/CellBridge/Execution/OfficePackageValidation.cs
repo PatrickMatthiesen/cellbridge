@@ -98,12 +98,11 @@ internal static class OfficePackageValidation
         internal ValidatedZipIndex ToIndex(FileChunkMap chunkMap)
         {
             var builder = ImmutableArray.CreateBuilder<ValidatedZipEntry>(entries.Count);
-            foreach (var validated in entries)
+            foreach (var entry in entries)
             {
-                var entry = validated;
-                if (entry.LocalRecordSlices.IsDefault)
-                    entry = entry with { LocalRecordSlices = chunkMap.GetCoveringSlices(entry.LocalHeaderOffset, entry.LocalRecordLength) };
-                builder.Add(entry);
+                builder.Add(entry.LocalRecordSlices.IsDefault
+                    ? entry with { LocalRecordSlices = chunkMap.GetCoveringSlices(entry.LocalHeaderOffset, entry.LocalRecordLength) }
+                    : entry);
             }
             return new ValidatedZipIndex(ValidatedZipIndex.CurrentFormatVersion, chunkMap.PackageDigest,
                 chunkMap.TotalLength, totalExpandedBytes, builder.MoveToImmutable())
@@ -188,7 +187,7 @@ internal static class OfficePackageValidation
         var parent = parentIndex?.Entries.ToDictionary(e => e.FullName, StringComparer.Ordinal);
         long totalExpanded = 0;
         var validated = new List<ValidatedZipEntry>(byLocal.Length);
-        collectCollaborationIds = collectCollaborationIds && (requiredFormat?.Extension is ".xlsx" or ".pptx") &&
+        collectCollaborationIds = collectCollaborationIds && (requiredFormat?.Extension is ".xlsx" or ".pptx" or ".docx") &&
             byLocal.Length <= MaxCollaborationEntries;
         bool reuseCollaborationIds = collectCollaborationIds && parentPackage is not null &&
             parentIndex?.HasVerifiedCollaborationIds(parentPackage) == true;
@@ -302,9 +301,6 @@ internal static class OfficePackageValidation
             parent, parentIndex?.MacroRelationshipScopeSha256, maxExpandedBytes, cancellationToken);
         return new ValidatedDocumentResult(totalExpanded, validated,
             boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage, macroScope, collectCollaborationIds);
-    }
-
-    internal static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(
     }
 
     internal static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(

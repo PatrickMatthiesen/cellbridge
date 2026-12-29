@@ -5,9 +5,9 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
-// Only the relationships and content-type manifest need a second representation.
-// Generated XML uses ZIP method 0 so it can go straight into pooled pages.
-internal sealed class OcsPresentationXml(OcsBlobBudget budget) : Stream
+// Generated parts go directly into bounded pooled pages. The caller chooses
+// between an uncompressed ZIP member and a raw collaboration stream.
+internal sealed class OcsPartBuffer(OcsBlobBudget budget) : Stream
 {
     internal const int Limit = 1024 * 1024;
     private readonly OcsBlob output = new("", Limit, budget, pageBytes: 1024);
@@ -46,7 +46,7 @@ internal sealed class OcsPresentationXml(OcsBlobBudget budget) : Stream
     private static Stream Expand(Stream source, ushort method) =>
         method == 0 ? source : new DeflateStream(source, CompressionMode.Decompress);
 
-    internal OcsStoredPart Finish()
+    internal OcsStoredPart Finish(bool raw = false)
     {
         var hash = new OcsBlobHash();
         var crc = new Crc32();
@@ -55,14 +55,14 @@ internal sealed class OcsPresentationXml(OcsBlobBudget budget) : Stream
         {
             var bytes = block.Span[..Math.Min(block.Length, remaining)];
             hash.Append(bytes);
-            crc.Append(bytes);
+            if (!raw) crc.Append(bytes);
             remaining -= bytes.Length;
         }
         output.CompleteGenerated(hash.Finish());
         uint length = (uint)output.Length;
         var attributes = new OcsZipAttributes(0, crc.GetCurrentHashAsUInt32(), length, length);
         transferred = true;
-        return new(new(output.Id, length, attributes.Encode()), output, length);
+        return new(new(output.Id, length, raw ? null : attributes.Encode()), output, length);
     }
 
     protected override void Dispose(bool disposing)

@@ -20,10 +20,10 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
     Task IDocumentDatabase<CellBridgeDbContext>.CheckConfigurationAsync(CellBridgeDbContext db, CancellationToken ct) =>
         CheckConfigurationAsync(db, ct);
 
-    internal static async Task CheckConfigurationAsync(CellBridgeDbContext db, CancellationToken ct)
+    internal static async Task CheckConfigurationAsync(CellBridgeDbContext db, CancellationToken ct, int expectedVersion = 2)
     {
-        if (!await ValidateDatabaseConfigurationAsync(db, ct))
-            throw new StorageUnavailableException("Storage requires fsync=on and exactly schema version 1.");
+        if (!await ValidateDatabaseConfigurationAsync(db, expectedVersion, ct))
+            throw new StorageUnavailableException($"Storage requires fsync=on and exactly schema version {expectedVersion}.");
     }
     public bool IsDatabaseException(Exception ex) => PostgreSqlDatabase.IsDatabaseException(ex);
     // INSERT ON CONFLICT waits on the exact unique object key. No advisory creation lock is needed.
@@ -48,20 +48,25 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
         var (connection, transaction) = PostgreSqlDatabase.GetTransaction(db);
         var tables = db.Model.GetRelationalModel().Tables.ToArray();
         await using var columns = new NpgsqlCommand("""
-            SELECT relation.relname, attribute.attname, format_type(attribute.atttypid, attribute.atttypmod), attribute.attnotnull
+            SELECT relation.relname, attribute.attname, format_type(attribute.atttypid, attribute.atttypmod),
+                attribute.attnotnull, column_collation.collname
             FROM unnest($1::text[]) AS expected(name)
             JOIN pg_class relation ON relation.oid = to_regclass(expected.name) AND relation.relkind = 'r'
             JOIN pg_attribute attribute ON attribute.attrelid = relation.oid
                 AND attribute.attnum > 0 AND NOT attribute.attisdropped
+            LEFT JOIN pg_collation column_collation ON column_collation.oid = attribute.attcollation
             """, connection, transaction);
         columns.Parameters.AddWithValue(tables.Select(table => table.Name).ToArray());
-        var actual = new Dictionary<(string Table, string Column, string Type), bool>();
+        var actual = new Dictionary<(string Table, string Column, string Type), (bool Required, string? Collation)>();
         await using (var reader = await columns.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct))
-                actual.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)), reader.GetBoolean(3));
+                actual.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)),
+                    (reader.GetBoolean(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
         if (tables.Any(table => table.Columns.Any(column =>
-            !actual.TryGetValue((table.Name, column.Name, column.StoreType), out var required) ||
-            (table.Name == "cellbridge_repository_revisions" && !column.IsNullable && !required))))
+            !actual.TryGetValue((table.Name, column.Name, column.StoreType), out var stored) ||
+            (table.Name == "cellbridge_repository_revisions" && !column.IsNullable && !stored.Required) ||
+            (table.Name is "cellbridge_repository_collaboration" or "cellbridge_repository_collaboration_pages" &&
+                (stored.Required == column.IsNullable || column.Name == "Key" && stored.Collation != "C")))))
             throw new StorageUnavailableException("The document database does not match the normalized storage schema.");
 
         await using var constraints = new NpgsqlCommand("""
@@ -73,12 +78,32 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
                     ('cellbridge_objects', 'cellbridge_objects_sha256_check'),
                     ('cellbridge_chunks', 'cellbridge_chunks_ordinal_check'),
                     ('cellbridge_chunks', 'cellbridge_chunks_length_check'),
-                    ('cellbridge_repository_revisions', 'CK_repository_revisions_projection')
+                    ('cellbridge_repository_revisions', 'CK_repository_revisions_projection'),
+                    ('cellbridge_repository_collaboration_pages', 'CK_repository_collaboration_pages_key'),
+                    ('cellbridge_repository_collaboration_pages', 'CK_repository_collaboration_pages_data')
                 ) AS expected(table_name, constraint_name)
                 WHERE NOT EXISTS (
                     SELECT 1 FROM pg_constraint
                     WHERE conrelid = to_regclass(expected.table_name) AND conname = expected.constraint_name
                         AND contype = 'c' AND convalidated
+                )
+            ) AND EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = to_regclass('cellbridge_repository_collaboration_pages')
+                    AND confrelid = to_regclass('cellbridge_repository_collaboration')
+                    AND conname = 'FK_repository_collaboration_pages_room' AND contype = 'f'
+                    AND convalidated AND confdeltype = 'c'
+            ) AND NOT EXISTS (
+                SELECT 1 FROM (VALUES
+                    ('cellbridge_repository_collaboration', 'PK_repository_collaboration', true),
+                    ('cellbridge_repository_collaboration', 'IX_repository_collaboration_expires', false),
+                    ('cellbridge_repository_collaboration_pages', 'PK_repository_collaboration_pages', true),
+                    ('cellbridge_repository_collaboration_pages', 'IX_repository_collaboration_pages_version', false)
+                ) AS expected(table_name, index_name, is_primary)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM pg_index i JOIN pg_class idx ON idx.oid = i.indexrelid
+                    WHERE i.indrelid = to_regclass(expected.table_name) AND idx.relname = expected.index_name
+                        AND i.indisprimary = expected.is_primary AND i.indisvalid AND i.indpred IS NULL
                 )
             ) AND EXISTS (
                 SELECT 1 FROM pg_index index_definition
@@ -116,9 +141,9 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
         return context.Database.ExecuteSqlRawAsync("SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'", cancellationToken);
     }
 
-    private static Task<bool> ValidateDatabaseConfigurationAsync(CellBridgeDbContext context,
-        CancellationToken cancellationToken) => context.Database.SqlQueryRaw<bool>("""
-            SELECT count(*) = 1 AND bool_and(singleton AND version = 1)
+    private static Task<bool> ValidateDatabaseConfigurationAsync(CellBridgeDbContext context, int expectedVersion,
+        CancellationToken cancellationToken) => context.Database.SqlQuery<bool>($"""
+            SELECT count(*) = 1 AND bool_and(singleton AND version = {expectedVersion})
                 AND current_setting('fsync') = 'on' AS "Value"
             FROM cellbridge_schema
             """).SingleAsync(cancellationToken);

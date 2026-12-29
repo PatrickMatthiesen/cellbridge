@@ -16,7 +16,7 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261227120000_InitialNormalizedDocumentStorage";
+    public override string LastMigrationId => "20261229064851_AddRepositoryCollaboration";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -175,6 +175,71 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     .HasName("PK_repository_checkpoints");
 
                 b.ToTable("repository_checkpoints", "cellbridge_documents");
+            });
+
+        modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryCollaborationPageRow", b =>
+            {
+                b.Property<Guid>("ResourceId")
+                    .HasColumnType("uniqueidentifier");
+
+                b.Property<string>("Key")
+                    .HasMaxLength(80)
+                    .IsUnicode(false)
+                    .HasColumnType("varchar(80)")
+                    .UseCollation("Latin1_General_100_BIN2");
+
+                b.Property<int>("Page")
+                    .HasColumnType("int");
+
+                b.Property<byte[]>("Data")
+                    .HasMaxLength(65536)
+                    .HasColumnType("varbinary(max)");
+
+                b.Property<long>("Version")
+                    .HasColumnType("bigint");
+
+                b.HasKey("ResourceId", "Key", "Page")
+                    .HasName("PK_repository_collaboration_pages");
+
+                b.HasIndex("ResourceId", "Version")
+                    .HasDatabaseName("IX_repository_collaboration_pages_version");
+
+                b.ToTable("repository_collaboration_pages", "cellbridge_documents", t =>
+                    {
+                        t.HasCheckConstraint("CK_repository_collaboration_pages_data", "DATALENGTH([Data]) <= 65536");
+
+                        t.HasCheckConstraint("CK_repository_collaboration_pages_key", "DATALENGTH([Key]) > 0 AND ([Key] + ':') NOT LIKE '%[^A-Za-z0-9:-]%'");
+                    });
+            });
+
+        modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryCollaborationRow", b =>
+            {
+                b.Property<Guid>("ResourceId")
+                    .HasColumnType("uniqueidentifier");
+
+                b.Property<long>("ContentVersion")
+                    .HasColumnType("bigint");
+
+                b.Property<Guid>("Epoch")
+                    .HasColumnType("uniqueidentifier");
+
+                b.Property<DateTime?>("ExpiresUtc")
+                    .HasColumnType("datetime2");
+
+                b.Property<long>("Lifecycle")
+                    .HasColumnType("bigint");
+
+                b.Property<long>("Version")
+                    .IsConcurrencyToken()
+                    .HasColumnType("bigint");
+
+                b.HasKey("ResourceId")
+                    .HasName("PK_repository_collaboration");
+
+                b.HasIndex("ExpiresUtc")
+                    .HasDatabaseName("IX_repository_collaboration_expires");
+
+                b.ToTable("repository_collaboration", "cellbridge_documents");
             });
 
         modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryCoordinationRow", b =>
@@ -794,7 +859,7 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     new
                     {
                         Id = 1,
-                        Version = 1
+                        Version = 2
                     });
             });
 
@@ -806,6 +871,16 @@ partial class SqlServerDocumentDbContextModelSnapshot : ModelSnapshot
                     .OnDelete(DeleteBehavior.NoAction)
                     .IsRequired()
                     .HasConstraintName("FK_chunks_objects_Key");
+            });
+
+        modelBuilder.Entity("CellBridge.Storage.Shared.RepositoryCollaborationPageRow", b =>
+            {
+                b.HasOne("CellBridge.Storage.Shared.RepositoryCollaborationRow", null)
+                    .WithMany()
+                    .HasForeignKey("ResourceId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired()
+                    .HasConstraintName("FK_repository_collaboration_pages_room");
             });
 #pragma warning restore 612, 618
     }

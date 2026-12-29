@@ -6,8 +6,8 @@ public sealed class CellBridgeOptions
     /// <remarks>Requires stored grants or an immutable versioned policy, without an ordinary async provider or legacy access evaluator.</remarks>
     public bool EnableOfficeRealTime { get; set; } = true;
 
-    /// <summary>Enables the experimental single-host Office Collaboration Service.</summary>
-    public bool EnableExperimentalOfficeCollaboration { get; set; }
+    /// <summary>Allows Office clients to join a shared editing session over HTTPS. Enabled by default.</summary>
+    public bool EnableOfficeCollaboration { get; set; } = true;
 
     /// <summary>Discover notebooks by their readable Open Notebook.onetoc2 and accept an initial
     /// section publication from the index owner when they also have document creation rights.</summary>
@@ -72,8 +72,6 @@ public sealed class CellBridgeOptions
         ValidatePublicOrigin(PublicOrigin);
         if (DocumentLibraryId == Guid.Empty)
             throw new ArgumentException("Supply a stable, nonempty catalog GUID.", nameof(DocumentLibraryId));
-        if (EnableExperimentalOfficeCollaboration && multipleInstances)
-            throw new ArgumentException("Experimental Office Collaboration Service requires a single host.", nameof(EnableExperimentalOfficeCollaboration));
         if (EnableOfficeRealTime && multipleInstances)
         {
             if (string.IsNullOrWhiteSpace(OfficeRealTimeRedisConnectionString))

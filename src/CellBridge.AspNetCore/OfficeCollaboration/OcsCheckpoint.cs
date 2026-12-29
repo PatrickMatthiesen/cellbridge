@@ -18,7 +18,7 @@ internal sealed class OcsCheckpoint(CellBridgeDocumentService documents)
 
     internal async ValueTask<AcceptedSave?> PublishAsync(OfficeRealTimeAdmission admission, OcsTicket ticket,
         string client, Dictionary<string, CompressedPackagePart?> changes, OcsPresentation.Edit? presentation,
-        CancellationToken ct)
+        Func<CollaborationChange> prepareRoom, CancellationToken ct)
     {
         var head = admission.Control.Head;
         var provider = documents.Provider;
@@ -36,7 +36,7 @@ internal sealed class OcsCheckpoint(CellBridgeDocumentService documents)
         var actor = admission.Actor with
         {
             CollaborationScope = new(ticket.ResourceId, ticket.LifecycleGeneration, head.ContentVersion, ticket.PolicyBinding,
-                head.Path, ticket.ExpiresUtc),
+                head.Path, ticket.ExpiresUtc, prepareRoom()),
         };
         var attributes = new Dictionary<string, string>(StringComparer.Ordinal)
         {

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.WebUtilities;
@@ -20,8 +21,6 @@ internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
     private static readonly TimeSpan KeepAliveInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan DisconnectTimeout = TimeSpan.FromSeconds(30);
     private const int MaximumIncomingMessageBytes = 64 * 1024;
-    // A snapshot can contain 32 states of 64 KiB each. JSON string escaping
-    // can expand each state sixfold; leave room for the invocation envelope.
     private const int MaximumOutgoingMessageBytes = 16 * 1024 * 1024;
     private const int MaximumNegotiationsPerParticipant = 2;
     private const int MaximumNegotiationsPerSubject = 16;
@@ -245,9 +244,11 @@ internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
             !StringComparer.OrdinalIgnoreCase.Equals(hubValue.GetString(), "realtimechannelhub") ||
             !root.TryGetProperty("M", out JsonElement methodValue) ||
             methodValue.ValueKind != JsonValueKind.String || !root.TryGetProperty("A", out JsonElement arguments) ||
-            arguments.ValueKind != JsonValueKind.Array || !root.TryGetProperty("I", out JsonElement invocationId) ||
-            invocationId.ValueKind is not (JsonValueKind.String or JsonValueKind.Number) ||
-            (invocationId.ValueKind == JsonValueKind.String && string.IsNullOrEmpty(invocationId.GetString())))
+            arguments.ValueKind != JsonValueKind.Array || !root.TryGetProperty("I", out JsonElement id) ||
+            id.ValueKind is not (JsonValueKind.String or JsonValueKind.Number))
+            throw new InvalidDataException("Unsupported Office collaboration invocation.");
+        object invocationId = id.ValueKind == JsonValueKind.String ? id.GetString()! : id;
+        if (invocationId is string { Length: 0 })
             throw new InvalidDataException("Unsupported Office collaboration invocation.");
         string method = methodValue.GetString()!;
         string loggedMethod = method.Length <= 64 && method.All(char.IsAsciiLetter) ? method : "<invalid>";
@@ -540,47 +541,158 @@ internal sealed class OfficeClassicSignalR(IOfficeRealTimeSessionStore sessions,
         }
     }
 
-    private sealed class ClassicSocketSender(WebSocket socket, string hubName, string cursor) : IDisposable
+    internal sealed class ClassicSocketSender(WebSocket socket, string hubName, string cursor) : IDisposable
     {
+        private static readonly JsonSerializerOptions SendJsonOptions = new()
+        {
+            Converters = { new SegmentedStringConverter() },
+        };
+
         private readonly SemaphoreSlim _sendLock = new(1, 1);
         private readonly TaskCompletionSource _initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _sequence;
         internal async Task SendAsync(string method, object?[] arguments, CancellationToken cancellationToken)
         {
             await _initialized.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            await SendFrameAsync(new { C = NextCursor(), M = new[] { new { H = hubName, M = method, A = arguments } } },
+            await SendMessageAsync(new { C = NextCursor(), M = new[] { new { H = hubName, M = method, A = arguments } } },
                 cancellationToken).ConfigureAwait(false);
         }
         internal Task SendInitializationAsync(CancellationToken cancellationToken) =>
             SendInitializationCoreAsync(cancellationToken);
         private async Task SendInitializationCoreAsync(CancellationToken cancellationToken)
         {
-            await SendFrameAsync(new { C = cursor, M = Array.Empty<object>(), S = 1 }, cancellationToken).ConfigureAwait(false);
+            await SendMessageAsync(new { C = cursor, M = Array.Empty<object>(), S = 1 }, cancellationToken).ConfigureAwait(false);
             _initialized.TrySetResult();
         }
         internal Task SendKeepAliveAsync(CancellationToken cancellationToken) =>
-            SendFrameAsync(new { }, cancellationToken);
-        internal Task SendResultAsync(JsonElement id, object? result, CancellationToken cancellationToken) =>
-            SendFrameAsync(new { I = id, R = result }, cancellationToken);
-        internal Task SendVoidResultAsync(JsonElement id, CancellationToken cancellationToken) =>
-            SendFrameAsync(new { I = id }, cancellationToken);
-        internal Task SendFailureAsync(JsonElement id, string error, CancellationToken cancellationToken) =>
-            SendFrameAsync(new { I = id, E = error }, cancellationToken);
+            SendMessageAsync(new { }, cancellationToken);
+        internal Task SendResultAsync(object id, object? result, CancellationToken cancellationToken) =>
+            SendMessageAsync(new { I = id, R = result }, cancellationToken);
+        internal Task SendVoidResultAsync(object id, CancellationToken cancellationToken) =>
+            SendMessageAsync(new { I = id }, cancellationToken);
+        internal Task SendFailureAsync(object id, string error, CancellationToken cancellationToken) =>
+            SendMessageAsync(new { I = id, E = error }, cancellationToken);
         internal Task SendErrorAsync(string error, CancellationToken cancellationToken) =>
-            SendFrameAsync(new { E = error }, cancellationToken);
+            SendMessageAsync(new { E = error }, cancellationToken);
 
         private string NextCursor() => "d-" + cursor[2..cursor.IndexOf('|')] + "|i=" + Interlocked.Increment(ref _sequence);
 
-        private async Task SendFrameAsync<T>(T message, CancellationToken cancellationToken)
+        private async Task SendMessageAsync<T>(T message, CancellationToken cancellationToken)
         {
-            if (socket.State != WebSocketState.Open) throw new WebSocketException("The collaboration socket is closed.");
-            byte[] json = JsonSerializer.SerializeToUtf8Bytes(message);
-            if (json.Length > MaximumOutgoingMessageBytes) throw new WebSocketException("The collaboration message exceeds the configured limit.");
             await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try { await socket.SendAsync(json, WebSocketMessageType.Text, true, cancellationToken).ConfigureAwait(false); }
+            try
+            {
+                if (socket.State != WebSocketState.Open) throw new WebSocketException("The collaboration socket is closed.");
+
+                // Finish and check the entire JSON message before sending its first frame.
+                using var buffer = new OutgoingMessageBuffer(cancellationToken);
+                var writer = new Utf8JsonWriter(buffer);
+                JsonSerializer.Serialize(writer, message, SendJsonOptions);
+                writer.Dispose();
+                await buffer.SendAsync(socket).ConfigureAwait(false);
+            }
             finally { _sendLock.Release(); }
         }
 
         public void Dispose() => _sendLock.Dispose();
+    }
+
+    private sealed class SegmentedStringConverter : JsonConverter<string>
+    {
+        // A whole string token can need hundreds of KiB of contiguous space after escaping.
+        private const int ChunkChars = 1024;
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)
+        {
+            var remaining = value.AsSpan();
+            while (remaining.Length > ChunkChars)
+            {
+                writer.WriteStringValueSegment(remaining[..ChunkChars], isFinalSegment: false);
+                remaining = remaining[ChunkChars..];
+            }
+            writer.WriteStringValueSegment(remaining, isFinalSegment: true);
+        }
+
+        public override void WriteAsPropertyName(Utf8JsonWriter writer, string value, JsonSerializerOptions options) =>
+            writer.WritePropertyName(value);
+
+        public override string Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class OutgoingMessageBuffer(CancellationToken cancellationToken) : IBufferWriter<byte>, IDisposable
+    {
+        private const int PageBytes = 64 * 1024;
+        private readonly List<(byte[] Bytes, int Length)> _pages = [];
+        private int _length;
+
+        public void Advance(int count)
+        {
+            if (count == 0) return;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (count > MaximumOutgoingMessageBytes - _length)
+                throw new WebSocketException("The collaboration message exceeds the configured limit.");
+
+            var (bytes, length) = _pages[^1];
+            if ((uint)count > (uint)(bytes.Length - length)) throw new ArgumentOutOfRangeException(nameof(count));
+            _pages[^1] = (bytes, length + count);
+            _length += count;
+        }
+
+        public Memory<byte> GetMemory(int sizeHint)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
+            if (sizeHint > PageBytes)
+                throw new WebSocketException("A collaboration JSON token exceeds the frame buffer size.");
+
+            if (_pages.Count > 0)
+            {
+                var (bytes, length) = _pages[^1];
+                if (bytes.Length - length >= Math.Max(sizeHint, 1)) return bytes.AsMemory(length);
+                if (length == 0)
+                {
+                    _pages.RemoveAt(_pages.Count - 1);
+                    ArrayPool<byte>.Shared.Return(bytes, clearArray: true);
+                }
+            }
+
+            // Writer size hints can overestimate the actual output. Check the limit in Advance.
+            int pageSize = _pages.Count == 0 ? Math.Max(1024, sizeHint) : PageBytes;
+            byte[] page = ArrayPool<byte>.Shared.Rent(pageSize);
+            _pages.Add((page, 0));
+            return page;
+        }
+
+        public Span<byte> GetSpan(int sizeHint) => GetMemory(sizeHint).Span;
+
+        internal async Task SendAsync(WebSocket socket)
+        {
+            bool fragmented = false;
+            try
+            {
+                for (int i = 0; i < _pages.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var (bytes, length) = _pages[i];
+                    bool final = i == _pages.Count - 1;
+                    fragmented |= !final;
+                    await socket.SendAsync(bytes.AsMemory(0, length), WebSocketMessageType.Text, final,
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch when (fragmented)
+            {
+                // Another message cannot follow an unfinished fragmented message.
+                socket.Abort();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (var (bytes, _) in _pages) ArrayPool<byte>.Shared.Return(bytes, clearArray: true);
+            _pages.Clear();
+        }
     }
 }

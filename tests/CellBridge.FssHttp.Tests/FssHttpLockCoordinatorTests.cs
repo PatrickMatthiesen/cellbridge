@@ -124,12 +124,12 @@ public sealed class FssHttpLockCoordinatorTests
     }
 
     [Fact]
-    public void CoauthorExitReplayHistoryHasPerSessionParticipantLimit()
+    public void CoauthorExitReplayHistoryCannotBlockNewParticipants()
     {
         var document = NewDocument();
         var coordinator = FssHttpLockCoordinator.For(document, TestActor.Value.Identity);
         var schema = Guid.NewGuid().ToString();
-        var clients = Enumerable.Range(0, CoordinationState.MaxCoauthorSessionParticipants)
+        var clients = Enumerable.Range(0, CoordinationState.MaxCoauthorExitReceipts + 12)
             .Select(_ => Guid.NewGuid()).ToArray();
         FssHttpSubRequest Session(Guid client, string operation) => Request(
             ("ClientID", client.ToString()), ("SchemaLockID", schema), ("CoauthRequestType", operation));
@@ -141,22 +141,16 @@ public sealed class FssHttpLockCoordinatorTests
             Assert.Equal(LockOperationResult.Released,
                 coordinator.ApplyCoauthSession(document, Session(client, "ExitCoauthoring"), new()));
 
-        var overflow = new FssHttpSubResponse();
-        Assert.Equal(LockOperationResult.Conflict,
-            coordinator.ApplyCoauthSession(document, Session(Guid.NewGuid(), "JoinCoauthoring"), overflow));
-        Assert.Equal("FileAlreadyLockedOnServer", overflow.ErrorCode);
+        var exits = coordinator.Capture().DeletedCoauthorParticipants;
+        Assert.Equal(CoordinationState.MaxCoauthorExitReceipts, exits.Length);
+        Assert.DoesNotContain(exits, item => Guid.Parse(item.Client) == clients[0]);
+        Assert.Contains(exits, item => Guid.Parse(item.Client) == clients[^2]);
         var anotherActor = new SubjectIdentity("another-subject", "another", "Another");
         var otherCoordinator = FssHttpLockCoordinator.Restore(document, coordinator.Capture(),
             DateTime.UtcNow, anotherActor);
-        Assert.Equal(LockOperationResult.Conflict,
+        Assert.Equal(LockOperationResult.Granted,
             otherCoordinator.ApplyCoauthSession(document, Session(Guid.NewGuid(), "JoinCoauthoring"), new()));
-        coordinator = FssHttpLockCoordinator.For(document, TestActor.Value.Identity);
-        Assert.Equal(CoordinationState.MaxCoauthorSessionParticipants - 1,
-            coordinator.Capture().DeletedCoauthorParticipants.Length);
-        Assert.Equal(LockOperationResult.Released,
-            coordinator.ApplyCoauthSession(document, Session(clients[^1], "ExitCoauthoring"), new()));
-        Assert.Equal(CoordinationState.MaxCoauthorSessionParticipants,
-            coordinator.Capture().DeletedCoauthorParticipants.Length);
+        Assert.Equal(2, otherCoordinator.Capture().CoauthorClients.Length);
     }
 
     [Fact]

@@ -13,6 +13,23 @@ internal sealed class RepositoryHeadRow
     public bool DeliveryBlocked { get; set; }
     public required string Json { get; set; }
 }
+internal sealed class RepositoryCollaborationRow
+{
+    public Guid ResourceId { get; set; }
+    public Guid Epoch { get; set; }
+    public long Version { get; set; }
+    public long Lifecycle { get; set; }
+    public long ContentVersion { get; set; }
+    public DateTime? ExpiresUtc { get; set; }
+}
+internal sealed class RepositoryCollaborationPageRow
+{
+    public Guid ResourceId { get; set; }
+    public required string Key { get; set; }
+    public int Page { get; set; }
+    public long Version { get; set; }
+    public byte[]? Data { get; set; }
+}
 internal sealed class RepositoryCoordinationRow
 {
     public Guid ResourceId { get; set; }

@@ -7,12 +7,18 @@ namespace CellBridge.AspNetCore;
 
 // The native serializer represents an optional value as an array of zero or one elements.
 internal sealed record OcsItem(string Key, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] OcsValue[]? Value);
-internal sealed record OcsValue(string BlobReference, long BlobSize, string Attributes);
+internal sealed record OcsValue(string BlobReference, long BlobSize,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Attributes);
 internal sealed record OcsStoredPart(OcsValue Value, OcsBlob Blob, uint ExpandedBytes);
 
-internal sealed record OcsManifest(Dictionary<string, OcsValue> Entries, OcsPresentation? Presentation) : IDisposable
+internal sealed record OcsManifest(Dictionary<string, OcsValue> Entries, OcsPresentation? Presentation,
+    OcsWord? Word = null) : IDisposable
 {
-    public void Dispose() => Presentation?.Dispose();
+    public void Dispose()
+    {
+        Presentation?.Dispose();
+        Word?.Dispose();
+    }
 }
 
 /// <summary>Holds the immutable package cursor and any room pages until response delivery finishes.</summary>
@@ -31,8 +37,21 @@ internal sealed class OcsReadLease : IAsyncDisposable
 /// <summary>Serves the original ZIP payload of each part, excluding its local header and descriptor.</summary>
 internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget) : IDisposable
 {
-    internal OcsPresentationCatalog Presentations { get; } = new(provider, budget);
-    public void Dispose() => Presentations.Dispose();
+    private OcsPresentationCatalog Presentations { get; } = new(provider, budget);
+    private OcsWordCatalog Documents { get; } = new(provider, budget);
+
+    internal ValueTask<bool> CanOpenAsync(DocumentHead head, CancellationToken ct)
+    {
+        if (head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase)) return Documents.CanOpenAsync(head, ct);
+        if (head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase)) return Presentations.CanOpenAsync(head, ct);
+        return ValueTask.FromResult(true);
+    }
+
+    public void Dispose()
+    {
+        Presentations.Dispose();
+        Documents.Dispose();
+    }
 
     internal async ValueTask<OcsManifest> ReadManifestAsync(DocumentHead head, CancellationToken ct)
     {
@@ -42,6 +61,8 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
             throw new OcsUnsupportedException();
 
         bool slides = head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase);
+        bool word = head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase);
+        string prefix = slides ? "" : word ? "pkg/" : "main/";
         var entries = new Dictionary<string, OcsValue>(zip.Entries.Length, StringComparer.Ordinal);
         var digests = new Dictionary<string, string>(StringComparer.Ordinal);
         bool useStoredIds = zip.HasVerifiedCollaborationIds(head.Package);
@@ -63,7 +84,7 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
                 throw new InvalidDataException("Ambiguous OCS part identifier.");
             var attributes = new OcsZipAttributes(entry.CompressionMethod, entry.Crc32,
                 checked((uint)entry.UncompressedBytes), checked((uint)entry.CompressedSize));
-            entries.Add(slides ? entry.FullName : "main/" + entry.FullName, new(id, entry.CompressedSize, attributes.Encode()));
+            entries.Add(prefix + entry.FullName, new(id, entry.CompressedSize, attributes.Encode()));
         }
         OcsPresentation? presentation = null;
         if (slides)
@@ -71,7 +92,7 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
             var aliases = await Presentations.GetAsync(head, chunks, zip, ct);
             presentation = await OcsPresentation.CreateAsync(chunks, zip, entries, aliases, budget, ct);
         }
-        return new(entries, presentation);
+        return new(entries, presentation, word ? await Documents.OpenAsync(head.ResourceId, chunks, zip, entries, ct) : null);
     }
 
     internal async ValueTask<OcsReply> ReadAsync(OcsRoom room, DocumentHead head, List<OcsItem> items,
@@ -93,7 +114,8 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
                     continue;
 
                 var name = OcsFrameCodec.BlobReferenceToFrameName(value.BlobReference);
-                var part = room.Alternate.GetValueOrDefault(item.Key) ?? room.Presentation?.GetOverride(item.Key);
+                var part = room.Alternate.GetValueOrDefault(item.Key) ?? room.Presentation?.GetOverride(item.Key)
+                    ?? room.Word?.GetOverride(item.Key);
                 if (part is not null)
                 {
                     lease.Retained.Add(part.Blob.Retain());
@@ -108,7 +130,7 @@ internal sealed class OcsPackage(StorageProvider provider, OcsBlobBudget budget)
                     index = zip.Entries.ToDictionary(e => e.FullName, StringComparer.Ordinal);
                     if (provider.Content is IContentBatchReader) selected = [];
                 }
-                var path = room.Presentation?.HostName(item.Key) ?? item.Key[5..];
+                var path = room.Presentation?.HostName(item.Key) ?? item.Key[(room.Word is null ? 5 : 4)..];
                 if (!index.TryGetValue(path, out var entry) || entry.CompressedSize != value.BlobSize)
                     return new(409);
                 selected?.Add(PayloadRange(entry));

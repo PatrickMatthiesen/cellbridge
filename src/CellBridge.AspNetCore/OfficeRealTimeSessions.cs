@@ -19,9 +19,8 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
     private readonly OfficeRealTimeExpiryTimer _expiry;
     private const int SendGroupSize = 4;
     private readonly SemaphoreSlim _sendSlots = new(16, 16);
+    private readonly SemaphoreSlim _snapshotSlots = new(4, 4);
     private long captureSequence;
-    private const int MaxConnections = 128;
-    private const int MaxDocumentConnections = 32;
     private const int MaxSubjectConnections = 8;
     private const int MaxPayloadBytes = 64 * 1024;
     private static readonly TimeSpan DispatchTimeout = TimeSpan.FromSeconds(5);
@@ -36,6 +35,8 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
     private readonly object _sync = new();
     private readonly Dictionary<RoomKey, Room> _rooms = [];
     private readonly Dictionary<string, Connection> _connections = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _subjectCounts = new(StringComparer.Ordinal);
+    private readonly OfficeRealTimeTicketExpirations _ticketExpirations = new();
 
     public OfficeRealTimeSessionStore(IOfficeRealTimeAuthorizer authorizer,
         IHubContext<OfficeRealTimeHub> hubContext, TimeProvider? timeProvider = null,
@@ -47,7 +48,7 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
         time = timeProvider ?? TimeProvider.System;
         this.captures = captures;
         this.logger = logger;
-        collaborationEnabled = options?.EnableExperimentalOfficeCollaboration == true;
+        collaborationEnabled = options?.EnableOfficeCollaboration ?? true;
         _expiry = new(time, () => _ = ExpireIdleConnectionsAsync());
     }
 
@@ -95,29 +96,24 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
             Connection? replaced = null;
             lock (_sync)
             {
-                if (IsExpired(ticket)) return false;
+                if (IsExpired(ticket) || _connections.ContainsKey(context.ConnectionId)) return false;
+                string subject = ticket.Actor.Identity.Subject;
                 string clientKey = ClientKey(ticket.ClientId);
                 if (room.Clients.TryGetValue(clientKey, out string? currentId) &&
                     _connections.TryGetValue(currentId, out Connection? current))
                 {
-                    if (!StringComparer.Ordinal.Equals(current.Ticket.Actor.Identity.Subject, ticket.Actor.Identity.Subject))
+                    if (!StringComparer.Ordinal.Equals(current.Ticket.Actor.Identity.Subject, subject))
                         return false;
                     replaced = current;
-                    RemoveConnectionLocked(current);
                 }
 
-                int total = _connections.Count;
-                int documentCount = room.Connections.Count;
-                int subjectCount = _connections.Values.Count(x =>
-                    StringComparer.Ordinal.Equals(x.Ticket.Actor.Identity.Subject, ticket.Actor.Identity.Subject));
-                if (total >= MaxConnections || documentCount >= MaxDocumentConnections || subjectCount >= MaxSubjectConnections)
-                {
-                    if (replaced is not null) RestoreConnectionLocked(room, replaced);
-                    return false;
-                }
+                if (replaced is not null) RemoveConnectionLocked(replaced);
+                else if (_subjectCounts.GetValueOrDefault(subject) >= MaxSubjectConnections) return false;
 
                 Connection connection = new(ticket, context, room, key);
                 _connections.Add(context.ConnectionId, connection);
+                _subjectCounts[subject] = _subjectCounts.GetValueOrDefault(subject) + 1;
+                _ticketExpirations.Add(ticket, context.ConnectionId);
                 room.Connections.Add(context.ConnectionId);
                 room.Clients[clientKey] = context.ConnectionId;
                 if (replaced is not null && room.Presence.TryGetValue(clientKey, out Presence? existingPresence) &&
@@ -165,7 +161,9 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
                     latest.Ticket != currentTicket || !IsCurrentConnectionLocked(latest) ||
                     IsExpired(currentTicket) || IsExpired(renewedTicket))
                     return false;
+                _ticketExpirations.Remove(currentTicket, connectionId);
                 latest.Ticket = renewedTicket;
+                _ticketExpirations.Add(renewedTicket, connectionId);
                 return true;
             }
         }
@@ -182,8 +180,11 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
         Room? room = GetRoomForConnection(connectionId, ticket);
         if (room is null) return [];
         if (!await EnterRoomAsync(room, cancellationToken).ConfigureAwait(false)) return [];
+        bool snapshotSlot = false;
         try
         {
+            await _snapshotSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+            snapshotSlot = true;
             List<(string Key, string Payload, Connection Source)> snapshot;
             lock (_sync)
             {
@@ -196,11 +197,9 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
 
             while (true)
             {
-                var checks = new List<OfficeRealTimeTicketCheck> { new(ticket, DocumentAccess.Read, true) };
-                checks.AddRange(snapshot.Select(entry => new OfficeRealTimeTicketCheck(entry.Source.Ticket,
-                    DocumentAccess.Read, true)));
-                var allowed = await authorizer.AuthorizeTogetherAsync(checks, cancellationToken).ConfigureAwait(false);
-                if (allowed.Length != checks.Count || !allowed[0])
+                var allowed = await authorizer.AuthorizeSnapshotAsync(ticket,
+                    snapshot.Select(entry => entry.Source.Ticket).ToArray(), cancellationToken).ConfigureAwait(false);
+                if (allowed is null)
                 {
                     Connection? requester;
                     lock (_sync) _connections.TryGetValue(connectionId, out requester);
@@ -212,7 +211,7 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
                 for (int i = 0; i < snapshot.Count; i++)
                 {
                     var entry = snapshot[i];
-                    if (!allowed[i + 1] || IsExpired(entry.Source.Ticket))
+                    if (!allowed[i] || IsExpired(entry.Source.Ticket))
                     {
                         RemoveDenied(entry.Source, ref departures);
                         cleaned = true;
@@ -224,7 +223,7 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
                         await DeliverDeparturesAsync(room, departures, cancellationToken).ConfigureAwait(false);
                     // Cleanup can await recipient authorization and network delivery. Remove the
                     // departed sources and obtain a new common permission snapshot afterward.
-                    // Each pass removes at least one source, so the room bound also bounds retries.
+                    cancellationToken.ThrowIfCancellationRequested();
                     lock (_sync) snapshot.RemoveAll(entry => !IsCurrentConnectionLocked(entry.Source));
                     continue;
                 }
@@ -242,7 +241,11 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
                 }
             }
         }
-        finally { ExitRoom(room); }
+        finally
+        {
+            if (snapshotSlot) _snapshotSlots.Release();
+            ExitRoom(room);
+        }
     }
 
     public async Task<bool> UpdatePresenceAsync(OfficeRealTimeTicket ticket, string connectionId,
@@ -294,22 +297,10 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
                 if (root.EnumerateObject().Any()) return false;
                 return await AuthorizeSenderAsync(ticket, connectionId, DocumentAccess.Read, cancellationToken).ConfigureAwait(false);
             }
-            // Native Excel reports receive latency on channel 4. This is local
-            // telemetry, not a server-change notification to relay to peers.
             if (channel == 4)
             {
-                if (root.EnumerateObject().Count() != 2 ||
-                    !root.TryGetProperty("Id", out var reportId) || reportId.ValueKind != JsonValueKind.String ||
-                    !Guid.TryParse(reportId.GetString(), out var id)) return false;
-                // Excel also reports a completed OCS save here. Only the file
-                // graph commit can advance the document, never a client report.
-                if (collaborationEnabled && id != Guid.Empty &&
-                    root.TryGetProperty("OnBehalfOfOcs", out var ocs) && ocs.ValueKind == JsonValueKind.True)
-                    return await AuthorizeSenderAsync(ticket, connectionId, DocumentAccess.Write, cancellationToken).ConfigureAwait(false);
-                if (!root.TryGetProperty("TD", out var delay) || delay.ValueKind != JsonValueKind.Number ||
-                    !delay.TryGetInt32(out var milliseconds) || milliseconds < 0)
-                    return false;
-                if (!await AuthorizeAsync(ticket, DocumentAccess.Read, true, cancellationToken).ConfigureAwait(false))
+                if (!OfficeRealTimeExcelNotificationValidator.TryGetReportAccess(root, collaborationEnabled, out var reportAccess) ||
+                    !await AuthorizeAsync(ticket, reportAccess, true, cancellationToken).ConfigureAwait(false))
                     return false;
                 lock (_sync)
                     return !IsExpired(ticket) && _connections.TryGetValue(connectionId, out var connection) &&
@@ -348,33 +339,40 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
 
     private async Task PruneExpiredConnectionsAsync(CancellationToken cancellationToken)
     {
-        List<Departure> departures = [];
+        List<Connection> expired = [];
+        Dictionary<Room, List<string>> departureKeys = [];
         lock (_sync)
         {
             var now = time.GetUtcNow();
-            var earliest = DateTimeOffset.MaxValue;
-            // Dictionary permits removal during enumeration.
-            foreach (var connection in _connections.Values)
+            while (_ticketExpirations.TryGetExpired(now, out var connectionId))
             {
-                if (connection.Ticket.ExpiresUtc <= now) departures.Add(RemoveForDepartureLocked(connection));
-                else if (connection.Ticket.ExpiresUtc < earliest) earliest = connection.Ticket.ExpiresUtc;
+                var connection = _connections[connectionId];
+                expired.Add(connection);
+                var room = connection.Room;
+                if (!RemoveWithPresenceLocked(connection))
+                {
+                    RemoveEmptyRoomLocked(room.Key, room);
+                    continue;
+                }
+                if (!departureKeys.TryGetValue(room, out var keys))
+                {
+                    room.Leases++;
+                    departureKeys.Add(room, keys = []);
+                }
+                keys.Add(ClientKey(connection.Ticket.ClientId));
             }
-            _expiry.Schedule(earliest);
+            _expiry.Schedule(_ticketExpirations.Next);
         }
-        foreach (var departure in departures) departure.Connection.Context.Abort();
-        int next = 0;
+        foreach (var connection in expired) connection.Context.Abort();
+        var departures = new Queue<KeyValuePair<Room, List<string>>>(departureKeys);
         try
         {
-            while (next < departures.Count)
-                await AnnounceDepartureAsync(departures[next++], cancellationToken).ConfigureAwait(false);
+            while (departures.TryDequeue(out var entry))
+                await AnnounceDeparturesAsync(entry.Key, entry.Value, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            while (next < departures.Count)
-            {
-                var connection = departures[next++].Connection;
-                ReleaseRoomLease(connection.Key, connection.Room);
-            }
+            foreach (var entry in departures) ReleaseRoomLease(entry.Key.Key, entry.Key);
         }
     }
 
@@ -403,17 +401,22 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
             ReleaseRoomLease(connection.Key, connection.Room);
             return;
         }
-        if (!await EnterRoomAsync(connection.Room, cancellationToken).ConfigureAwait(false)) return;
+        await AnnounceDeparturesAsync(connection.Room, [ClientKey(connection.Ticket.ClientId)], cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task AnnounceDeparturesAsync(Room room, List<string> clientKeys, CancellationToken cancellationToken)
+    {
+        if (!await EnterRoomAsync(room, cancellationToken).ConfigureAwait(false)) return;
         try
         {
-            string clientKey = ClientKey(connection.Ticket.ClientId);
-            lock (_sync)
-                if (connection.Room.Presence.ContainsKey(clientKey)) return;
-            await DeliverDeparturesAsync(connection.Room, [clientKey], cancellationToken).ConfigureAwait(false);
+            lock (_sync) clientKeys.RemoveAll(room.Presence.ContainsKey);
+            if (clientKeys.Count > 0)
+                await DeliverDeparturesAsync(room, clientKeys, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (OfficeRealTimeBusyException) { }
-        finally { ExitRoom(connection.Room); }
+        finally { ExitRoom(room); }
     }
 
     private async Task<bool> RelayAsync(OfficeRealTimeTicket ticket, string connectionId,
@@ -434,20 +437,27 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
     }
 
     private Task<bool> DeliverDeparturesAsync(Room room, List<string> departures, CancellationToken cancellationToken) =>
-        DeliverAsync(room, "presenceUpdated", [new Dictionary<string, string>(), departures.ToArray()], null, cancellationToken);
+        DeliverAsync(room, "presenceUpdated", [], null, cancellationToken, pendingDepartures: new(departures));
 
     private async Task<bool> DeliverAsync(Room room, string method, object?[] args, string? excludedConnectionId,
-        CancellationToken cancellationToken, DocumentAccess senderAccess = DocumentAccess.Read)
+        CancellationToken cancellationToken, DocumentAccess senderAccess = DocumentAccess.Read,
+        Queue<string>? pendingDepartures = null)
     {
         Connection? sender = null;
         lock (_sync)
             if (excludedConnectionId is not null && !_connections.TryGetValue(excludedConnectionId, out sender)) return false;
 
         bool delivered = true;
-        // Keep event order under the room gate. Each additional departure
-        // wave removes at least one of the original 32 members, without recursion.
+        // Keep event order under the room gate. Each additional departure wave
+        // removes at least one member and shares the original dispatch deadline.
         while (true)
         {
+            if (pendingDepartures is { Count: > 0 })
+            {
+                var batch = new string[Math.Min(pendingDepartures.Count, IOfficeRealTimeAuthorizer.BatchSize)];
+                for (int i = 0; i < batch.Length; i++) batch[i] = pendingDepartures.Dequeue();
+                args = [new Dictionary<string, string>(), batch];
+            }
             List<string>? departures = null;
             List<Connection> recipients;
             lock (_sync)
@@ -508,10 +518,14 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
                 finally { if (reserved > 0) _sendSlots.Release(reserved); }
             }
 
-            if (departures is null) return delivered;
+            if (departures is not null)
+            {
+                pendingDepartures ??= new();
+                foreach (var client in departures) pendingDepartures.Enqueue(client);
+            }
+            if (pendingDepartures is not { Count: > 0 }) return delivered;
             sender = null;
             method = "presenceUpdated";
-            args = [new Dictionary<string, string>(), departures.ToArray()];
         }
     }
 
@@ -689,25 +703,28 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
         lock (_sync)
         {
             room.Leases--;
-            if (room.Leases == 0 && room.Connections.Count == 0 && _rooms.TryGetValue(key, out Room? current) && ReferenceEquals(current, room))
-                _rooms.Remove(key);
+            RemoveEmptyRoomLocked(key, room);
         }
+    }
+
+    private void RemoveEmptyRoomLocked(RoomKey key, Room room)
+    {
+        if (room.Leases == 0 && room.Connections.Count == 0 && _rooms.TryGetValue(key, out Room? current) &&
+            ReferenceEquals(current, room)) _rooms.Remove(key);
     }
 
     private void RemoveConnectionLocked(Connection connection)
     {
         _connections.Remove(connection.Context.ConnectionId);
+        _ticketExpirations.Remove(connection.Ticket, connection.Context.ConnectionId);
+        string subject = connection.Ticket.Actor.Identity.Subject;
+        int remaining = _subjectCounts[subject] - 1;
+        if (remaining == 0) _subjectCounts.Remove(subject);
+        else _subjectCounts[subject] = remaining;
         connection.Room.Connections.Remove(connection.Context.ConnectionId);
         string key = ClientKey(connection.Ticket.ClientId);
         if (connection.Room.Clients.TryGetValue(key, out string? id) && StringComparer.Ordinal.Equals(id, connection.Context.ConnectionId))
             connection.Room.Clients.Remove(key);
-    }
-
-    private void RestoreConnectionLocked(Room room, Connection connection)
-    {
-        _connections[connection.Context.ConnectionId] = connection;
-        room.Connections.Add(connection.Context.ConnectionId);
-        room.Clients[ClientKey(connection.Ticket.ClientId)] = connection.Context.ConnectionId;
     }
 
     private bool IsCurrentConnectionLocked(Connection connection) =>

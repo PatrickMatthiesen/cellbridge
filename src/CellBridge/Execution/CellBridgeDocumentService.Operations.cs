@@ -53,7 +53,7 @@ public sealed partial class CellBridgeDocumentService
     };
 
     private static FsshttpbResponse ShapeGeneratedPartition(FsshttpbResponse response, DocumentPartition partition,
-        FsshttpbCellSubRequest operation)
+        FsshttpbCellSubRequest operation, bool includeKnownIndex)
     {
         var controls = operation.Data as QueryChangesSubRequestData;
         if (!FileQueryResponseBuilder.Supports(controls, partition.ProtocolIdentity.CellId))
@@ -62,7 +62,7 @@ public sealed partial class CellBridgeDocumentService
             return response;
         var elements = response.DataElementPackage.DataElements;
         var selection = FileQueryResponseBuilder.Select(elements, data.StorageIndexExtendedGuid,
-            partition.ProtocolIdentity.CellId, data.CellKnowledgeTo, controls);
+            partition.ProtocolIdentity.CellId, data.CellKnowledgeTo, controls, includeKnownIndex: includeKnownIndex);
         return FileQueryResponseBuilder.Build(operation.RequestId, selection,
             elements.Where(e => selection.PayloadIds.Contains(e.DataElementExtendedGuid)), controls);
     }

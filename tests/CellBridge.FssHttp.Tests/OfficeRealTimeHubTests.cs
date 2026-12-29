@@ -541,12 +541,12 @@ public sealed class OfficeRealTimeHubTests
     }
 
     [Fact]
-    public async Task Excel_collaboration_save_reports_require_opt_in_and_write_access_and_stay_local()
+    public async Task Excel_collaboration_save_reports_require_collaboration_and_write_access_and_stay_local()
     {
         const string report = """{"Id":"{1CD3F263-C528-40EB-923A-12E70A96D984}","OnBehalfOfOcs":true}""";
         foreach (bool enabled in new[] { false, true })
         {
-            Fixture f = new(options: new CellBridgeOptions { EnableExperimentalOfficeCollaboration = enabled });
+            Fixture f = new(options: enabled ? new CellBridgeOptions() : new CellBridgeOptions { EnableOfficeCollaboration = false });
             using var store = f.Store;
             var sender = await f.Connect(Guid.NewGuid(), 1, "sender");
             await f.Connect(sender.Ticket.ResourceId, 1, "peer");
@@ -604,15 +604,60 @@ public sealed class OfficeRealTimeHubTests
     }
 
     [Fact]
-    public async Task Enforces_per_document_and_global_connection_limits()
+    public async Task Large_room_delivers_to_readers_and_writers_and_returns_complete_authorized_presence()
     {
         Fixture f = new();
+        using var store = f.Store;
         Guid firstResource = Guid.NewGuid();
-        for (int i = 0; i < 32; i++) await f.Connect(firstResource, 1, "doc-" + i);
-        Assert.False((await f.Connect(firstResource, 1, "doc-overflow", expectSuccess: false)).IsConnected);
+        var sender = await f.Connect(firstResource, 1, "writer");
+        var peers = new List<Connected>();
+        for (int i = 0; i < 133; i++)
+        {
+            string subject = "peer-" + i;
+            if (i % 2 == 0) f.Authorizer.DeniedWriteSubjects.Add(subject);
+            peers.Add(await f.Connect(firstResource, 1, subject));
+        }
+        await f.Connect(Guid.NewGuid(), 1, "other-room");
+        foreach (var peer in peers)
+            Assert.True(await store.UpdatePresenceAsync(peer.Ticket, peer.Context.ConnectionId, "{}", default));
 
-        for (int i = 0; i < 96; i++) await f.Connect(Guid.NewGuid(), 1, "global-" + i);
-        Assert.False((await f.Connect(Guid.NewGuid(), 1, "global-overflow", expectSuccess: false)).IsConnected);
+        f.Authorizer.DeniedSubjects.Add(peers[0].Ticket.Actor.Identity.Subject);
+        f.Authorizer.DeniedSubjects.Add(peers[^1].Ticket.Actor.Identity.Subject);
+        f.Authorizer.BatchSizes.Clear();
+        var snapshot = await store.GetCompletePresenceStateAsync(sender.Ticket, sender.Context.ConnectionId, default);
+        var expected = peers.Skip(1).SkipLast(1).ToArray();
+        Assert.Equal(expected.Select(peer => ClientKey(peer.Ticket.ClientId)).Order(), snapshot.Keys.Order());
+        Assert.Contains(IOfficeRealTimeAuthorizer.BatchSize + 1, f.Authorizer.BatchSizes);
+        Assert.All(f.Authorizer.BatchSizes, size => Assert.InRange(size, 1, IOfficeRealTimeAuthorizer.BatchSize + 1));
+        Assert.True(peers[0].Context.Aborted);
+        Assert.True(peers[^1].Context.Aborted);
+
+        f.Clients.Calls.Clear();
+        const string payload = """{"Version":2,"ClientType":0,"PresenceType":3,"SeqNum":1,"SessionId":"session"}""";
+        Assert.True(await store.SendUpdateNotificationAsync(sender.Ticket, sender.Context.ConnectionId, 8, payload, default));
+        Assert.Equal(expected.Select(peer => peer.Context.ConnectionId).Order(),
+            f.Clients.Calls.Select(call => call.ConnectionId).Order());
+        Assert.All(f.Clients.Calls, call => Assert.Equal(new object?[] { 8, payload }, call.Arguments));
+    }
+
+    [Fact]
+    public async Task Split_presence_snapshot_does_not_return_results_across_an_authority_change()
+    {
+        Fixture f = new();
+        using var store = f.Store;
+        var requester = await f.Connect(Guid.NewGuid(), 1, "requester");
+        for (int index = 0; index <= IOfficeRealTimeAuthorizer.BatchSize; index++)
+        {
+            var peer = await f.Connect(requester.Ticket.ResourceId, 1, "peer-" + index);
+            Assert.True(await store.UpdatePresenceAsync(peer.Ticket, peer.Context.ConnectionId, "{}", default));
+        }
+
+        int authorityReads = 0;
+        f.Authorizer.SnapshotAuthority = () => ++authorityReads;
+        await Assert.ThrowsAsync<OfficeRealTimeBusyException>(() =>
+            store.GetCompletePresenceStateAsync(requester.Ticket, requester.Context.ConnectionId, default));
+        Assert.Equal(2, authorityReads);
+        Assert.False(requester.Context.Aborted);
     }
 
     [Fact]
@@ -835,9 +880,9 @@ public sealed class OfficeRealTimeHubTests
 
     [Theory]
     [InlineData(8)]
-    [InlineData(32)]
     [InlineData(128)]
-    public async Task Admission_reclaims_expired_subject_document_and_global_slots(int count)
+    [InlineData(135)]
+    public async Task Admission_reclaims_expired_memberships(int count)
     {
         Fixture f = new();
         Guid resource = Guid.NewGuid();
@@ -857,6 +902,36 @@ public sealed class OfficeRealTimeHubTests
         Assert.All(expired, connection => Assert.True(connection.Context.Aborted));
         Assert.Empty(await f.Store.GetCompletePresenceStateAsync(fresh.Ticket, fresh.Context.ConnectionId,
             CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Concurrent_expiration_sends_every_departure_in_bounded_batches()
+    {
+        Fixture f = new();
+        using var store = f.Store;
+        var resource = Guid.NewGuid();
+        var survivor = await f.Connect(resource, 1, "survivor", lifetime: TimeSpan.FromMinutes(30));
+        var expired = new List<Connected>();
+        for (int i = 0; i < 70; i++)
+        {
+            var peer = await f.Connect(resource, 1, "peer-" + i);
+            expired.Add(peer);
+            Assert.True(await store.UpdatePresenceAsync(peer.Ticket, peer.Context.ConnectionId, "{}", default));
+        }
+        f.Clients.Calls.Clear();
+        f.Clock.Advance(TimeSpan.FromMinutes(6));
+
+        await f.Connect(resource, 1, "new");
+
+        Assert.All(expired, peer => Assert.True(peer.Context.Aborted));
+        Assert.All(f.Clients.Calls, call =>
+        {
+            Assert.Equal(survivor.Context.ConnectionId, call.ConnectionId);
+            Assert.Equal("presenceUpdated", call.Method);
+            Assert.InRange(Assert.IsType<string[]>(call.Arguments[1]).Length, 1, IOfficeRealTimeAuthorizer.BatchSize);
+        });
+        Assert.Equal(expired.Select(peer => ClientKey(peer.Ticket.ClientId)).Order(),
+            f.Clients.Calls.SelectMany(call => Assert.IsType<string[]>(call.Arguments[1])).Order());
     }
 
     private sealed class Fixture
@@ -890,6 +965,7 @@ public sealed class OfficeRealTimeHubTests
         internal HashSet<string> DeniedSubjects { get; } = new(StringComparer.Ordinal);
         internal HashSet<string> DeniedWriteSubjects { get; } = new(StringComparer.Ordinal);
         internal Func<OfficeRealTimeTicket, bool, CancellationToken, Task>? BeforeAuthorization { get; set; }
+        internal Func<long>? SnapshotAuthority { get; set; }
         public async ValueTask<bool> AuthorizeAsync(OfficeRealTimeTicket ticket, DocumentAccess requiredAccess,
             bool requireOwnedClient, CancellationToken cancellationToken)
         {
@@ -906,6 +982,10 @@ public sealed class OfficeRealTimeHubTests
             // Model one permission snapshot acquired after all asynchronous admission work.
             return checks.Select(check => Allowed(check.Ticket, check.RequiredAccess)).ToArray();
         }
+
+        public ValueTask<(bool Allowed, long StateVersion, long AuthorityGeneration)> ReadSnapshotAuthorityAsync(
+            OfficeRealTimeTicket requester, CancellationToken cancellationToken) =>
+            ValueTask.FromResult((Allowed(requester, DocumentAccess.Read), SnapshotAuthority?.Invoke() ?? 0, 0L));
 
         private bool Allowed(OfficeRealTimeTicket ticket, DocumentAccess requiredAccess) =>
             !DeniedSubjects.Contains(ticket.Actor.Identity.Subject) &&

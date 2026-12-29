@@ -1173,7 +1173,10 @@ public sealed partial class OfficeRealTimeMultipleHostTests(OfficeRealTimeMultip
         public Task<OfficeRealTimeBackplaneMutationResult> RenewTicketAsync(OfficeRealTimeBackplaneMember current, OfficeRealTimeBackplaneMember renewed, CancellationToken token) => inner.RenewTicketAsync(current, renewed, token);
         public Task<OfficeRealTimeBackplaneSnapshotResult> ReadSnapshotAsync(OfficeRealTimeRoomKey room, CancellationToken token) => inner.ReadSnapshotAsync(room, token);
         public Task<OfficeRealTimeBackplaneEventsResult> ReadEventsAsync(OfficeRealTimeRoomKey room, string epoch, long sequence, int events, int bytes, CancellationToken token) => inner.ReadEventsAsync(room, epoch, sequence, events, bytes, token);
-        public Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room, CancellationToken token) => inner.ObserveMembersAsync(room, token);
+        public Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room, IReadOnlyList<string> connections, CancellationToken token) =>
+            inner.ObserveMembersAsync(room, connections, token);
+        public Task<OfficeRealTimeBackplaneMembersResult> ReapExpiredAsync(OfficeRealTimeRoomKey room, CancellationToken token) =>
+            inner.ReapExpiredAsync(room, token);
         public Task<OfficeRealTimeBackplaneMutationResult> MutateAsync(OfficeRealTimeBackplaneMember member, string epoch, string eventId, string kind, string key, string method, string payload, CancellationToken token) => inner.MutateAsync(member, epoch, eventId, kind, key, method, payload, token);
         public Task<OfficeRealTimeBackplaneHeartbeatResult> HeartbeatAsync(IReadOnlyList<OfficeRealTimeBackplaneMember> members, CancellationToken token) => inner.HeartbeatAsync(members, token);
         public Task<OfficeRealTimeBackplaneRemoveResult> RemoveAsync(OfficeRealTimeBackplaneMember member, string? key, string eventId, CancellationToken token) =>

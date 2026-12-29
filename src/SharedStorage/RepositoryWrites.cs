@@ -425,6 +425,32 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                 if (current is null || current.PublicationSequence != partition.Before.PublicationSequence || current.StorageIndex != partition.Before.StorageIndex)
                     return new PublicationResult(PublicationStatus.Reprepare, head);
             }
+            var filePublication = publication.Receipt.ContentVersion != head.ContentVersion;
+            if (filePublication && (publication.Receipt.ContentVersion != checked(head.ContentVersion + 1) || publication.Package is null ||
+                publication.Revision is null || !publication.Partitions.Any(partition => partition.After.Kind == 0)))
+                throw new InvalidOperationException("A file publication must advance the file version and publish its canonical root and application revision.");
+            if (!filePublication && publication.Package is { } metadataPackage &&
+                metadataPackage with { RevisionNumber = head.Package.RevisionNumber } != head.Package)
+                throw new InvalidOperationException("A metadata publication cannot change the selected file root or bytes.");
+
+            var collaboration = publication.Collaboration;
+            var room = filePublication || collaboration is not null
+                ? await ReadCollaborationStateAsync(db, head.ResourceId, cancellationToken) : null;
+            if (collaboration is not null)
+            {
+                if (!collaboration.Matches(room, head, publication.Receipt.ContentVersion) ||
+                    !await WriteCollaborationAsync(db, head.ResourceId, room, collaboration, cancellationToken))
+                    return new PublicationResult(PublicationStatus.ProtocolError, head)
+                    {
+                        ErrorCode = "CoherencyFailure", ErrorMessage = "The collaboration room changed.",
+                    };
+            }
+            else if (room is { Pending: true })
+                return new PublicationResult(PublicationStatus.ProtocolError, head)
+                {
+                    ErrorCode = "CoherencyFailure", ErrorMessage = "The document has pending collaboration edits.",
+                };
+
             var publishedControl = DocumentControlReducer.ApplyPublication(control, publication);
             if (publishedControl.Changed)
                 metadata = checked(metadata + await WriteControlAsync(db, publishedControl.Current, cancellationToken));
@@ -457,13 +483,6 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             var counters = DocumentPublicationRules.NextCounters(head.Counters with { Revisions = checked(head.Counters.Revisions - pruning.Count) },
                 publication with { CounterChange = publication.CounterChange with { StoredBytes = metadata } },
                 contentBytes, addedElements, addedElementBytes);
-            var filePublication = publication.Receipt.ContentVersion != head.ContentVersion;
-            if (filePublication && (publication.Receipt.ContentVersion != checked(head.ContentVersion + 1) || publication.Package is null ||
-                publication.Revision is null || !publication.Partitions.Any(partition => partition.After.Kind == 0)))
-                throw new InvalidOperationException("A file publication must advance the file version and publish its canonical root and application revision.");
-            if (!filePublication && publication.Package is { } metadataPackage &&
-                metadataPackage with { RevisionNumber = head.Package.RevisionNumber } != head.Package)
-                throw new InvalidOperationException("A metadata publication cannot change the selected file root or bytes.");
             var next = publishedControl.Current.Head with { StateVersion = checked(head.StateVersion + 1), ModifiedUtc = filePublication ? publication.RequestedModifiedUtc ?? now : head.ModifiedUtc,
                 ContentVersion = publication.Receipt.ContentVersion, Package = publication.Package ?? head.Package,
                 LatestRevisionNumber = publication.Revision?.RevisionNumber ?? head.LatestRevisionNumber,
@@ -481,8 +500,10 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             }
             var operationLimits = publication.Revision is null ? limits.AllowExistingHistory(head.Counters.Revisions) : limits;
             next = SetHead(row!, next, operationLimits);
+            if (collaboration is null && room is not null)
+                await InvalidateCleanCollaborationAsync(db, head.ResourceId, cancellationToken);
             return new PublicationResult(PublicationStatus.Accepted, next) { Receipt = publication.Receipt };
         }, cancellationToken, measurePublication: true,
             beforeGuard: stageContent,
-            shouldCommit: stageContent is null ? null : result => result.Status == PublicationStatus.Accepted);
+            shouldCommit: result => result.Status == PublicationStatus.Accepted);
 }

@@ -19,7 +19,7 @@ SharePoint Online tenant or Office Online Server.
 | FSSHTTP request/response version | Versions the outer request collection. | `RequestVersion` and `ResponseVersion` are distinct from both SOAP's version and the HTTP discovery value. |
 | FSSHTTPB | Synchronizes file graphs, application metadata and editor information. | CellBridge accepts request versions 12, 13 and 14 with minimum 11, using its implemented common subset. The HTTP processor writes the `SharePoint13_11` response profile. |
 | RTC | Transfers transient typing, presence and notifications. | The observed service uses SignalR over a WebSocket. CellBridge's relay is enabled by default and implements a bounded observed subset. Multiple hosts require explicit Redis coordination. RTC does not publish file revisions. |
-| OCS | Maintains an active collaboration session and periodically saves to the host. | The experimental single-host endpoint supports Excel `revStream` and PowerPoint `ppt.wire-ooxml`. Word session formats remain unsupported. |
+| OCS | Maintains an active collaboration session and checkpoints edits to the host. | The endpoint is enabled by default and supports Excel `revStream`, PowerPoint `ppt.wire-ooxml` and Word `ocsb2` for eligible packages. It stores pending edits in the document repository. |
 | WOPI | Connects an Office client/service to a host's file, identity and lock operations. | CellBridge supplies execution and shared-authority integration APIs, rather than WOPI HTTP endpoints. |
 
 Examined personal OneDrive exchanges used SOAP 1.1, binary requests with
@@ -68,15 +68,15 @@ to that operation. Initial full state used `RevisionContentFormat=2`; the
 examined updates and poll deltas used format 1. There is no captured format-2
 update establishing its semantics.
 
-### Experimental Office collaboration
+### Office collaboration
 
-On an opted-in host, `PropertyGet` at `/_vti_bin/cellstorage.svc` supplies
+On an OCS-enabled host, `PropertyGet` at `/_vti_bin/cellstorage.svc` supplies
 `OfficeCollaborationServiceEndpointUrl`, `WopiSrc`, `WopiAccessToken` and
-`DocumentAccessTokenTtl` for eligible Excel and PowerPoint writers. The
+`DocumentAccessTokenTtl` for eligible Excel, PowerPoint and Word documents. The
 TTL is an absolute UTC Unix timestamp in milliseconds. The source is
 the canonical document URL. CellBridge binds the protected ticket to
-that URL, endpoint, resource, lifecycle, policy, identity, access limit
-and expiry. Every operation requires current write permission. Keep the
+that URL, endpoint, resource, lifecycle, policy, identity, access level, access
+limit and expiry. Each operation rechecks current permission. Keep the
 discovery response and access and session headers out of logs.
 
 Office posts to `/_cellbridge/ocs` with `MOCSI-Override`, `MOCSI-WopiSrc`,
@@ -87,6 +87,7 @@ Office posts to `/_cellbridge/ocs` with `MOCSI-Override`, `MOCSI-WopiSrc`,
    `MOCSI-SessionID`, `MOCSI-ClientSessionID` and `MOCSI-SessionToken`.
    Send all three on subsequent requests. `RequiredRequestHeaders` is an
    empty array here. Office expects alternating names and values when present.
+   A read-only join uses `SupportedReadOnlyFormats` when supplied and nonempty.
 2. `GET_REVISION` checks the optional `RequiredHostVersion` against the file
    partition's Cobalt knowledge serial. A nonempty list must give a matching
    `CobaltBSN`. WOPI Plus and ZipIt values can accompany it. Only the current
@@ -96,9 +97,11 @@ Office posts to `/_cellbridge/ocs` with `MOCSI-Override`, `MOCSI-WopiSrc`,
    contains `SequenceNumber`, `OCSSessionId` and `RevisionStreamType`.
    A full dictionary uses format 2. Changes since a retained `BaseRevisionId`
    use format 1. An idle poll returns an empty overlay at the same sequence.
-   `GET_BLOBS` can fetch payloads before the first revision request.
+   `GET_BLOBS` can fetch payloads before the first revision request. Readers
+   can use both operations.
 3. `PUT_BLOBS` stages checked blobs for one participant. `UPDATE` can also
-   carry blob frames directly. A writer must hold the matching schema lease.
+   carry blob frames directly. Both require writable membership. `UPDATE`
+   also requires the matching schema lease.
    The room checks the session, base, optional clock and request ID. A clock
    can start a new prefix or repeat a value. A lower value within a retained
    client and prefix is rejected. At a stale base, `ChangeAccepted=false`
@@ -109,7 +112,15 @@ Office posts to `/_cellbridge/ocs` with `MOCSI-Override`, `MOCSI-WopiSrc`,
 4. A successful request with a newer ticket rotates `MOCSI-SessionToken`.
    In the last minute of ticket life the host returns
    `RenewAccessTokenSoon: True` and `MinimumAccessTokenExpiryInSeconds: 60`.
-   `LEAVE_SESSION` removes the participant. See [save and rejoin limits](package-integration.md#experimental-office-collaboration).
+   `LEAVE_SESSION` removes the participant after any required Word save.
+   See [save and rejoin behavior](package-integration.md#office-collaboration).
+
+Clients poll for document revisions. `ShouldSyncSoon` is accepted as a
+Boolean without scheduling a save. `ForceHostSaveBeforeReturn` requests a
+checkpoint. `ForceSynchronizeIfConditions.OcsRevisionNotOnHost` requests one
+if the named revision is newer than the last published room revision. A
+writer with a matching schema lease can checkpoint Word from that poll. Excel
+returns HTTP 409 if the checkpoint still needs a native package update.
 
 `GET_REVISION` returns `RevisionContent` and `LastKnownHostState` as objects.
 An accepted `UPDATE` wraps `LastKnownHostState` and the optional
@@ -163,7 +174,28 @@ the upload, removes deleted overrides and restores supported part types
 such as `ppt/revisionInfo.xml`. Conflicting or unknown required types
 fail the save. See Microsoft's [PowerPoint revision information](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-pptx/ca43e072-32cf-47db-99e2-f751fa624118).
 
+Word negotiates `ocsb2` for supported single-section text and direct
+formatting. The host validates the Word streams before acknowledging
+an edit and uses them to update `word/document.xml` at checkpoint. Other
+Word documents use MS-FSSHTTP. See [desktop evidence](interoperability.md#office-collaboration).
+
+The Word reader distinguishes the standalone DOC layout from the native
+`ocsb2` layout. For example, [MS-DOC LVLF](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/500d1b05-cd15-46af-bc8f-03bc290d1bdd)
+describes two one-byte property lengths. Word sent four bytes per length
+in the observed `ocsb2` list updates. The reader also checks the list
+and style references in [DofrRglstsf](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/7c26c11a-060b-4dc0-a333-615fd861530c)
+before identifying a standard list edit.
+
 #### Returning to the host
+
+Word can introduce content that the host cannot publish from the binary
+text streams. When CellBridge recognizes such a change after earlier
+edits, it publishes any pending text and returns `ChangeAccepted=false`
+with the saved `LastKnownHostState`. This lets Word update its merge base.
+An identical retry receives the same response. On a new attempt at that
+revision, the host ends that participant's session with HTTP 410. With
+no earlier edits, it can return HTTP 410 immediately. Word then saves the
+change through MS-FSSHTTP. The host never publishes the rejected streams.
 
 HTTP 410 tells Office the session is gone. In the observed protocol 14
 recovery request, Office sent two file-partition `Cell` subrequests.
@@ -172,7 +204,7 @@ and `OcsMatch_<session>` for the same GUID. `GetCollabVectorClock`
 used operation 26 and an empty stream object of type `0xA0`. CellBridge
 serves the current file with no stored session properties and returns
 an empty Binary Item in `0xA1`. Both reads require normal document read
-access. This extension is limited to the opted-in file profiles and
+access. This extension is limited to the eligible file profiles and
 does not enable arbitrary property queries.
 
 ## Native synchronization and modern collaboration
@@ -190,31 +222,25 @@ them to the host. Microsoft explicitly permits
 coauthoring without OCS and describes transitions between OCS and direct host
 collaboration. See [CSPP supporting services](https://learn.microsoft.com/en-us/microsoft-365/cloud-storage-partner-program/plus/services).
 
-Native Word, Excel and PowerPoint tests exchanged saved changes between two
-authenticated editors. Word cursor indicators and Excel remote selections
-appeared, but participant names remained unresolved. See
-[client coverage and remaining work](interoperability.md#client-coverage) for
-the tested scope and limits.
+On Windows, three Excel processes, three Word processes and two PowerPoint
+windows exchanged edits across two hosts in separate tests. See
+[desktop evidence](interoperability.md#office-collaboration).
 
 Protocol admission uses bounded FIFO waits to absorb native opening bursts
 while retaining executing-request limits. RTC admission pressure returns a
 transient busy result rather than an authorization denial that would remove
 a valid participant. See [host request limits](package-integration.md).
 
-Coauthor exit retries retain client/schema/subject keys for the current shared
-session. CellBridge limits that session to 128 active and departed participants
-to bound the retained replay state. A new shared session resets the keys. This
-is a local storage limit, rather than a limit defined by MS-FSSHTTP.
+Coauthor exit retries retain up to 128 recent exit receipts for the current
+MS-FSSHTTP shared session. A new shared session resets the receipts.
 
-RTC is enabled by default. Hosts can set `EnableOfficeRealTime = false` to disable
-RTC discovery and endpoints. OCS has a separate option and is off by default.
+RTC and OCS have separate switches and are enabled by default with the
+built-in repositories and stored grants. Use `EnableOfficeRealTime = false`
+for RTC or `EnableOfficeCollaboration = false` for OCS.
 
-Remaining modern-collaboration work includes reliable native startup, resolved
-participant identity, token recovery after interruption, server-generated notifications
-after publication, measured delivery latency and additional revision formats.
-Multiple RTC hosts require explicit
-[Redis room coordination](multi-host-rtc.md). Native discovery must describe capabilities the
-host actually provides, with its own identity and endpoints.
+Excel's RTC channel 4 accepts a receive-latency report. With OCS enabled,
+it also accepts an `OnBehalfOfOcs` save report from a writer. File publication
+uses the document repository. See [multi-host RTC](multi-host-rtc.md).
 
 ## Native sharing
 

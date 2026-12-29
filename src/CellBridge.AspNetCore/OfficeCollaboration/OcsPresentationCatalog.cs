@@ -33,7 +33,7 @@ internal sealed class OcsPresentationCatalog(StorageProvider provider, OcsBlobBu
         if (cache.TryGetValue(key, out Dictionary<string, string>? known) && known is not null) return known;
         if (zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries ||
             zip.Entries.Any(e => e.FullName.Length > 512 ||
-                OcsPresentation.IsMetadata(e.FullName) && e.UncompressedBytes > OcsPresentationXml.Limit))
+                OcsPresentation.IsMetadata(e.FullName) && e.UncompressedBytes > OcsPartBuffer.Limit))
             throw new OcsUnsupportedException();
 
         var parts = zip.Entries.Where(e => OcsPresentationNames.IsMappingPart(e.FullName)).ToArray();
@@ -47,7 +47,7 @@ internal sealed class OcsPresentationCatalog(StorageProvider provider, OcsBlobBu
             foreach (var part in parts)
             {
                 ct.ThrowIfCancellationRequested();
-                data.Add(part.FullName, (await OcsPresentationXml.ReadAsync(chunks, part, budget, ct), part));
+                data.Add(part.FullName, (await OcsPartBuffer.ReadAsync(chunks, part, budget, ct), part));
             }
 
             var names = zip.Entries.Select(e => e.FullName).ToHashSet(StringComparer.Ordinal);
@@ -67,7 +67,7 @@ internal sealed class OcsPresentationCatalog(StorageProvider provider, OcsBlobBu
         Stream Open(string name)
         {
             var part = data[name];
-            return OcsPresentationXml.Open(part.Blob, part.Entry);
+            return OcsPartBuffer.Open(part.Blob, part.Entry);
         }
     }
 

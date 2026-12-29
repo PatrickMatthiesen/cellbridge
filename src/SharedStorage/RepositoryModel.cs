@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Storage.Shared;
 
@@ -47,6 +48,8 @@ internal static class RepositoryModel
         (typeof(RepositoryMappingRow), "mappings"), (typeof(RepositoryMappingIntervalRow), "mapping_intervals"),
         (typeof(RepositoryMappingRootRow), "mapping_roots"), (typeof(RepositoryMappingClaimRow), "mapping_claims"),
         (typeof(RepositoryPackageIndexRow), "package_indexes"),
+        (typeof(RepositoryCollaborationRow), "collaboration"),
+        (typeof(RepositoryCollaborationPageRow), "collaboration_pages"),
     ];
 
     internal static void Configure(ModelBuilder model, bool postgres)
@@ -116,6 +119,30 @@ internal static class RepositoryModel
             .HasFilter(postgres ? "\"IsPending\" = true" : "[IsPending] = 1");
         model.Entity<RepositoryReferenceRow>().Property(x => x.AdmissionBytes).HasDefaultValue(0L);
         model.Entity<RepositoryPackageIndexRow>().HasKey(x => new { x.ResourceId, x.Lifecycle, x.PackageDigest });
+        model.Entity<RepositoryCollaborationRow>(entity =>
+        {
+            entity.HasKey(x => x.ResourceId);
+            entity.Property(x => x.Version).IsConcurrencyToken();
+            entity.HasIndex(x => x.ExpiresUtc).HasDatabaseName("IX_repository_collaboration_expires");
+        });
+        model.Entity<RepositoryCollaborationPageRow>(entity =>
+        {
+            entity.HasKey(x => new { x.ResourceId, x.Key, x.Page });
+            entity.Property(x => x.Key).HasMaxLength(80).UseCollation(postgres ? "C" : BinaryKeyCollation);
+            entity.Property(x => x.Data).HasMaxLength(CollaborationChange.MaxPageBytes);
+            entity.HasIndex(x => new { x.ResourceId, x.Version }).HasDatabaseName("IX_repository_collaboration_pages_version");
+            entity.HasOne<RepositoryCollaborationRow>().WithMany().HasForeignKey(x => x.ResourceId)
+                .OnDelete(DeleteBehavior.Cascade).HasConstraintName("FK_repository_collaboration_pages_room");
+            entity.ToTable(table =>
+            {
+                table.HasCheckConstraint("CK_repository_collaboration_pages_key", postgres
+                    ? "\"Key\" ~ '^[A-Za-z0-9:-]+$'"
+                    : "DATALENGTH([Key]) > 0 AND ([Key] + ':') NOT LIKE '%[^A-Za-z0-9:-]%'");
+                table.HasCheckConstraint("CK_repository_collaboration_pages_data", postgres
+                    ? $"octet_length(\"Data\") <= {CollaborationChange.MaxPageBytes}"
+                    : $"DATALENGTH([Data]) <= {CollaborationChange.MaxPageBytes}");
+            });
+        });
         foreach (var (type, table) in Tables)
         {
             var key = model.Model.FindEntityType(type)!.FindPrimaryKey()!;

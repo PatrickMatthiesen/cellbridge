@@ -157,8 +157,16 @@ internal sealed class OcsUpload(OcsBlobBudget budget) : IDisposable
 {
     private OcsBlob? current;
     private OcsBlobHash? hash;
+    private HashSet<OcsBlob>? borrowed;
     private int size;
     internal Dictionary<string, OcsBlob> Blobs { get; } = new(StringComparer.Ordinal);
+
+    internal void Borrow(OcsBlob blob)
+    {
+        // A dictionary can delete the old key before adding the new one. Keep
+        // its pages alive until the request has finished, including any retry.
+        if ((borrowed ??= []).Add(blob)) blob.Retain();
+    }
 
     internal ValueTask ReceiveAsync(string name, int length, ReadOnlyMemory<byte> chunk, CancellationToken ct)
     {
@@ -201,5 +209,8 @@ internal sealed class OcsUpload(OcsBlobBudget budget) : IDisposable
     {
         foreach (var blob in Blobs.Values) blob.Dispose();
         Blobs.Clear();
+        if (borrowed is null) return;
+        foreach (var blob in borrowed) blob.Dispose();
+        borrowed.Clear();
     }
 }

@@ -17,6 +17,7 @@ internal sealed record OcsReply(int Status, object? Control = null, string? Sess
     internal OcsReadLease? Lease { get; init; }
     internal string? FailureReason { get; init; }
     internal string? SessionToken { get; init; }
+    internal bool ParticipantLeft { get; init; }
 }
 
 internal sealed class OcsEndpoint(OcsAccess access, CellBridgeOptions options, IOcsRoomStore rooms, OcsBlobBudget budget,
@@ -116,11 +117,12 @@ internal sealed class OcsEndpoint(OcsAccess access, CellBridgeOptions options, I
             await OcsPipeCodec.WriteAsync(response.BodyWriter, bytes, reply.Blobs, OcsFrameLimits.Default, ct);
         }
         catch (BadHttpRequestException error) { Fail(error.StatusCode); }
-        catch (Exception error) when (error is JsonException or InvalidDataException or FormatException)
+        catch (Exception error) when (error is JsonException or InvalidDataException or FormatException or System.Xml.XmlException)
         { Fail(sending ? 500 : 400); }
         catch (UnauthorizedAccessException) { Fail(403); }
         catch (OcsCapacityException) { Fail(413); }
         catch (OcsUnsupportedException) { Fail(501); }
+        catch (OcsWordUnsupportedFeatureException) { Fail(501); }
         catch (StorageQuotaExceededException) { Fail(413); }
         catch (OfficeRealTimeAdmissionBusyException) { Fail(503); }
         catch (StorageUnavailableException) { Fail(503); }
@@ -182,18 +184,15 @@ internal static class OcsRegistration
         services.AddSingleton<OcsCheckpoint>();
         services.AddSingleton<OcsUpdates>();
         services.AddSingleton<OcsRoomRegistry>();
-        services.AddSingleton<IOfficeCollaborationWriteFence>(sp => sp.GetRequiredService<OcsRoomRegistry>());
-        services.AddSingleton<IOcsRoomStore, InMemoryOcsRoomStore>();
+        services.AddSingleton<IOcsRoomStore, OcsRoomStore>();
         services.AddHostedService<OcsRoomMaintenance>();
     }
 
     internal static void MapOfficeCollaboration(this IEndpointRouteBuilder app)
     {
-        if (!app.ServiceProvider.GetRequiredService<CellBridgeOptions>().EnableExperimentalOfficeCollaboration) return;
-        if (!app.ServiceProvider.GetRequiredService<CellBridgeDocumentService>().SupportsOfficeRealTimeSnapshots)
-            throw new NotSupportedException("Experimental Office collaboration requires stored grants or a versioned policy.");
+        if (app.ServiceProvider.GetService<OcsEndpoint>() is not { } endpoint) return;
 
         // Office authenticates this route with the document and session headers issued by CellBridge.
-        app.MapPost(OcsAccess.Path, app.ServiceProvider.GetRequiredService<OcsEndpoint>().ExecuteAsync).AllowAnonymous();
+        app.MapPost(OcsAccess.Path, endpoint.ExecuteAsync).AllowAnonymous();
     }
 }

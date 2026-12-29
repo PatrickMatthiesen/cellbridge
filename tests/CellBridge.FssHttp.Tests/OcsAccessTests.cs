@@ -23,7 +23,7 @@ public sealed class OcsAccessTests
     private const string RtcToken = "DocumentAccessToken";
 
     [Fact]
-    public async Task Discovery_requires_opt_in_and_https_without_affecting_other_properties()
+    public async Task Discovery_is_enabled_by_default_and_requires_https()
     {
         using var fixture = new Fixture();
         var head = await fixture.CreateAsync("/shared/Report%20%25.xlsx", MinimalXlsx.Create());
@@ -45,11 +45,9 @@ public sealed class OcsAccessTests
             origin: "http://office.example")).Keys);
         Assert.Equal(new[] { "vti_filesize" }, (await fixture.ReadPropertiesAsync(head, actor, ids,
             allowOfficeCollaboration: false)).Keys);
-        fixture.Options.EnableExperimentalOfficeCollaboration = false;
+        fixture.Options.EnableOfficeCollaboration = false;
         Assert.Equal(new[] { "vti_filesize" }, (await fixture.ReadPropertiesAsync(head, actor, ids)).Keys);
-        Assert.False(new CellBridgeOptions().EnableExperimentalOfficeCollaboration);
-        fixture.Options.EnableExperimentalOfficeCollaboration = true;
-        Assert.Throws<ArgumentException>(() => fixture.Options.Validate(multipleInstances: true));
+        Assert.False(fixture.Ocs.TryReadTicket(fixture.TicketRequest(get), out _));
     }
 
     [Fact]
@@ -84,7 +82,7 @@ public sealed class OcsAccessTests
     }
 
     [Fact]
-    public async Task Discovery_omits_ocs_for_readers_and_unsupported_documents()
+    public async Task Discovery_issues_read_only_tickets_and_omits_unsupported_documents()
     {
         using var fixture = new Fixture();
         var head = await fixture.CreateAsync("/test.xlsx", MinimalXlsx.Create());
@@ -95,23 +93,65 @@ public sealed class OcsAccessTests
         });
 
         var get = await fixture.ReadPropertiesAsync(head, reader, [Endpoint, Source, Token, Ttl, RtcToken, "vti_author"], rtc: true);
-        Assert.Equal(new[] { Ttl, RtcToken, "vti_author" }, get.Keys);
-        Assert.DoesNotContain(Endpoint, (await fixture.ReadPropertiesAsync(head, reader, rtc: true)).Keys);
+        Assert.False(fixture.ReadTicket(get).CanWrite);
+        Assert.Contains(RtcToken, get.Keys);
+        Assert.Contains("vti_author", get.Keys);
+        Assert.Contains(Endpoint, (await fixture.ReadPropertiesAsync(head, reader, rtc: true)).Keys);
 
         var restricted = TestActor.Value with { AccessLimit = new(head.ResourceId, DocumentAccess.Read) };
-        Assert.Empty(await fixture.ReadPropertiesAsync(head, restricted, [Endpoint, Token, Ttl]));
+        var restrictedTicket = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, restricted, [Token, Source]));
+        Assert.False(restrictedTicket.CanWrite);
+        var restrictedAdmission = await fixture.Ocs.AuthorizeAsync(restrictedTicket, CancellationToken.None);
+        Assert.NotNull(restrictedAdmission);
+        Assert.Equal(DocumentAccess.Read, fixture.Service.Access(restrictedAdmission.Actor, restrictedAdmission.Control.Head));
         Assert.Equal("FileUnauthorizedAccess", (await fixture.ExecutePropertiesAsync(head,
             new(new("ocs:denied", "outsider", "Outsider")), [Endpoint, Token])).ErrorCode);
 
         var macro = await fixture.CreateAsync("/test.xlsm", InertMacroOfficePackage.Create());
         Assert.Empty(await fixture.ReadPropertiesAsync(macro, TestActor.Value, [Endpoint, Token, Ttl]));
         var word = await fixture.CreateAsync("/test.docx", MinimalDocx.Create());
+        Assert.True(fixture.ReadTicket(await fixture.ReadPropertiesAsync(word, TestActor.Value, [Token, Source])).CanWrite);
         var slides = await fixture.CreateAsync("/test.pptx", MinimalPptx.Create());
-        foreach (var unsupported in new[] { word, slides })
-            Assert.Empty(await fixture.ReadPropertiesAsync(unsupported, TestActor.Value, [Endpoint, Source, Token, Ttl]));
+        Assert.Empty(await fixture.ReadPropertiesAsync(slides, TestActor.Value, [Endpoint, Source, Token, Ttl]));
         var notes = await fixture.CreateAsync("/test.md", "notes"u8.ToArray());
         Assert.Empty(await fixture.ReadPropertiesAsync(notes, TestActor.Value, [Endpoint, Token, Ttl]));
         Assert.Contains(Token, (await fixture.ReadPropertiesAsync(head, TestActor.Value, [Token])).Keys);
+    }
+
+    [Fact]
+    public async Task Reader_ticket_stays_read_only_after_promotion_and_writer_ticket_fails_after_downgrade()
+    {
+        using var fixture = new Fixture();
+        var head = await fixture.CreateAsync("/test.xlsx", MinimalXlsx.Create());
+        var actor = new CellBridgeActor(new("ocs:reader", "reader", "Reader"));
+        await SetAccessAsync(DocumentAccess.Read);
+        var reader = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        var proof = fixture.Ocs.IssueSession(reader, "client", "session", "participant");
+        Assert.False(reader.CanWrite);
+
+        fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+        var renewedReader = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        Assert.True(fixture.Ocs.TryReadSession(renewedReader, "client", "session", "participant", proof, out var proofTicket));
+        Assert.Equal(reader.Id, proofTicket);
+
+        fixture.Clock.Advance(TimeSpan.FromMinutes(1));
+        await SetAccessAsync(DocumentAccess.Write);
+        var writer = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        Assert.True(writer.CanWrite);
+        Assert.False(fixture.Ocs.TryReadSession(writer, "client", "session", "participant", proof, out _));
+        var admission = await fixture.Ocs.AuthorizeAsync(reader, CancellationToken.None);
+        Assert.NotNull(admission);
+        Assert.Equal(DocumentAccess.Read, fixture.Service.Access(admission.Actor, admission.Control.Head));
+
+        await SetAccessAsync(DocumentAccess.Read);
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(writer, CancellationToken.None));
+        Assert.NotNull(await fixture.Ocs.AuthorizeAsync(reader, CancellationToken.None));
+        await SetAccessAsync(DocumentAccess.None);
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(reader, CancellationToken.None));
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(writer, CancellationToken.None));
+
+        Task SetAccessAsync(DocumentAccess access) => TestStorage.SetPermissionsAsync(fixture.Service.Provider,
+            head.ResourceId, head.Security with { Grants = head.Security.Grants.SetItem(actor.Identity.Subject, access) });
     }
 
     [Fact]
@@ -125,6 +165,7 @@ public sealed class OcsAccessTests
         };
         var properties = await fixture.ReadPropertiesAsync(head, actor, [Token, Source, Endpoint]);
         var ticket = fixture.ReadTicket(properties);
+        Assert.True(ticket.CanWrite);
         Assert.Equal(actor.Identity, ticket.Actor.Identity);
         Assert.False(ticket.Actor.CanCreate);
         Assert.Equal(actor.AccessLimit.Access, ticket.Actor.AccessLimit?.Access);
@@ -190,7 +231,14 @@ public sealed class OcsAccessTests
 
         authority.CanWrite = false;
         Assert.Null(await fixture.Ocs.AuthorizeAsync(first, CancellationToken.None));
-        Assert.Empty(await fixture.ReadPropertiesAsync(head, actor, [Token]));
+        var reader = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        Assert.False(reader.CanWrite);
+        Assert.NotNull(await fixture.Ocs.AuthorizeAsync(reader, CancellationToken.None));
+        Assert.Equal(DocumentAction.Read, authority.LastRequest!.Action);
+        authority.CanRead = false;
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(reader, CancellationToken.None));
+        Assert.Equal(DocumentAction.Read, authority.LastRequest!.Action);
+        authority.CanRead = true;
         authority.CanWrite = true;
         Assert.True(await fixture.Service.BindExternalAuthorizationAsync(head.ResourceId, head.StateVersion,
             head.Security.AuthorizationPolicy, new("tenant", "different")));
@@ -219,12 +267,40 @@ public sealed class OcsAccessTests
         Assert.Null(await fixture.Ocs.AuthorizeAsync(renamed, CancellationToken.None));
     }
 
+    [Fact]
+    public async Task Reader_authorization_rechecks_binding_after_an_external_decision()
+    {
+        var authority = new ExternalAuthority { CanWrite = false };
+        using var fixture = new Fixture(authority);
+        var actor = TestActor.Value;
+        var head = (await fixture.Service.CreateExternalAsync(Guid.NewGuid(), "/test.xlsx", MinimalXlsx.Create(),
+            new("tenant", "work"), actor))!;
+        var ticket = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        Assert.False(ticket.CanWrite);
+
+        // Change the binding while the authority is deciding against the old binding.
+        bool bindingChanged = false;
+        authority.BeforeDecision = async () =>
+        {
+            bindingChanged = await fixture.Service.BindExternalAuthorizationAsync(head.ResourceId, head.StateVersion,
+                head.Security.AuthorizationPolicy, new("tenant", "different"));
+        };
+        Assert.Null(await fixture.Ocs.AuthorizeAsync(ticket, CancellationToken.None));
+        Assert.True(bindingChanged);
+        Assert.Equal(DocumentAction.Read, authority.LastRequest!.Action);
+        Assert.Equal("work", authority.LastRequest.Scope.WorkspaceId);
+        authority.BeforeDecision = null;
+
+        var rebound = fixture.ReadTicket(await fixture.ReadPropertiesAsync(head, actor, [Token, Source]));
+        Assert.NotNull(await fixture.Ocs.AuthorizeAsync(rebound, CancellationToken.None));
+        Assert.Equal("different", authority.LastRequest!.Scope.WorkspaceId);
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly ServiceProvider _requestServices;
         internal CellBridgeOptions Options { get; } = new()
         {
-            EnableExperimentalOfficeCollaboration = true,
             EnableOfficeRealTime = false,
             PublicOrigin = Origin,
         };
@@ -333,14 +409,22 @@ public sealed class OcsAccessTests
     private sealed class ExternalAuthority : IDocumentAuthorizationProvider
     {
         public string PolicyDomain => "tests:ocs";
+        internal bool CanRead { get; set; } = true;
         internal bool CanWrite { get; set; } = true;
         internal DocumentAuthorizationRequest? LastRequest { get; private set; }
+        internal Func<Task>? BeforeDecision { get; set; }
 
-        public ValueTask<DocumentAuthorizationDecision> AuthorizeAsync(DocumentAuthorizationRequest request,
+        public async ValueTask<DocumentAuthorizationDecision> AuthorizeAsync(DocumentAuthorizationRequest request,
             CancellationToken cancellationToken = default)
         {
             LastRequest = request;
-            return ValueTask.FromResult(new DocumentAuthorizationDecision(request.Action != DocumentAction.Write || CanWrite));
+            if (BeforeDecision is { } beforeDecision) await beforeDecision();
+            return new(request.Action switch
+            {
+                DocumentAction.Read => CanRead,
+                DocumentAction.Write => CanWrite,
+                _ => true,
+            });
         }
     }
 }

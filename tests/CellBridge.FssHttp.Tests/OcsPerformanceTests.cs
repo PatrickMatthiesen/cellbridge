@@ -345,7 +345,6 @@ public sealed partial class OcsEndpointTests
             builder.Services.AddCellBridge(provider, requireDurability: false, configure: options =>
             {
                 options.PublicOrigin = Origin;
-                options.EnableExperimentalOfficeCollaboration = true;
             });
             builder.Services.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider());
 
@@ -385,7 +384,8 @@ public sealed partial class OcsEndpointTests
                 Assert.NotEmpty(content.MediaKeys);
 
                 await app.StartAsync();
-                var fixture = new Fixture(app, head, package);
+                var fixture = new Fixture(app, new(provider, app.Services.GetRequiredService<IDataProtectionProvider>(),
+                    head, package));
                 using var owner = fixture.Client("writer");
                 var ticket = await fixture.GetTicketAsync(owner);
                 var client = fixture.Client();

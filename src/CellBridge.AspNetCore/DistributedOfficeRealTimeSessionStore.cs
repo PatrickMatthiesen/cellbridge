@@ -12,8 +12,7 @@ namespace CellBridge.AspNetCore;
 /// this process owns only its SignalR connections and bounded dispatch queues.</summary>
 internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, IHostedService, IAsyncDisposable
 {
-    private const int MaxConnectionsPerHost = 128;
-    private const int MaxConnectionsPerRoom = 32;
+    private const int MembershipBatchSize = 32;
     private const int MaxPayloadBytes = 64 * 1024;
     private const int MaxEventsPerPoll = 32;
     private const int MaxBytesPerPoll = 256 * 1024;
@@ -42,20 +41,25 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
     private readonly object _sync = new();
     private readonly Dictionary<string, LocalConnection> _connections = new(StringComparer.Ordinal);
     private readonly Dictionary<OfficeRealTimeRoomKey, LocalRoom> _rooms = [];
+    private readonly OfficeRealTimeTicketExpirations _ticketExpirations = new();
     private readonly IOfficeRealTimeAuthorizer _authorizer;
     private readonly IHubContext<OfficeRealTimeHub> _hub;
     private readonly IOfficeRealTimeBackplane _backplane;
     private readonly TimeProvider _time;
     private readonly Guid _hostId = Guid.NewGuid();
     private readonly ILogger<DistributedOfficeRealTimeSessionStore>? _logger;
+    private readonly bool _collaborationEnabled;
     private readonly SemaphoreSlim _occupied = new(0, 1);
     private readonly SemaphoreSlim _workers = new(4, 4);
+    private readonly SemaphoreSlim _snapshotSlots = new(4, 4);
+    private readonly SemaphoreSlim _admissions = new(16, 16);
+    private readonly SemaphoreSlim _immediateCleanupSlots = new(4, 4);
     private readonly ConcurrentDictionary<Task, byte> _running = new();
-    private readonly Queue<ReadyWork> _readyWork = new();
-    private readonly Dictionary<Guid, OfficeRealTimeBackplaneMember> _cleanupQueue = [];
+    private readonly LinkedList<ReadyWork> _readyWork = new();
+    private readonly Queue<OfficeRealTimeBackplaneMember> _cleanupQueue = new();
+    private readonly HashSet<Guid> _cleanupIncarnations = [];
     private int _queuedHostEvents;
     private int _queuedHostBytes;
-    private int _connectReservations;
     private int _disposed;
     private int _pumpScheduled;
     private int _stopRequested;
@@ -83,13 +87,14 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
 
     public DistributedOfficeRealTimeSessionStore(IOfficeRealTimeAuthorizer authorizer,
         IHubContext<OfficeRealTimeHub> hub, IOfficeRealTimeBackplane backplane, TimeProvider? timeProvider = null,
-        ILogger<DistributedOfficeRealTimeSessionStore>? logger = null)
+        ILogger<DistributedOfficeRealTimeSessionStore>? logger = null, CellBridgeOptions? options = null)
     {
         _logger = logger;
         _authorizer = authorizer;
         _hub = hub;
         _backplane = backplane;
         _time = timeProvider ?? TimeProvider.System;
+        _collaborationEnabled = options?.EnableOfficeCollaboration ?? true;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -161,26 +166,37 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         if (IsStopping) return false;
         using var deadline = CreateDeadline(cancellationToken);
         if (IsExpired(ticket) || !await AuthorizeAsync(ticket, DocumentAccess.Read, true, deadline.Token).ConfigureAwait(false)) return false;
+        return await AdmitAsync(ticket, context, deadline.Token).ConfigureAwait(false);
+    }
 
+    private async Task<bool> AdmitAsync(OfficeRealTimeTicket ticket, OfficeRealTimeConnection context,
+        CancellationToken cancellationToken)
+    {
         var roomKey = new OfficeRealTimeRoomKey(ticket.ResourceId, ticket.LifecycleGeneration);
         var member = new OfficeRealTimeBackplaneMember(roomKey, context.ConnectionId, Guid.NewGuid(), _hostId, ticket);
         LocalRoom room;
         lock (_sync)
         {
-            if (IsStopping || _connections.Count + _connectReservations >= MaxConnectionsPerHost || _connections.ContainsKey(context.ConnectionId)) return false;
-            _connectReservations++;
+            if (IsStopping || _connections.ContainsKey(context.ConnectionId)) return false;
             if (!_rooms.TryGetValue(roomKey, out room!)) _rooms.Add(roomKey, room = new LocalRoom(roomKey));
-            // Reserve local capacity before the Redis await. The room is registered,
-            // but its worker cannot dispatch until the admission watermark is installed.
+            // Keep the room registered until the admission watermark is installed.
             room.Reservations++;
         }
 
-        if (!await EnterCoordinatorAsync(room, deadline.Token).ConfigureAwait(false))
+        if (!await EnterCoordinatorAsync(room, cancellationToken).ConfigureAwait(false))
         { ReleaseReservation(room); return false; }
+
+        try { await _admissions.WaitAsync(cancellationToken).ConfigureAwait(false); }
+        catch (OperationCanceledException)
+        {
+            ReleaseReservation(room);
+            room.Coordinator.Release();
+            return false;
+        }
 
         long admissionGeneration = _backplane.Generation;
         OfficeRealTimeBackplaneConnectResult admitted;
-        try { admitted = await _backplane.ConnectAsync(member, deadline.Token).ConfigureAwait(false); }
+        try { admitted = await _backplane.ConnectAsync(member, cancellationToken).ConfigureAwait(false); }
         catch (Exception error)
         {
             InvalidateRoom(room, error);
@@ -189,6 +205,7 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             room.Coordinator.Release();
             return false;
         }
+        finally { _admissions.Release(); }
 
         if (admitted.Status != OfficeRealTimeBackplaneStatus.Ok || admitted.Epoch is null || IsExpired(ticket))
         {
@@ -204,9 +221,8 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         lock (_sync)
         {
             room.Reservations--;
-            _connectReservations--;
             if (IsStopping || room.Invalidated || !_rooms.TryGetValue(room.Key, out var currentRoom) || !ReferenceEquals(currentRoom, room) ||
-                _connections.Count >= MaxConnectionsPerHost || IsExpired(ticket) || !_backplane.IsHealthy ||
+                _connections.ContainsKey(context.ConnectionId) || IsExpired(ticket) || !_backplane.IsHealthy ||
                 _backplane.Generation != admissionGeneration ||
                 (room.Epoch is not null && room.BackplaneGeneration != admissionGeneration) ||
                 admitted.Epoch != room.Epoch && room.Epoch is not null)
@@ -221,7 +237,7 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                     room.Cursor = admitted.Watermark;
                     room.Initialized = true;
                 }
-                replaced = room.Connections.Values.FirstOrDefault(x => x.Member.Ticket.ClientId == ticket.ClientId);
+                room.Clients.TryGetValue(ticket.ClientId, out replaced);
                 if (replaced is not null && !StringComparer.Ordinal.Equals(replaced.Member.Ticket.Actor.Identity.Subject,
                     ticket.Actor.Identity.Subject))
                 {
@@ -233,7 +249,9 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                     var connection = new LocalConnection(member, context, room, admitted.Watermark);
                     if (_connections.Count == 0 && _occupied.CurrentCount == 0) _occupied.Release();
                     _connections[context.ConnectionId] = connection;
+                    _ticketExpirations.Add(ticket, context.ConnectionId);
                     room.Connections[context.ConnectionId] = connection;
+                    room.Clients[ticket.ClientId] = connection;
                     if (firstLocalMember)
                     {
                         room.LastHeartbeatUtc = _time.GetUtcNow();
@@ -294,7 +312,9 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                 if (!IsCurrentLocked(current) || current.Member.Ticket != currentTicket ||
                     IsExpired(renewedTicket))
                     return false;
+                _ticketExpirations.Remove(currentTicket, connectionId);
                 current.Member = renewedMember;
+                _ticketExpirations.Add(renewedTicket, connectionId);
                 return true;
             }
         }
@@ -326,9 +346,14 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             return [];
         }
         if (!await EnterCoordinatorAsync(requester.Room, deadline.Token).ConfigureAwait(false)) return [];
+        bool snapshotSlot = false;
         try
         {
+            await _snapshotSlots.WaitAsync(deadline.Token).ConfigureAwait(false);
+            snapshotSlot = true;
+            if (!IsCurrent(requester)) return [];
             var result = await _backplane.ReadSnapshotAsync(requester.Member.Room, deadline.Token).ConfigureAwait(false);
+            if (result.Status == OfficeRealTimeBackplaneStatus.Busy) throw new OfficeRealTimeBusyException();
             if (!SnapshotValid(requester.Room, result.Status, result.Snapshot))
             {
                 InvalidateRoom(requester.Room);
@@ -340,13 +365,11 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             { DetachAndAbort(requester); return []; }
             var sources = snapshot.Presence.Join(snapshot.Members,
                     p => (p.ClientKey, p.Incarnation), m => (ClientKey(m.Ticket.ClientId), m.Incarnation),
-                    (p, m) => (Presence: p, Member: m), EqualityComparer<(string, Guid)>.Default)
-                .Take(MaxConnectionsPerRoom).ToArray();
+                    (p, m) => (Presence: p, Member: m)).ToArray();
             long authorizationGeneration = _backplane.Generation;
-            var checks = new List<OfficeRealTimeTicketCheck> { new(ticket, DocumentAccess.Read, true) };
-            checks.AddRange(sources.Select(x => new OfficeRealTimeTicketCheck(x.Member.Ticket, DocumentAccess.Read, true)));
-            var allowed = await _authorizer.AuthorizeTogetherAsync(checks, deadline.Token).ConfigureAwait(false);
-            if (allowed.Length != checks.Count || !allowed[0])
+            var allowed = await _authorizer.AuthorizeSnapshotAsync(ticket,
+                sources.Select(source => source.Member.Ticket).ToArray(), deadline.Token).ConfigureAwait(false);
+            if (allowed is null)
             {
                 await DenyAsync(requester, deadline.Token).ConfigureAwait(false);
                 return [];
@@ -357,7 +380,7 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                     !_backplane.IsHealthy || _backplane.Generation != authorizationGeneration) return [];
                 var output = new Dictionary<string, string>(StringComparer.Ordinal);
                 for (int i = 0; i < sources.Length; i++)
-                    if (allowed[i + 1] && !IsExpired(sources[i].Member.Ticket))
+                    if (allowed[i] && !IsExpired(sources[i].Member.Ticket))
                         output[sources[i].Presence.ClientKey] = sources[i].Presence.Payload;
                 // Omit denied sources without removing remote incarnations that
                 // may have renewed since the snapshot. Their owning host reauthorizes them.
@@ -368,7 +391,11 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         }
         catch (OfficeRealTimeBusyException) { throw; }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { return []; }
-        finally { requester.Room.Coordinator.Release(); }
+        finally
+        {
+            if (snapshotSlot) _snapshotSlots.Release();
+            requester.Room.Coordinator.Release();
+        }
     }
 
     public async Task<bool> UpdatePresenceAsync(OfficeRealTimeTicket ticket, string connectionId,
@@ -414,12 +441,10 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             }
             if (channel == 4)
             {
-                if (root.EnumerateObject().Count() != 2 || !root.TryGetProperty("Id", out var id) ||
-                    id.ValueKind != JsonValueKind.String || !Guid.TryParse(id.GetString(), out _) ||
-                    !root.TryGetProperty("TD", out var delay) || delay.ValueKind != JsonValueKind.Number ||
-                    !delay.TryGetInt32(out var milliseconds) || milliseconds < 0) return false;
+                if (!OfficeRealTimeExcelNotificationValidator.TryGetReportAccess(root, _collaborationEnabled, out var reportAccess) ||
+                    !TryGet(connectionId, ticket, out _)) return false;
                 using var checkDeadline = CreateDeadline(cancellationToken);
-                return await AuthorizeAsync(ticket, DocumentAccess.Read, true, checkDeadline.Token).ConfigureAwait(false) &&
+                return await AuthorizeAsync(ticket, reportAccess, true, checkDeadline.Token).ConfigureAwait(false) &&
                     TryGet(connectionId, ticket, out _);
             }
             if (channel == 1 && payload != string.Empty && !IsValidChannelOne(root)) return false;
@@ -444,7 +469,8 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         try
         {
             if (!IsCurrent(sender) || IsExpired(sender.Member.Ticket)) return false;
-            var members = await _backplane.ObserveMembersAsync(sender.Member.Room, cancellationToken).ConfigureAwait(false);
+            var members = await _backplane.ObserveMembersAsync(sender.Member.Room, [sender.Context.ConnectionId],
+                cancellationToken).ConfigureAwait(false);
             if (members.Status != OfficeRealTimeBackplaneStatus.Ok || members.Epoch != sender.Room.Epoch)
             { InvalidateRoom(sender.Room); return false; }
             if (!members.Members.Any(x => x.Incarnation == sender.Member.Incarnation))
@@ -455,10 +481,15 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             var envelope = payload;
             var mutation = await _backplane.MutateAsync(sender.Member, sender.Room.Epoch!, Guid.NewGuid().ToString("N"),
                 kind, ClientKey(sender.Member.Ticket.ClientId), method, envelope, cancellationToken).ConfigureAwait(false);
-            // A definitive size/validation rejection did not publish an event.
-            // Preserve healthy peers; epoch changes still require a reconnect.
-            if (mutation.Status == OfficeRealTimeBackplaneStatus.Denied && mutation.Epoch == sender.Room.Epoch)
-                return false;
+            // These outcomes did not publish an event. A missing sender may
+            // have been replaced by another host between observation and mutation.
+            if (mutation.Epoch == sender.Room.Epoch)
+            {
+                if (mutation.Status is OfficeRealTimeBackplaneStatus.Denied or OfficeRealTimeBackplaneStatus.Busy)
+                    return false;
+                if (mutation.Status == OfficeRealTimeBackplaneStatus.Missing)
+                { DetachAndAbort(sender); return false; }
+            }
             if (mutation.Status != OfficeRealTimeBackplaneStatus.Ok || mutation.Epoch != sender.Room.Epoch)
             { InvalidateRoom(sender.Room); return false; }
             // Only the bounded dispatcher workers fetch event batches. Hub calls
@@ -484,15 +515,23 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
 
     private async Task RemoveQuietlyAsync(OfficeRealTimeBackplaneMember member, string? presenceKey)
     {
+        if (!_immediateCleanupSlots.Wait(0))
+        {
+            QueueCleanup(member);
+            return;
+        }
         try
         {
             using var deadline = new CancellationTokenSource(OperationTimeout);
-            await _backplane.RemoveAsync(member, presenceKey, Guid.NewGuid().ToString("N"), deadline.Token).ConfigureAwait(false);
+            var removed = await _backplane.RemoveAsync(member, presenceKey, Guid.NewGuid().ToString("N"),
+                deadline.Token).ConfigureAwait(false);
+            if (removed.Status == OfficeRealTimeBackplaneStatus.Busy) QueueCleanup(member);
         }
         catch (Exception error)
         {
             _logger?.LogWarning("Office RTC membership removal failed with {ErrorType}.", error.GetType().Name);
         }
+        finally { _immediateCleanupSlots.Release(); }
     }
 
     private async Task RunSchedulerAsync(CancellationToken stopping)
@@ -511,8 +550,12 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                     {
                         if (_connections.Count == 0) break;
                         var now = _time.GetUtcNow();
-                        foreach (var connection in _connections.Values)
-                            if (connection.Member.Ticket.ExpiresUtc <= now) expired.Add(connection);
+                        while (_ticketExpirations.TryGetExpired(now, out var connectionId))
+                        {
+                            var connection = _connections[connectionId];
+                            RemoveLocalLocked(connection);
+                            expired.Add(connection);
+                        }
                         foreach (var room in _rooms.Values)
                         {
                             if (room.Connections.Count == 0 || !room.Initialized) continue;
@@ -533,11 +576,6 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                     // Expiry never waits for a room coordinator or an I/O slot.
                     foreach (var connection in expired)
                     {
-                        lock (_sync)
-                        {
-                            if (!IsCurrentLocked(connection) || !IsExpired(connection.Member.Ticket)) continue;
-                            RemoveLocalLocked(connection);
-                        }
                         Interlocked.Increment(ref _expiryAborts);
                         connection.Context.Abort();
                         QueueCleanup(connection.Member);
@@ -563,8 +601,7 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
     {
         lock (_sync)
         {
-            if (_cleanupQueue.Count < MaxConnectionsPerHost)
-                _cleanupQueue[member.Incarnation] = member;
+            if (_cleanupIncarnations.Add(member.Incarnation)) _cleanupQueue.Enqueue(member);
             QueueCleanupWorkLocked();
         }
         SchedulePump();
@@ -587,17 +624,16 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
 
     private void EnqueueRoomLocked(LocalRoom room)
     {
-        if (room.ActiveWorkers != 0 || room.ReadyEnqueued || room.PendingWork.Count == 0 || IsStopping ||
+        if (room.ActiveWorkers != 0 || room.ReadyNode is not null || room.PendingWork.Count == 0 || IsStopping ||
             !_rooms.TryGetValue(room.Key, out var current) || !ReferenceEquals(current, room)) return;
-        room.ReadyEnqueued = true;
-        _readyWork.Enqueue(new(room, null));
+        room.ReadyNode = _readyWork.AddLast(new ReadyWork(room, null));
     }
 
     private void QueueCleanupWorkLocked()
     {
         if (_cleanupQueue.Count == 0 || _cleanupReady || _cleanupActive || IsStopping) return;
         _cleanupReady = true;
-        _readyWork.Enqueue(new(null, new(WorkKind.Cleanup, _time.GetUtcNow())));
+        _readyWork.AddLast(new ReadyWork(null, new(WorkKind.Cleanup, _time.GetUtcNow())));
     }
 
     // One ThreadPool callback drains as many immediately available slots as
@@ -640,10 +676,11 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                 { _workers.Release(); return; }
                 if (_readyWork.Count == 0)
                 { _workers.Release(); return; }
-                ready = _readyWork.Dequeue();
+                ready = _readyWork.First!.Value;
+                _readyWork.RemoveFirst();
                 if (ready.Room is { } room)
                 {
-                    room.ReadyEnqueued = false;
+                    room.ReadyNode = null;
                     if (!_rooms.TryGetValue(room.Key, out var current) || !ReferenceEquals(current, room) ||
                         room.Connections.Count == 0 || room.ActiveWorkers != 0 || room.PendingWork.Count == 0)
                     { _workers.Release(); continue; }
@@ -735,12 +772,16 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                 {
                     LocalConnection[] members;
                     lock (_sync) members = room.Connections.Values.ToArray();
-                    Interlocked.Increment(ref _heartbeatCalls);
-                    var result = await _backplane.HeartbeatAsync(members.Select(x => x.Member).ToArray(), deadline.Token).ConfigureAwait(false);
-                    if (result.Status != OfficeRealTimeBackplaneStatus.Ok)
-                    { InvalidateRoom(room); return; }
-                    foreach (var member in members)
-                        if (!result.CurrentIncarnations.Contains(member.Member.Incarnation)) DetachAndAbort(member);
+                    foreach (var batch in members.Chunk(MembershipBatchSize))
+                    {
+                        Interlocked.Increment(ref _heartbeatCalls);
+                        var result = await _backplane.HeartbeatAsync(batch.Select(x => x.Member).ToArray(), deadline.Token)
+                            .ConfigureAwait(false);
+                        if (result.Status != OfficeRealTimeBackplaneStatus.Ok)
+                        { InvalidateRoom(room); return; }
+                        foreach (var member in batch)
+                            if (!result.CurrentIncarnations.Contains(member.Member.Incarnation)) DetachAndAbort(member);
+                    }
                     lock (_sync) room.LastSuccessfulBrokerUtc = room.LastHeartbeatUtc = _time.GetUtcNow();
                     break;
                 }
@@ -751,16 +792,14 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                     break;
                 case WorkKind.Reap:
                 {
-                    LocalConnection[] local;
-                    lock (_sync) local = room.Connections.Values.ToArray();
-                    var observed = await _backplane.ObserveMembersAsync(room.Key, deadline.Token).ConfigureAwait(false);
+                    var observed = await _backplane.ReapExpiredAsync(room.Key, deadline.Token).ConfigureAwait(false);
                     if (observed.Status == OfficeRealTimeBackplaneStatus.Busy)
-                    { lock (_sync) room.LastReapUtc = _time.GetUtcNow(); break; }
+                    {
+                        // Continue the bounded Redis cleanup on the next scheduler tick.
+                        break;
+                    }
                     if (observed.Status != OfficeRealTimeBackplaneStatus.Ok || observed.Epoch != room.Epoch)
                     { InvalidateRoom(room); return; }
-                    var current = observed.Members.Select(member => member.Incarnation).ToHashSet();
-                    foreach (var member in local)
-                        if (!current.Contains(member.Member.Incarnation)) DetachAndAbort(member);
                     lock (_sync) room.LastReapUtc = _time.GetUtcNow();
                     break;
                 }
@@ -799,6 +838,13 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
     {
         LocalConnection[] connections;
         lock (_sync) connections = room.Connections.Values.ToArray();
+        foreach (var batch in connections.Chunk(IOfficeRealTimeAuthorizer.BatchSize))
+            await AuthorizeBatchAsync(room, batch, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task AuthorizeBatchAsync(LocalRoom room, LocalConnection[] connections,
+        CancellationToken cancellationToken)
+    {
         while (connections.Length > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -837,17 +883,26 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         OfficeRealTimeBackplaneMember[] batch;
         lock (_sync)
         {
-            batch = _cleanupQueue.Values.Take(32).ToArray();
-            foreach (var member in batch) _cleanupQueue.Remove(member.Incarnation);
+            batch = new OfficeRealTimeBackplaneMember[Math.Min(MembershipBatchSize, _cleanupQueue.Count)];
+            for (int i = 0; i < batch.Length; i++)
+            {
+                batch[i] = _cleanupQueue.Dequeue();
+                _cleanupIncarnations.Remove(batch[i].Incarnation);
+            }
         }
         for (int index = 0; index < batch.Length; index++)
         {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                for (int retry = index; retry < batch.Length; retry++) QueueCleanup(batch[retry]);
+                return;
+            }
             var member = batch[index];
             try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                await _backplane.RemoveAsync(member, ClientKey(member.Ticket.ClientId), Guid.NewGuid().ToString("N"), cancellationToken)
+                var removed = await _backplane.RemoveAsync(member, ClientKey(member.Ticket.ClientId), Guid.NewGuid().ToString("N"), cancellationToken)
                     .ConfigureAwait(false);
+                if (removed.Status == OfficeRealTimeBackplaneStatus.Busy) QueueCleanup(member);
             }
             catch (Exception error)
             {
@@ -870,6 +925,11 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         if (epoch is null) return false;
         var read = await _backplane.ReadEventsAsync(room.Key, epoch, cursor, MaxEventsPerPoll, MaxBytesPerPoll, cancellationToken)
             .ConfigureAwait(false);
+        if (read.Status == OfficeRealTimeBackplaneStatus.Busy && read.NeedsCleanup && read.Epoch == epoch)
+        {
+            SignalRoomChanged(room.Key);
+            return true;
+        }
         if (read.Status != OfficeRealTimeBackplaneStatus.Ok || read.NeedsCleanup || read.HasGap || read.Epoch != epoch ||
             read.Events.Count > MaxEventsPerPoll ||
             (read.Events.Count == 0 && read.Watermark > cursor) ||
@@ -896,6 +956,7 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             }
             finally { Dequeue(room, item, item.EncodedBytes); }
         }
+        if (room.Cursor < read.Watermark) SignalRoomChanged(room.Key);
         return true;
     }
 
@@ -909,7 +970,8 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             foreach (var recipient in room.Connections.Values)
             {
                 var incarnation = recipient.Member.Incarnation;
-                if (incarnation == item.Sender.Incarnation || item.Sequence <= recipient.AdmissionWatermark) continue;
+                if (incarnation == item.Sender.Incarnation || recipient.Context.ConnectionId == item.Sender.ConnectionId ||
+                    item.Sequence <= recipient.AdmissionWatermark) continue;
                 if (presenceChange && room.PresenceWatermark.TryGetValue(incarnation, out long watermark) &&
                     item.Sequence <= watermark) continue;
                 recipients.Add(recipient);
@@ -929,23 +991,22 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         // A room worker reserves capacity for at most four concurrent sends. Four
         // workers therefore admit at most sixteen sends, including canceled I/O
         // that has not physically completed. The coordinator retains event order.
-        Dictionary<Guid, OfficeRealTimeBackplaneMember>? observed = null;
         var eligible = new List<LocalConnection>(4);
         var sends = new List<Task>(4);
         for (int start = 0; start < recipients.Count; start += 4)
         {
-            // Share membership only across groups that authorize and send synchronously.
-            if (observed is null)
-            {
-                var members = await _backplane.ObserveMembersAsync(room.Key, cancellationToken).ConfigureAwait(false);
-                if (members.Status != OfficeRealTimeBackplaneStatus.Ok || members.Epoch != room.Epoch)
-                { InvalidateRoom(room); return false; }
-                observed = members.Members.ToDictionary(member => member.Incarnation);
-            }
+            int end = Math.Min(start + 4, recipients.Count);
+            var ids = new List<string>(5);
+            if (!departure) ids.Add(item.Sender.ConnectionId);
+            for (int i = start; i < end; i++) ids.Add(recipients[i].Context.ConnectionId);
+            var members = await _backplane.ObserveMembersAsync(room.Key, ids, cancellationToken).ConfigureAwait(false);
+            if (members.Status != OfficeRealTimeBackplaneStatus.Ok || members.Epoch != room.Epoch)
+            { InvalidateRoom(room); return false; }
+            var observed = members.Members.ToDictionary(member => member.Incarnation);
             observed.TryGetValue(item.Sender.Incarnation, out var currentSender);
             if (!departure && currentSender is null) return true;
             eligible.Clear();
-            for (int i = start; i < Math.Min(start + 4, recipients.Count); i++)
+            for (int i = start; i < end; i++)
             {
                 var recipient = recipients[i];
                 if (!observed.ContainsKey(recipient.Member.Incarnation) || IsExpired(recipient.Member.Ticket))
@@ -954,7 +1015,6 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             }
             if (eligible.Count == 0) continue;
             long authorizationGeneration;
-            bool waitedForAuthorization = false;
             bool[] allowed;
             bool senderAllowed;
             while (true)
@@ -964,13 +1024,11 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                 if (!departure) checks.Add(new(currentSender!.Ticket, item.Kind == "notification" ? DocumentAccess.Write : DocumentAccess.Read, true));
                 checks.AddRange(eligible.Select(x => new OfficeRealTimeTicketCheck(x.Member.Ticket, DocumentAccess.Read, false)));
                 authorizationGeneration = _backplane.Generation;
-                var authorization = _authorizer.AuthorizeTogetherAsync(checks, cancellationToken);
-                waitedForAuthorization |= !authorization.IsCompletedSuccessfully;
-                allowed = await authorization.ConfigureAwait(false);
+                allowed = await _authorizer.AuthorizeTogetherAsync(checks, cancellationToken).ConfigureAwait(false);
                 if (allowed.Length != checks.Count) { InvalidateRoom(room); return false; }
                 senderAllowed = departure || allowed[0] && !IsExpired(currentSender!.Ticket);
                 if (senderAllowed) break;
-                var refreshed = await _backplane.ObserveMembersAsync(room.Key, cancellationToken).ConfigureAwait(false);
+                var refreshed = await _backplane.ObserveMembersAsync(room.Key, ids, cancellationToken).ConfigureAwait(false);
                 if (refreshed.Status != OfficeRealTimeBackplaneStatus.Ok || refreshed.Epoch != room.Epoch)
                 { InvalidateRoom(room); return false; }
                 observed = refreshed.Members.ToDictionary(member => member.Incarnation);
@@ -1024,7 +1082,6 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             }
             // Each monitor enforces its own deadline. One transport ignoring
             // cancellation cannot postpone the other recipients' local aborts.
-            if (waitedForAuthorization || sends.Count > 0) observed = null;
             if (sends.Count > 0) await Task.WhenAll(sends).ConfigureAwait(false);
             if (!senderAllowed) return true;
         }
@@ -1072,7 +1129,10 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
     private void RemoveLocalLocked(LocalConnection connection)
     {
         _connections.Remove(connection.Context.ConnectionId);
+        _ticketExpirations.Remove(connection.Member.Ticket, connection.Context.ConnectionId);
         connection.Room.Connections.Remove(connection.Context.ConnectionId);
+        if (connection.Room.Clients.TryGetValue(connection.Member.Ticket.ClientId, out var client) &&
+            ReferenceEquals(client, connection)) connection.Room.Clients.Remove(connection.Member.Ticket.ClientId);
         connection.Room.PresenceWatermark.Remove(connection.Member.Incarnation);
         if (connection.Room.Connections.Count == 0 && connection.Room.Reservations == 0)
         {
@@ -1156,7 +1216,7 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         _backplane.IsHealthy && room.BackplaneGeneration == _backplane.Generation;
 
     private void ReleaseReservation(LocalRoom room)
-    { lock (_sync) { room.Reservations--; _connectReservations--; if (room.Reservations == 0 && room.Connections.Count == 0) RemoveRoomLocked(room); } }
+    { lock (_sync) { room.Reservations--; if (room.Reservations == 0 && room.Connections.Count == 0) RemoveRoomLocked(room); } }
 
     private void ReleaseEmptyRoom(LocalRoom room)
     { lock (_sync) if (room.Reservations == 0 && room.Connections.Count == 0) RemoveRoomLocked(room); }
@@ -1167,13 +1227,10 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         _rooms.Remove(room.Key);
         room.PendingWork.Clear();
         room.Queued.Clear();
-        room.ReadyEnqueued = false;
-        if (_readyWork.Count == 0) return;
-        int count = _readyWork.Count;
-        for (int i = 0; i < count; i++)
+        if (room.ReadyNode is { } node)
         {
-            var item = _readyWork.Dequeue();
-            if (!ReferenceEquals(item.Room, room)) _readyWork.Enqueue(item);
+            _readyWork.Remove(node);
+            room.ReadyNode = null;
         }
     }
 
@@ -1241,6 +1298,7 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         internal OfficeRealTimeRoomKey Key { get; } = key;
         internal SemaphoreSlim Coordinator { get; } = new(1, 1);
         internal Dictionary<string, LocalConnection> Connections { get; } = new(StringComparer.Ordinal);
+        internal Dictionary<Guid, LocalConnection> Clients { get; } = [];
         internal Dictionary<Guid, long> PresenceWatermark { get; } = [];
         internal Queue<(long Sequence, int Bytes)> PendingEvents { get; } = new();
         internal Queue<WorkRequest> PendingWork { get; } = new();
@@ -1251,7 +1309,7 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         internal int Reservations { get; set; }
         internal int ActiveWorkers { get; set; }
         internal WorkKind? ActiveKind { get; set; }
-        internal bool ReadyEnqueued { get; set; }
+        internal LinkedListNode<ReadyWork>? ReadyNode { get; set; }
         internal int QueueEvents { get; set; }
         internal int QueueBytes { get; set; }
         internal bool Initialized { get; set; }

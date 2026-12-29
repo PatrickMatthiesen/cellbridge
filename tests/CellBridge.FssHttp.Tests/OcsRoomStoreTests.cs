@@ -6,7 +6,7 @@ namespace CellBridge.FssHttp.Tests;
 public sealed class OcsRoomStoreTests
 {
     [Fact]
-    public async Task First_joins_share_a_room_and_exclude_a_waiting_external_writer()
+    public async Task First_joins_share_a_room_without_blocking_another_document()
     {
         var clock = new ManualClock();
         using var store = new OcsRoomRegistry(clock);
@@ -24,53 +24,21 @@ public sealed class OcsRoomStoreTests
         }, default).AsTask();
 
         var second = JoinAsync(store, head, ticket, "second").AsTask();
-        var writer = store.TryAcquireWriteAsync(head, default).AsTask();
-        var otherWriter = store.TryAcquireWriteAsync(other, default).AsTask();
+        var otherWriter = JoinAsync(store, other, IssueTicket(other, ticket.ExpiresUtc), "independent").AsTask();
         bool secondWaited = !second.IsCompleted;
-        bool writerWaited = !writer.IsCompleted;
         bool otherWriterEntered = otherWriter.IsCompletedSuccessfully;
         release.SetResult();
 
-        using (var blocked = await writer)
-            Assert.Null(blocked);
-        using var independent = await otherWriter;
+        var independent = await otherWriter;
         var firstJoin = await first;
         var secondJoin = await second;
         Assert.True(secondWaited);
-        Assert.True(writerWaited);
         Assert.True(otherWriterEntered);
-        Assert.NotNull(independent);
+        Assert.NotEqual(firstJoin.Session, independent.Session);
         Assert.Equal(200, firstJoin.Status);
         Assert.Equal(200, secondJoin.Status);
         Assert.Equal(firstJoin.Session, secondJoin.Session);
         Assert.NotEqual(firstJoin.Participant, secondJoin.Participant);
-    }
-
-    [Fact]
-    public async Task External_writer_blocks_a_first_join_until_it_releases_the_slot()
-    {
-        var clock = new ManualClock();
-        using var store = new OcsRoomRegistry(clock);
-        var documents = new CellBridgeDocumentService(TestStorage.Memory());
-        var head = await CreateDocumentAsync(documents, "shared");
-        var other = await CreateDocumentAsync(documents, "other");
-        Task<OcsReply> join;
-        Task<OcsReply> otherJoin;
-        bool joinWaited;
-        bool otherJoinEntered;
-        using (var writer = await store.TryAcquireWriteAsync(head, default))
-        {
-            Assert.NotNull(writer);
-            join = JoinAsync(store, head, IssueTicket(head, clock.Now.AddHours(1)), "first").AsTask();
-            otherJoin = JoinAsync(store, other, IssueTicket(other, clock.Now.AddHours(1)), "other").AsTask();
-            joinWaited = !join.IsCompleted;
-            otherJoinEntered = otherJoin.IsCompletedSuccessfully;
-        }
-
-        Assert.Equal(200, (await join).Status);
-        Assert.Equal(200, (await otherJoin).Status);
-        Assert.True(joinWaited);
-        Assert.True(otherJoinEntered);
     }
 
     [Fact]
@@ -85,24 +53,21 @@ public sealed class OcsRoomStoreTests
         var leave = ExecuteAsync(store, head.ResourceId, create: false, async (room, _) =>
         {
             await release.Task;
-            room.Leave(original.Participant!, clock.Now);
+            room.Leave(original.Participant!);
             return new(200);
         }, default).AsTask();
         using var cancellation = new CancellationTokenSource();
         var canceledJoin = ExecuteAsync(store, head.ResourceId, create: true,
             (_, _) => throw new InvalidOperationException("Canceled join entered the room."), cancellation.Token).AsTask();
-        var canceledWriter = store.TryAcquireWriteAsync(head, cancellation.Token).AsTask();
         var lookup = ExecuteAsync(store, head.ResourceId, create: false,
             (_, _) => throw new InvalidOperationException("Lookup entered the retired room."), default).AsTask();
 
         try
         {
             Assert.False(canceledJoin.IsCompleted);
-            Assert.False(canceledWriter.IsCompleted);
             Assert.False(lookup.IsCompleted);
             cancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledJoin);
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledWriter);
         }
         finally
         {
@@ -118,7 +83,7 @@ public sealed class OcsRoomStoreTests
     }
 
     [Fact]
-    public async Task Maintenance_expires_a_member_and_recovers_its_staged_capacity()
+    public async Task Expiry_removes_only_the_expired_member_and_recovers_its_staged_capacity()
     {
         var clock = new ManualClock();
         using var store = new OcsRoomRegistry(clock);
@@ -148,11 +113,10 @@ public sealed class OcsRoomStoreTests
 
         Assert.NotEmpty(staged.Blocks);
         clock.Now = shortTicket.ExpiresUtc;
-        store.Sweep();
-        Assert.Empty(staged.Blocks);
-
         var reply = await ExecuteAsync(store, head.ResourceId, create: false, (room, _) =>
         {
+            room.Expire(clock.Now);
+            Assert.Empty(staged.Blocks);
             Assert.Equal(1, room.Count);
             Assert.False(room.IsMember("short", expiring.Session!, expiring.Participant!, shortTicket.Id, clock.Now));
             Assert.True(room.IsMember("long", surviving.Session!, surviving.Participant!, longTicket.Id, clock.Now));
@@ -162,31 +126,23 @@ public sealed class OcsRoomStoreTests
     }
 
     [Fact]
-    public async Task Creating_at_room_capacity_reclaims_an_expired_slot()
+    public async Task Cache_can_evict_idle_rooms_without_a_limit_on_open_documents()
     {
-        const int roomLimit = 256;
         var clock = new ManualClock();
         using var store = new OcsRoomRegistry(clock);
-        var head = await CreateDocumentAsync(new(TestStorage.Memory()), "expiring");
-        var shortTicket = IssueTicket(head, clock.Now.AddMinutes(1));
-        Assert.Equal(200, (await JoinAsync(store, head, shortTicket, "short")).Status);
-        for (int i = 1; i < roomLimit; i++)
+        var head = await CreateDocumentAsync(new(TestStorage.Memory()), "plain");
+        var ticket = IssueTicket(head, clock.Now.AddHours(1));
+        var first = await JoinAsync(store, head, ticket, "first");
+        for (int i = 0; i < 300; i++)
         {
             var active = head with { ResourceId = Guid.NewGuid() };
-            Assert.Equal(200, (await JoinAsync(store, active, IssueTicket(active, clock.Now.AddHours(1)), "long")).Status);
+            Assert.Equal(200, (await JoinAsync(store, active, IssueTicket(active, ticket.ExpiresUtc), "other")).Status);
         }
-
-        var next = head with { ResourceId = Guid.NewGuid() };
-        var nextTicket = IssueTicket(next, clock.Now.AddHours(1));
-        Assert.Equal(503, (await JoinAsync(store, next, nextTicket, "next")).Status);
-        clock.Now = shortTicket.ExpiresUtc;
-        Assert.Equal(200, (await JoinAsync(store, next, nextTicket, "next")).Status);
-        var expired = await ExecuteAsync(store, head.ResourceId, create: false,
-            (_, _) => throw new InvalidOperationException("Expired room remained in the store."), default);
-        Assert.Equal(409, expired.Status);
-
-        var overflow = head with { ResourceId = Guid.NewGuid() };
-        Assert.Equal(503, (await JoinAsync(store, overflow, IssueTicket(overflow, nextTicket.ExpiresUtc), "overflow")).Status);
+        Assert.Equal(first.Session, (await JoinAsync(store, head, ticket, "first")).Session);
+        clock.Now += TimeSpan.FromMinutes(2);
+        store.Sweep();
+        using var lease = await store.EnterAsync(head.ResourceId, default);
+        Assert.True(lease.Room.IsEmpty);
     }
 
     [Fact]
@@ -245,8 +201,8 @@ public sealed class OcsRoomStoreTests
     private static async ValueTask<OcsReply> ExecuteAsync(OcsRoomRegistry store, Guid resourceId, bool create,
         Func<OcsRoom, CancellationToken, ValueTask<OcsReply>> transition, CancellationToken ct)
     {
-        using var lease = await store.EnterRoomAsync(resourceId, create, ct);
-        if (lease is null) return new(create ? 503 : 409);
+        using var lease = await store.EnterAsync(resourceId, ct);
+        if (!create && lease.Room.IsEmpty) return new(409);
         return await transition(lease.Room, ct);
     }
 
@@ -270,6 +226,7 @@ public sealed class OcsRoomStoreTests
 
     private static OcsBlob AddBlob(OcsUpload upload, OcsBlobBudget budget, string id)
     {
+        id = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(id));
         var blob = new OcsBlob(id, 1, budget);
         upload.Blobs.Add(id, blob);
         blob.Append([42]);

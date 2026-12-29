@@ -14,51 +14,143 @@ internal interface IOcsRoomStore
     ValueTask<OcsReply> ExecuteAsync(OcsCommand command, CancellationToken ct);
 }
 
-internal sealed class InMemoryOcsRoomStore(OcsRoomRegistry registry, OcsAccess access,
-    OcsPackage package, OcsUpdates updates, TimeProvider time) : IOcsRoomStore
+internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, ICollaborationRepository repository,
+    OcsPackage package, OcsUpdates updates, OcsBlobBudget budget, TimeProvider time) : IOcsRoomStore
 {
     public async ValueTask<OcsReply> ExecuteAsync(OcsCommand command, CancellationToken ct)
     {
         var (operation, ticket, client, session, participant, proof, control, _) = command;
         var json = control.RootElement;
         bool join = operation is "JOIN_SESSION" or "JOIN_EXISTING_SESSION";
-        string? requestedSession = join ? ReadJoin(json) : null;
-        bool create = operation == "JOIN_SESSION" && requestedSession is null;
+        var offer = join ? ReadJoin(json, ticket.CanWrite) : null;
+        bool existing = operation == "JOIN_EXISTING_SESSION" || offer?.Requested is not null;
         OcsManifest? manifest = null;
         DocumentHead? source = null;
+        string? checkedIndex = null;
+        (long Head, CollaborationCursor? Room)? rejected = null;
+        int collisions = 0;
         try
         {
             while (true)
             {
-                using var lease = await registry.EnterRoomAsync(ticket.ResourceId, create, ct);
-                var authorized = await access.AuthorizeAsync(ticket, ct);
-                if (authorized is null) return new(403);
-                // A 410 tells Office to recover from the published host file.
-                if (lease is null) return new(create ? 503 : 410);
+                ct.ThrowIfCancellationRequested();
+                if (collisions > 1)
+                    await Task.Delay(Random.Shared.Next(1, Math.Min(collisions, 25) * 2), ct);
+                using var lease = await registry.EnterAsync(ticket.ResourceId, ct);
                 var room = lease.Room;
-                if (join)
-                    return Join(room, ticket, authorized, client, !create, requestedSession, json.GetProperty("SupportedFormats"));
-
-                var head = authorized.Control.Head;
-                if (room.IsEmpty || session != room.Id || !room.Matches(head)) return new(410);
-                if (!room.IsMember(client, session, participant, proof, time.GetUtcNow())) return new(409);
-                if (room.Main.Count == 0 && operation is not ("PUT_BLOBS" or "LEAVE_SESSION"))
+                OcsReply? reply = null;
+                bool keep = false;
+                try
                 {
-                    if (manifest is null)
+                    // Read the room before the authorization snapshot. Never expose a newer
+                    // edit using a grant that predates a concurrent revocation.
+                    var read = await repository.ReadCollaborationAsync(ticket.ResourceId, room.Cursor, ct);
+                    var authorized = await access.AuthorizeAsync(ticket, ct);
+                    if (authorized is null)
                     {
-                        // Cold hashing and presentation metadata reads run outside the gate.
-                        // Recheck the participant, write grant and file version on reentry.
-                        source = head;
-                        lease.Dispose();
-                        manifest = await package.ReadManifestAsync(head, ct);
-                        continue;
+                        keep = true;
+                        return new(403);
                     }
-                    if (!room.Matches(source!)) return new(410);
-                    room.Main = manifest.Entries;
-                    room.Presentation = manifest.Presentation;
-                    manifest = null;
+                    var head = authorized.Control.Head;
+                    // Retry a concurrent write against its new state. A refusal at
+                    // the same head and cursor cannot be resolved by another attempt.
+                    if (rejected == (head.StateVersion, read.State?.Cursor)) return new(409);
+                    if (read.State is { } stored && (stored.LifecycleGeneration != head.LifecycleGeneration ||
+                        stored.ContentVersion != head.ContentVersion))
+                    {
+                        // A file publication raced these two reads. Re-select once.
+                        if (collisions++ == 0) continue;
+                        return new(409);
+                    }
+                    room.Refresh(read, budget, ct);
+                    room.Expire(time.GetUtcNow());
+                    if (offer is not null)
+                    {
+                        // Office may reuse a live ticket after a native save added
+                        // content that this collaboration format cannot represent.
+                        if (!existing && (room.IsEmpty || !room.Matches(head)) && checkedIndex != head.Package.ZipIndexSha256)
+                        {
+                            var eligible = package.CanOpenAsync(head, ct);
+                            if (!eligible.IsCompleted)
+                            {
+                                // An uncached package check can involve storage I/O.
+                                if (room.Modified) room.Clear();
+                                keep = true;
+                                lease.Dispose();
+                                if (!await eligible) return new(501);
+                                checkedIndex = head.Package.ZipIndexSha256;
+                                continue;
+                            }
+                            if (!await eligible) return new(501);
+                        }
+                        reply = Join(room, ticket, authorized, client, existing, offer);
+                    }
+                    else
+                    {
+                        keep = !room.Modified;
+                        if (room.IsEmpty || session != room.Id || !room.Matches(head)) return new(410);
+                        if (!room.IsMember(client, session, participant, proof, time.GetUtcNow())) return new(409);
+                        if (operation is "PUT_BLOBS" or "UPDATE" && (!ticket.CanWrite || !room.CanWrite(participant)))
+                            return new(403);
+                        keep = false;
+                        bool leavingWithEdits = operation == "LEAVE_SESSION" && room.Format == OcsFormats.Word &&
+                            room.Pending && room.CanWrite(participant);
+                        if (room.Main.Count == 0 && room.Word is null && (leavingWithEdits ||
+                            operation is not ("PUT_BLOBS" or "LEAVE_SESSION")))
+                        {
+                            if (manifest is null)
+                            {
+                                // Read the immutable package outside the gate.
+                                source = head;
+                                if (room.Modified) room.Clear();
+                                keep = true;
+                                lease.Dispose();
+                                manifest = await package.ReadManifestAsync(head, ct);
+                                continue;
+                            }
+                            if (!room.Matches(source!)) return new(410);
+                            var selected = manifest;
+                            manifest = null;
+                            room.InstallManifest(selected);
+                        }
+                        reply = await ExecuteMemberAsync(room, authorized, command, ct);
+                    }
+
+                    if (reply.Status != 200 && !reply.ParticipantLeft)
+                    {
+                        // A competing graph checkpoint or a join can move the room between
+                        // preparation and commit. Retry only if the selected cursor changed.
+                        if (room.ContentVersion != head.ContentVersion &&
+                            (await repository.ReadCollaborationAsync(ticket.ResourceId, room.Cursor, ct)).State?.Cursor != room.Cursor)
+                        {
+                            collisions++;
+                            continue;
+                        }
+                        keep = !room.Modified;
+                        return reply;
+                    }
+                    if (room.Modified)
+                    {
+                        var change = room.PrepareChange();
+                        if (!await repository.TryApplyCollaborationAsync(ticket.ResourceId, head.StateVersion, change, ct))
+                        {
+                            rejected = (head.StateVersion, change.Expected);
+                            collisions++;
+                            continue;
+                        }
+                        room.Committed(change);
+                    }
+                    keep = true;
+                    return reply;
                 }
-                return await ExecuteMemberAsync(room, authorized, command, ct);
+                finally
+                {
+                    if (!keep)
+                    {
+                        room.Clear();
+                        if (reply?.Lease is { } pending) await pending.DisposeAsync();
+                    }
+                }
             }
         }
         finally { manifest?.Dispose(); }
@@ -75,27 +167,25 @@ internal sealed class InMemoryOcsRoomStore(OcsRoomRegistry registry, OcsAccess a
             OcsControl.ValidateRequestMetadata(json);
             foreach (var field in json.EnumerateObject())
             {
-                if (field.Name == "LastKnownHostStateRequired") OcsControl.Boolean(field.Value);
+                if (field.Name == "LastKnownHostStateRequired" ||
+                    field.Name == "AwaitLockReleaseIfLast" && room.Format == OcsFormats.Word)
+                    OcsControl.Boolean(field.Value);
                 else if (!OcsControl.IsMetadata(field.Name)) return new(400);
             }
-            room.Leave(participant, time.GetUtcNow());
-            if (room.Pending && room.Count == 0) return new(409);
-            var index = authorized.Control.Partitions.FirstOrDefault(p => p.Kind == 0)?.Knowledge;
-            if (index is null) return new(409);
-            return new(200, new { LastKnownHostState = new[] { room.HostState(index.Value) } });
+            return await updates.LeaveAsync(room, authorized, ticket, participant, client, ct);
         }
 
         var rotated = proof == ticket.Id ? null : access.IssueSession(ticket, client, session, participant);
+        if (rotated is not null) room.Renew(participant, ticket);
         var reply = operation switch
         {
             "PUT_BLOBS" => upload!.Matches(json) ? room.Stage(participant, upload, time.GetUtcNow()) : new OcsReply(400),
             "GET_BLOBS" => await GetBlobsAsync(room, head, json, ct),
-            "GET_REVISION" => await GetRevisionAsync(room, authorized, json, ct),
+            "GET_REVISION" => await GetRevisionAsync(room, authorized, command, ct),
             "UPDATE" => await updates.ExecuteAsync(room, authorized, ticket, participant, client, control, upload!, ct),
             _ => new OcsReply(501),
         };
         if (rotated is null || reply.Status != 200) return reply;
-        room.Renew(participant, ticket);
         return reply with { SessionToken = rotated };
     }
 
@@ -108,19 +198,17 @@ internal sealed class InMemoryOcsRoomStore(OcsRoomRegistry registry, OcsAccess a
         return await package.ReadAsync(room, head, room.Select(null, out _), new(), new { }, ct, requested);
     }
 
-    private static string? ReadJoin(JsonElement json)
+    private sealed record Offer(string? Requested, JsonElement Formats, bool ReadOnly);
+
+    private static Offer ReadJoin(JsonElement json, bool canWrite)
     {
-        var formats = OcsControl.Required(json, "SupportedFormats", JsonValueKind.Array);
-        ValidateJoinFormats(formats);
-        if (formats.GetArrayLength() == 0) throw new InvalidDataException("A supported OCS format is required.");
+        bool readOnly = !canWrite;
         string? requested = null;
         foreach (var field in json.EnumerateObject())
         {
             switch (field.Name)
             {
-                case "SupportedFormats":
-                    break;
-                case "SupportedReadOnlyFormats":
+                case "SupportedFormats" or "SupportedReadOnlyFormats":
                     ValidateJoinFormats(field.Value);
                     break;
                 case "IsEnlightedMVLClient" or "IsZipItCapableClient" or "CanAcceptCollabFormatChange" or "ClientSupportsZipMode":
@@ -136,14 +224,21 @@ internal sealed class InMemoryOcsRoomStore(OcsRoomRegistry registry, OcsAccess a
                     requested = OcsControl.OptionalGuid(json, field.Name)?.ToString("D");
                     break;
                 case "ReadOnlyScenarioType":
-                    if (OcsControl.Optional(json, field.Name) is not null) throw new OcsUnsupportedException();
+                    if (OcsControl.OptionalScalar(json, field.Name) is { } scenario)
+                    {
+                        _ = OcsControl.Number(scenario);
+                        readOnly = true;
+                    }
                     break;
                 default:
                     if (!OcsControl.IsMetadata(field.Name)) throw new OcsUnsupportedException();
                     break;
             }
         }
-        return requested;
+        var formats = readOnly && json.TryGetProperty("SupportedReadOnlyFormats", out var readers) &&
+            readers.GetArrayLength() != 0 ? readers : OcsControl.Required(json, "SupportedFormats", JsonValueKind.Array);
+        if (formats.GetArrayLength() == 0) throw new InvalidDataException("A supported OCS format is required.");
+        return new(requested, formats, readOnly);
     }
 
     private static void ValidateJoinFormats(JsonElement formats)
@@ -159,17 +254,19 @@ internal sealed class InMemoryOcsRoomStore(OcsRoomRegistry registry, OcsAccess a
     }
 
     private static OcsReply Join(OcsRoom room, OcsTicket ticket, OfficeRealTimeAdmission admission,
-        string client, bool existing, string? requested, JsonElement formats)
+        string client, bool existing, Offer offer)
     {
+        var (requested, formats, readOnly) = offer;
         var head = admission.Control.Head;
         if (!CellBridgeDocumentService.SupportsOfficeCollaboration(head)) return new(501);
         bool active = !room.IsEmpty && room.Matches(head);
         if (existing && (!active || requested is not null && requested != room.Id)) return new(410);
         var format = active ? room.Format :
+            head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase) ? OcsFormats.Word :
             !head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase) ? OcsFormats.Excel :
             Offers(OcsFormats.SlidesV2) ? OcsFormats.SlidesV2 : OcsFormats.SlidesV1;
         if (!Offers(format)) return new(501);
-        var member = room.Join(head, ticket, client, requested, existing, format);
+        var member = room.Join(head, ticket, client, requested, existing, format, readOnly);
         if (member is null) return new(409);
         return new(200, new
         {
@@ -186,8 +283,9 @@ internal sealed class InMemoryOcsRoomStore(OcsRoomRegistry registry, OcsAccess a
     }
 
     private async ValueTask<OcsReply> GetRevisionAsync(OcsRoom room, OfficeRealTimeAdmission admission,
-        JsonElement json, CancellationToken ct)
+        OcsCommand command, CancellationToken ct)
     {
+        var json = command.Control.RootElement;
         ulong? requiredSerial = null;
         if (json.TryGetProperty("RequiredHostVersion", out var versions))
         {
@@ -262,7 +360,14 @@ internal sealed class InMemoryOcsRoomStore(OcsRoomRegistry registry, OcsAccess a
                 synchronize.SequenceNumber > room.Sequence) return new(409);
             flush |= synchronize.SequenceNumber > room.HostSequence;
         }
-        // Only a native checkpoint can publish the workbook.
+        if (room.Word is not null && room.Pending && room.CanWrite(command.Participant) &&
+            (flush || room.WordSaveDue(time.GetUtcNow(), idle: true)))
+        {
+            var saved = await updates.SaveWordAsync(room, admission, command.Ticket, command.Client, serial, ct);
+            if (saved is null) return new(409);
+            serial = saved.Value;
+        }
+        // A workbook needs the native main/ changes to publish a checkpoint.
         if (flush && room.Pending) return new(409);
         var items = room.Select(from?.SequenceNumber, out var overlay);
         return await package.ReadAsync(room, admission.Control.Head, items, options, new

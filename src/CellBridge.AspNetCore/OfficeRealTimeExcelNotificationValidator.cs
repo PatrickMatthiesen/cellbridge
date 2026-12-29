@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
@@ -7,6 +8,25 @@ namespace CellBridge.AspNetCore;
 // revision and blob metadata. The stores retain the original bounded JSON string.
 internal static class OfficeRealTimeExcelNotificationValidator
 {
+    public static bool TryGetReportAccess(JsonElement root, bool collaborationEnabled, out DocumentAccess access)
+    {
+        access = DocumentAccess.Read;
+        if (root.EnumerateObject().Count() != 2 || !root.TryGetProperty("Id", out var reportId) ||
+            reportId.ValueKind != JsonValueKind.String || !Guid.TryParse(reportId.GetString(), out var id))
+            return false;
+
+        // Channel 4 reports save completion or receive latency. Neither publishes document state.
+        if (collaborationEnabled && id != Guid.Empty &&
+            root.TryGetProperty("OnBehalfOfOcs", out var ocs) && ocs.ValueKind == JsonValueKind.True)
+        {
+            access = DocumentAccess.Write;
+            return true;
+        }
+
+        return root.TryGetProperty("TD", out var delay) && delay.ValueKind == JsonValueKind.Number &&
+            delay.TryGetInt32(out var milliseconds) && milliseconds >= 0;
+    }
+
     public static bool IsValid(JsonElement root, int channel, Guid ticketClientId)
     {
         if (!IdentityMatches(root, "A", ticketClientId) ||

@@ -11,7 +11,7 @@ public static class NormalizedRelationalSchemaAssertions
     {
         var tables = context.GetService<IDesignTimeModel>().Model.GetRelationalModel().Tables
             .Where(table => table.Name.Contains("repository_", StringComparison.Ordinal)).ToArray();
-        if (tables.Length != 21) throw new InvalidOperationException("The normalized model must have twenty-one tables.");
+        Assert.Equal(23, tables.Length);
         await context.Database.OpenConnectionAsync();
         var connection = context.Database.GetDbConnection();
         foreach (var table in tables)

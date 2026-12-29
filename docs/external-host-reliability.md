@@ -239,9 +239,9 @@ service reads provider snapshots and has no process-wide document cache to evict
 
 ## Storage compatibility and validation
 
-Both database providers require the normalized document schema version 1.
-Earlier document migrations are incompatible. Keep each database and its
-content store paired with matching binaries. See the
+Both database providers require document schema version 2. Setup upgrades
+normalized schema version 1 in place. Keep each database and its content store
+paired with matching binaries. See the
 [host update procedure](storage-providers.md#updating-a-host).
 
 `ExternalPublicationTests`, `SharedHostLockTests` and `HostLifecycleTests` cover

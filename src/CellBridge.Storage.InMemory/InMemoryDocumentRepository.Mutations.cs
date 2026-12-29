@@ -226,6 +226,14 @@ public sealed partial class InMemoryDocumentRepository
             if (!fileChanged && publication.Package is { } metadataPackage &&
                 metadataPackage with { RevisionNumber = entry.Head.Package.RevisionNumber } != entry.Head.Package)
                 throw new InvalidDataException("A metadata revision cannot change the current file package.");
+            var roomChange = publication.Collaboration;
+            var roomState = entry.Collaboration?.State;
+            if (roomChange is not null && !roomChange.Matches(roomState, entry.Head, publication.Receipt.ContentVersion))
+                return new(PublicationStatus.ProtocolError, entry.Head)
+                { ErrorCode = "CoherencyFailure", ErrorMessage = "The collaboration room changed." };
+            if (roomChange is null && fileChanged && roomState is { Pending: true })
+                return new(PublicationStatus.ProtocolError, entry.Head)
+                { ErrorCode = "CoherencyFailure", ErrorMessage = "The document has pending collaboration edits." };
             if (publication.Revision is { } revision && (entry.Revisions.ContainsKey(revision.RevisionNumber) ||
                 !EqualMetadata(revision.Partitions.ToArray(), entry.Partitions.Values.Where(p => p.Head.Kind != 2).OrderBy(p => p.Head.Kind)
                     .Select(p => publication.Partitions.FirstOrDefault(n => n.After.Kind == p.Head.Kind)?.After ?? p.Head).ToArray())))
@@ -277,6 +285,7 @@ public sealed partial class InMemoryDocumentRepository
             next = AccountedHead(entry, next, metadataBytes, newPhysicalBytes);
             var operationLimits = applicationChanged ? _limits : _limits.AllowExistingHistory(entry.Head.Counters.Revisions);
             DocumentPublicationRules.CheckLimits(next, operationLimits);
+            var nextRoom = roomChange is null ? null : PrepareCollaborationRoom(entry.Collaboration, roomChange, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             foreach (var part in publication.Partitions) ApplyPartition(entry.Partitions[part.After.Kind], part);
             if (control.Changed)
@@ -301,6 +310,7 @@ public sealed partial class InMemoryDocumentRepository
             entry.PhysicalBytes = checked(entry.PhysicalBytes + newPhysicalBytes);
             for (var i = pruning.Count - 1; i >= 0; i--) entry.Revisions.RemoveAt(pruning[i]);
             foreach (var digest in prunedIndexes) entry.PackageIndexes.Remove(digest);
+            if (roomChange is not null || fileChanged) SetCollaborationRoom(entry, nextRoom);
             Volatile.Write(ref entry.Head, next);
             return new(PublicationStatus.Accepted, next) { Receipt = publication.Receipt };
         }

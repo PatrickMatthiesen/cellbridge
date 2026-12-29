@@ -73,9 +73,9 @@ public sealed partial class OcsEndpointTests
     private const uint TerminatorFrame = 1, BlobFrame = 2, JsonFrame = 3;
 
     [Fact]
-    public async Task Default_host_omits_collaboration_discovery_and_route()
+    public async Task Explicitly_disabled_host_omits_collaboration_discovery_and_route()
     {
-        await using var fixture = await Fixture.StartAsync();
+        await using var fixture = await Fixture.StartAsync(enabled: false);
         using var owner = fixture.Client("writer");
         AssertDiscoveryOmitted(await fixture.DiscoverAsync(owner));
 
@@ -90,7 +90,7 @@ public sealed partial class OcsEndpointTests
     public async Task Https_discovery_ticket_joins_and_reads_the_original_workbook_member(
         bool storeWorkbookPart, ushort compressionMethod)
     {
-        await using var fixture = await Fixture.StartAsync(enabled: true, storeWorkbookPart: storeWorkbookPart);
+        await using var fixture = await Fixture.StartAsync(storeWorkbookPart: storeWorkbookPart);
         using var owner = fixture.Client("writer");
         using var ocs = fixture.Client();
         using var cleartext = fixture.Client("writer", https: false);
@@ -405,7 +405,7 @@ public sealed partial class OcsEndpointTests
         var session = await JoinAsync(ocs, ticket);
 
         await fixture.SetEditorAccessAsync(DocumentAccess.Read);
-        AssertDiscoveryOmitted(await fixture.DiscoverAsync(editor));
+        Assert.NotEqual(ticket.AccessToken, (await fixture.GetTicketAsync(editor)).AccessToken);
         using var revision = RevisionRequest(ticket, session);
         await AssertRejectedAsync(ocs, revision, HttpStatusCode.Forbidden);
         using var join = JoinRequest(ticket);
@@ -501,7 +501,7 @@ public sealed partial class OcsEndpointTests
     [InlineData("SupportedFormats", """["revStream",5]""", HttpStatusCode.BadRequest)]
     [InlineData("SupportedFormats", """["revStream","revStream"]""", HttpStatusCode.BadRequest)]
     [InlineData("SupportedFormats", """["other"]""", HttpStatusCode.NotImplemented)]
-    [InlineData("ReadOnlyScenarioType", "[1]", HttpStatusCode.NotImplemented)]
+    [InlineData("ReadOnlyScenarioType", "[false]", HttpStatusCode.BadRequest)]
     [InlineData("SupportedReadOnlyFormats", "false", HttpStatusCode.BadRequest)]
     [InlineData("IsEnlightedMVLClient", "null", HttpStatusCode.BadRequest)]
     [InlineData("IsZipItCapableClient", "[]", HttpStatusCode.BadRequest)]
@@ -983,28 +983,38 @@ public sealed partial class OcsEndpointTests
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private sealed class Fixture(WebApplication app, DocumentHead head, byte[] workbook) : IAsyncDisposable
+    private sealed record SharedDocument(StorageProvider Storage, IDataProtectionProvider Protection,
+        DocumentHead Head, byte[] Workbook);
+
+    private sealed class Fixture(WebApplication app, SharedDocument document) : IAsyncDisposable
     {
         private TestServer Server => app.GetTestServer();
         private CellBridgeDocumentService Documents => Services.GetRequiredService<CellBridgeDocumentService>();
+        private SharedDocument Document { get; } = document;
+        private DocumentHead Head => Document.Head;
         public IServiceProvider Services => app.Services;
-        public byte[] Workbook => workbook;
+        public byte[] Workbook => Document.Workbook;
 
-        public static async Task<Fixture> StartAsync(bool enabled = false, Action<CellBridgeOptions>? configure = null,
+        public static async Task<Fixture> StartAsync(bool? enabled = null, Action<CellBridgeOptions>? configure = null,
             bool storeWorkbookPart = false, Action<WebApplication>? configureApp = null, byte[]? originalWorkbook = null,
-            TimeProvider? clock = null, string documentPath = WorkbookPath)
+            TimeProvider? clock = null, string documentPath = WorkbookPath, Fixture? shared = null,
+            ICollaborationRepository? rooms = null)
         {
+            var document = shared?.Document;
+            var storage = document?.Storage ?? TestStorage.Memory();
+            var protection = document?.Protection ?? new EphemeralDataProtectionProvider();
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseTestServer();
             TestActor.Register(builder.Services);
             if (clock is not null) builder.Services.AddSingleton(clock);
-            builder.Services.AddCellBridge(TestStorage.Memory(), requireDurability: false, configure: options =>
+            builder.Services.AddCellBridge(storage, requireDurability: false, configure: options =>
             {
                 options.PublicOrigin = Origin;
-                if (enabled) options.EnableExperimentalOfficeCollaboration = true;
+                if (enabled.HasValue) options.EnableOfficeCollaboration = enabled.Value;
                 configure?.Invoke(options);
             });
-            builder.Services.AddSingleton<IDataProtectionProvider>(new EphemeralDataProtectionProvider());
+            builder.Services.AddSingleton(protection);
+            if (rooms is not null) builder.Services.AddSingleton(rooms);
 
             var app = builder.Build();
             try
@@ -1013,13 +1023,17 @@ public sealed partial class OcsEndpointTests
                 app.UseAuthentication();
                 app.UseAuthorization();
                 app.MapCellBridge();
-                var workbook = originalWorkbook ?? MinimalXlsx.Create();
-                if (storeWorkbookPart) workbook = RewriteWorkbookPart(workbook, CompressionLevel.NoCompression);
-                var documents = app.Services.GetRequiredService<CellBridgeDocumentService>();
-                var head = await documents.CreateAsync(documentPath, workbook, TestActor.Value);
-                Assert.NotNull(head);
+                if (document is null)
+                {
+                    var workbook = originalWorkbook ?? MinimalXlsx.Create();
+                    if (storeWorkbookPart) workbook = RewriteWorkbookPart(workbook, CompressionLevel.NoCompression);
+                    var documents = app.Services.GetRequiredService<CellBridgeDocumentService>();
+                    var head = await documents.CreateAsync(documentPath, workbook, TestActor.Value);
+                    Assert.NotNull(head);
+                    document = new(storage, protection, head, workbook);
+                }
                 await app.StartAsync();
-                return new(app, head, workbook);
+                return new(app, document);
             }
             catch
             {
@@ -1051,8 +1065,8 @@ public sealed partial class OcsEndpointTests
                 CorrelationId = Guid.NewGuid(),
                 Requests = [new()
                 {
-                    Url = Origin + head.Path, RequestToken = 1,
-                    ResourceId = head.ResourceId.ToString("N"), UseResourceId = true,
+                    Url = Origin + Head.Path, RequestToken = 1,
+                    ResourceId = Head.ResourceId.ToString("N"), UseResourceId = true,
                     SubRequests = [properties],
                 }],
             };
@@ -1083,14 +1097,21 @@ public sealed partial class OcsEndpointTests
         }
 
         public Task SetEditorAccessAsync(DocumentAccess access) =>
-            TestStorage.SetPermissionsAsync(Documents.Provider, head.ResourceId, head.Security with
+            SetAccessAsync([new("tests:editor", access)]);
+
+        public async Task SetAccessAsync(IEnumerable<KeyValuePair<string, DocumentAccess>> grants)
+        {
+            var current = await Documents.Provider.Documents.ReadControlAsync(Head.ResourceId);
+            Assert.NotNull(current);
+            await TestStorage.SetPermissionsAsync(Documents.Provider, Head.ResourceId, current.Head.Security with
             {
-                Grants = head.Security.Grants.SetItem("tests:editor", access),
+                Grants = current.Head.Security.Grants.SetItems(grants),
             });
+        }
 
         public async Task<ulong> FileKnowledgeAsync()
         {
-            var current = await Documents.Provider.Documents.ReadControlAsync(head.ResourceId);
+            var current = await Documents.Provider.Documents.ReadControlAsync(Head.ResourceId);
             Assert.NotNull(current);
             return Assert.Single(current.Partitions, partition => partition.Kind == 0).Knowledge;
         }
@@ -1098,15 +1119,16 @@ public sealed partial class OcsEndpointTests
         public async Task PublishAsync(byte[] bytes)
         {
             const string token = "test-host-save";
-            var @lock = await new SharedDocumentLocks(Documents).ApplyAsync(head.ResourceId,
-                HostLockOperation.Acquire, token, TestActor.Value);
+            var locks = new SharedDocumentLocks(Documents);
+            var @lock = await locks.ApplyAsync(Head.ResourceId, HostLockOperation.Acquire, token, TestActor.Value);
             Assert.True(@lock.Success);
             using var content = new MemoryStream(bytes);
-            await Documents.SaveWholeFileAsync(head.ResourceId, content, "publish-test-workbook", TestActor.Value, token);
-            var current = await Documents.Provider.Documents.ReadControlAsync(head.ResourceId);
+            await Documents.SaveWholeFileAsync(Head.ResourceId, content, "publish-test-workbook", TestActor.Value, token);
+            Assert.True((await locks.ApplyAsync(Head.ResourceId, HostLockOperation.Release, token, TestActor.Value)).Success);
+            var current = await Documents.Provider.Documents.ReadControlAsync(Head.ResourceId);
             Assert.NotNull(current);
-            Assert.Equal(head.LifecycleGeneration, current.Head.LifecycleGeneration);
-            Assert.True(current.Head.ContentVersion > head.ContentVersion);
+            Assert.Equal(Head.LifecycleGeneration, current.Head.LifecycleGeneration);
+            Assert.True(current.Head.ContentVersion > Head.ContentVersion);
         }
 
         public ValueTask DisposeAsync() => app.DisposeAsync();

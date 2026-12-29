@@ -69,7 +69,7 @@ both InMemory and PostgreSQL. They check decoded responses and resulting files,
 partition graphs and receipts. Codec and response-assembly tests keep independent
 binary and reference assertions.
 
-For the [experimental OCS endpoint](package-integration.md#experimental-office-collaboration),
+For [Office collaboration](package-integration.md#office-collaboration),
 run the following checks after building. The performance cases print allocated
 bytes and the content handles read and written for each operation. They count
 media reads separately from ZIP metadata and changed XML parts.
@@ -78,10 +78,11 @@ media reads separately from ZIP metadata and changed XML parts.
 dotnet test tests/CellBridge.FssHttpB.Tests --filter FullyQualifiedName~Ocs
 dotnet test tests/CellBridge.FssHttp.Tests --filter FullyQualifiedName~Ocs -c Release --logger "console;verbosity=detailed"
 dotnet test tests/CellBridge.Client.Tests --filter FullyQualifiedName~CompressedPackageEdit
-dotnet test tests/CellBridge.Storage.Tests --filter "FullyQualifiedName~OfficeCollaborationValidation|FullyQualifiedName~AcceptedSaveKnowledge"
+dotnet test tests/CellBridge.Storage.Tests --filter "FullyQualifiedName~OfficeCollaboration|FullyQualifiedName~CollaborationRepository|FullyQualifiedName~AcceptedSaveKnowledge"
+dotnet test tests/CellBridge.SqlServer.Tests --filter FullyQualifiedName~SqlServerCollaborationRepositoryTests
 ```
 
-These are synthetic checks. For a live test use two authenticated Excel
+These checks use simulated clients. For a live Excel test, use two authenticated
 writers on a new `.xlsx` file with AutoSave on. Check for OCS
 `JOIN_SESSION`, `GET_REVISION` and `UPDATE` requests. Change a formula
 on one sheet and its inputs on another. Confirm the peer sees the result
@@ -93,10 +94,17 @@ containing slide creation IDs. Check that the session negotiates
 `ppt.wire-ooxml.2.0` or `ppt.wire-ooxml.1.0`. Add a slide, edit a title,
 then check the downloaded presentation and reopen it in a new process.
 If Office tries to rejoin a closed session, check that it returns to the
-host and that a subsequent save advances the stored file version. For
-Word and presentations that receive no OCS discovery properties, verify
-RTC and MS-FSSHTTP saves separately. Keep discovery responses, request
-headers and file payloads private.
+host and that a subsequent save advances the stored file version.
+
+For Word, use a single-section `.docx` with plain text and direct formatting.
+Check that the session negotiates `ocsb2`, changes reach the peer, and a
+download after checkpoint retains both writers' edits. With a text edit still
+pending, insert a table. Check that Word learns the saved text revision before
+switching to MS-FSSHTTP. Verify the table and text in the download and a fresh
+Word process. For files that receive no OCS discovery properties, verify
+MS-FSSHTTP saves separately. Keep discovery responses, request headers
+and file payloads private.
+See [native desktop evidence](interoperability.md#office-collaboration).
 
 For selective reads and delta saves, `ChunkMapStreamTests` verifies physical
 and leaf digests, including failed retries. `IncrementalZipValidationTests`

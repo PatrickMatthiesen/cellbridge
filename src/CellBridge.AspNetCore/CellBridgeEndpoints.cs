@@ -68,9 +68,6 @@ public static class CellBridgeEndpoints
         if (external && options.EnableOfficeRealTime)
             throw new ArgumentException("Office RTC requires stored grants or an immutable versioned policy. Disable RTC with ordinary external authorization.",
                 nameof(CellBridgeOptions.EnableOfficeRealTime));
-        if (external && options.EnableExperimentalOfficeCollaboration)
-            throw new ArgumentException("Experimental Office collaboration requires stored grants or a versioned policy.",
-                nameof(CellBridgeOptions.EnableExperimentalOfficeCollaboration));
         options.Validate(multipleInstances);
         return options;
     }
@@ -86,14 +83,14 @@ public static class CellBridgeEndpoints
         services.AddSingleton(provider);
         services.AddAuthorization();
         services.TryAddSingleton<ICellBridgeAuthorizationPolicy, StoredGrantAuthorizationPolicy>();
-        if (options.EnableExperimentalOfficeCollaboration)
+        if (options.EnableOfficeCollaboration && provider.Documents is ICollaborationRepository rooms)
         {
+            services.AddSingleton(rooms);
             services.AddOfficeCollaboration();
             services.AddSingleton(sp =>
             {
                 var service = ActivatorUtilities.CreateInstance<CellBridgeDocumentService>(sp);
                 service.CollectOfficeCollaborationIds = true;
-                service.CollaborationWrites = sp.GetRequiredService<IOfficeCollaborationWriteFence>();
                 return service;
             });
         }
@@ -166,7 +163,7 @@ public static class CellBridgeEndpoints
         routes.MapPost("/_vti_bin/cellstorage.svc/{**suffix}", (HttpContext context, CellBridgeDocumentService service) => HandleCellStoragePost(context, service));
         var options = app.ServiceProvider.GetRequiredService<CellBridgeOptions>();
         routes.MapMethods("/shared/{**documentPath}",
-            options.EnableOfficeRealTime || options.EnableExperimentalOfficeCollaboration || options.EnableOneNoteDiscovery
+            options.EnableOfficeRealTime || options.EnableOfficeCollaboration || options.EnableOneNoteDiscovery
                 ? ["GET", "HEAD", "OPTIONS", "POST", "PROPFIND"]
                 : ["GET", "HEAD", "OPTIONS", "POST"], HandleSharedRequest)
             .WithMetadata(new OfficeDiscoveryEndpointMetadata(ServiceEndpoint: false));
@@ -258,7 +255,7 @@ private static async Task<IResult> HandleSharedRequest(HttpContext context, Cell
         });
     if (context.Request.Method.Equals("PROPFIND", StringComparison.OrdinalIgnoreCase))
     {
-        bool fileDiscovery = options.EnableOfficeRealTime || options.EnableExperimentalOfficeCollaboration ||
+        bool fileDiscovery = options.EnableOfficeRealTime || options.EnableOfficeCollaboration ||
             OfficeDocumentDiscovery.IsOneNoteFile(path);
         if (!fileDiscovery && !allowNotebook)
             return Results.StatusCode(StatusCodes.Status405MethodNotAllowed);
@@ -280,7 +277,7 @@ private static IResult Discovery(HttpContext context, bool serviceEndpoint = fal
     context.Response.Headers["X-MSFSSHTTP"] = "1.5";
     // Office requests collaboration properties after this storage discovery exchange.
     var options = context.RequestServices.GetRequiredService<CellBridgeOptions>();
-    if (options.EnableOfficeRealTime || options.EnableExperimentalOfficeCollaboration)
+    if (options.EnableOfficeRealTime || options.EnableOfficeCollaboration)
     {
         context.Response.Headers["MS-Storage"] = "1";
         // Native Office uses DAV metadata discovery alongside FSSHTTP authoring.
@@ -492,7 +489,7 @@ static async Task<IResult> HandleAdmittedCellStoragePost(HttpContext ctx, CellBr
 
     // Raw SOAP evidence must not persist the credentials returned by PropertyGet.
     bool captureResponse = options.CaptureDirectory is not null &&
-        !(options.EnableExperimentalOfficeCollaboration && request.Requests.Any(file =>
+        !(options.EnableOfficeCollaboration && request.Requests.Any(file =>
             file.SubRequests.Any(sub => sub.Type == SubRequestType.Properties)));
     if (options.CaptureDirectory is not null)
         await captures.WriteTextAsync(captureId, ".summary.json",

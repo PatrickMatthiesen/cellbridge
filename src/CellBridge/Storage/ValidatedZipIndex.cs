@@ -116,9 +116,6 @@ public sealed record ValidatedZipIndex(
 
     public string ComputeDigest()
     {
-
-    public string ComputeDigest()
-    {
         // Hash canonical UTF-8 directly. A large directory can have thousands
         // of entries even when the changed part is small.
         using var sha256 = SHA256.Create();

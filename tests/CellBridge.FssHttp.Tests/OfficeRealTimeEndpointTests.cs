@@ -98,7 +98,8 @@ public sealed class OfficeRealTimeEndpointTests
     [InlineData(true, true)]
     public async Task AuthoringDiscoveryFollowsRtcOption(bool enabled, bool mounted)
     {
-        await using var fixture = await Fixture.Start(enabled, mounted);
+        await using var fixture = await Fixture.Start(enabled, mounted,
+            configure: options => options.EnableOfficeCollaboration = false);
         using var client = TestActor.CreateClient(fixture.Server, "writer");
         foreach (var path in new[] { "/", "/shared/", "/_vti_bin/cellstorage.svc/CellStorageService",
             "/shared/probe.xlsx/_vti_bin/cellstorage.svc/CellStorageService" })
@@ -631,6 +632,7 @@ public sealed class OfficeRealTimeEndpointTests
         builder.Services.AddCellBridge(provider, requireDurability: false, configure: options =>
         {
             options.EnableOfficeRealTime = enabled;
+            options.EnableOfficeCollaboration = false;
             options.PublicOrigin = PublicOrigin;
         });
         // Late registrations must also be checked when the endpoints are mapped.

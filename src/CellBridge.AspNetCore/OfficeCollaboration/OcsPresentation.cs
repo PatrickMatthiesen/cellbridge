@@ -58,9 +58,9 @@ internal sealed class OcsPresentation(IReadOnlyDictionary<string, string> hostTo
             {
                 ct.ThrowIfCancellationRequested();
                 string key = aliases.GetValueOrDefault(entry.FullName, entry.FullName);
-                using var original = await OcsPresentationXml.ReadAsync(chunks, entry, budget, ct);
-                using var input = OcsPresentationXml.Open(original, entry);
-                using var output = new OcsPresentationXml(budget);
+                using var original = await OcsPartBuffer.ReadAsync(chunks, entry, budget, ct);
+                using var input = OcsPartBuffer.Open(original, entry);
+                using var output = new OcsPartBuffer(budget);
                 OcsStoredPart part;
                 if (OcsPresentationNames.Rewrite(entry.FullName, input, output, aliases, ct))
                 {
@@ -89,6 +89,18 @@ internal sealed class OcsPresentation(IReadOnlyDictionary<string, string> hostTo
     }
 
     internal OcsStoredPart? GetOverride(string key) => overrides.GetValueOrDefault(key);
+
+    internal void RestoreOverride(string key, OcsStoredPart part)
+    {
+        if (overrides.Remove(key, out var previous))
+        {
+            reservedBytes -= previous.Blob.ReservedBytes;
+            previous.Blob.Dispose();
+        }
+        overrides[key] = part with { Blob = part.Blob.Retain() };
+        reservedBytes += part.Blob.ReservedBytes;
+        if (reservedBytes > OcsBlobBudget.MaxRoomBytes) throw new OcsCapacityException();
+    }
 
     internal string HostName(string key)
     {
@@ -147,8 +159,8 @@ internal sealed class OcsPresentation(IReadOnlyDictionary<string, string> hostTo
                 reserved -= owner.GetOverride(key)?.Blob.ReservedBytes ?? 0;
                 reserved += part?.Blob.ReservedBytes ?? 0;
                 if (part is null || key == Manifest) continue;
-                using var input = OcsPresentationXml.Open(part, ct);
-                using var output = new OcsPresentationXml(owner.pages);
+                using var input = OcsPartBuffer.Open(part, ct);
+                using var output = new OcsPartBuffer(owner.pages);
                 if (OcsPresentationNames.Rewrite(key, input, output, owner.wireToHost, ct))
                     Replace(owner.HostName(key), output.Finish(), changes);
             }
@@ -164,10 +176,10 @@ internal sealed class OcsPresentation(IReadOnlyDictionary<string, string> hostTo
             }
 
             var manifest = index.Entries.Single(e => e.FullName == Manifest);
-            using var original = await OcsPresentationXml.ReadAsync(parent, manifest, owner.pages, ct);
-            using var previous = OcsPresentationXml.Open(original, manifest);
-            using var wire = uploaded is null ? null : OcsPresentationXml.Open(uploaded, ct);
-            using var host = new OcsPresentationXml(owner.pages);
+            using var original = await OcsPartBuffer.ReadAsync(parent, manifest, owner.pages, ct);
+            using var previous = OcsPartBuffer.Open(original, manifest);
+            using var wire = uploaded is null ? null : OcsPartBuffer.Open(uploaded, ct);
+            using var host = new OcsPartBuffer(owner.pages);
             OcsPresentationContentTypes.WriteHost(previous, wire, host, names, owner.wireToHost, ct);
             Replace(Manifest, host.Finish(), changes);
         }

@@ -2,7 +2,7 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
-/// <summary>Supplies authorized discovery properties for the experimental Office Collaboration Service.</summary>
+/// <summary>Supplies authorized discovery properties for the Office Collaboration Service.</summary>
 public interface IOfficeCollaborationPropertiesProvider
 {
     IReadOnlyCollection<string> PropertyNames { get; }

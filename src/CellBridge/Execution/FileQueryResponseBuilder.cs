@@ -24,7 +24,7 @@ internal static class FileQueryResponseBuilder
         CellId cell, ulong sequence, QueryChangesSubRequestData? request,
         IReadOnlyDictionary<ExGuid, IReadOnlyList<SerialNumber>>? mappingSerials = null,
         IReadOnlySet<ExGuid>? scope = null, ExGuid? cellStorageId = null,
-        IReadOnlyDictionary<ExGuid, long>? payloadLengths = null)
+        IReadOnlyDictionary<ExGuid, long>? payloadLengths = null, bool includeKnownIndex = false)
     {
         var metadata = elements as IReadOnlyList<DataElement> ?? elements.ToArray();
         bool includeManifest = request is null || request.IncludeStorageManifest;
@@ -39,6 +39,7 @@ internal static class FileQueryResponseBuilder
         HashSet<SerialNumber>? ambiguous = knowledge is not null ? FindAmbiguousSerials(metadata, mappingSerials) : null;
 
         HashSet<ExGuid>? unknownIds = null;
+        bool hasKnownIndex = false;
         if (knowledge is not null)
         {
             unknownIds = new HashSet<ExGuid>();
@@ -47,6 +48,9 @@ internal static class FileQueryResponseBuilder
                 var e = visible[i];
                 if (IsUnknown(e, knowledge, ambiguous, mappingSerials))
                     unknownIds.Add(e.DataElementExtendedGuid);
+                else if (includeKnownIndex && e.DataElementType == DataElementType.StorageIndexDataElementData &&
+                    e.DataElementExtendedGuid.Equals(index))
+                    hasKnownIndex = true;
             }
         }
 
@@ -97,6 +101,9 @@ internal static class FileQueryResponseBuilder
                 }
             }
         }
+        // Protocol 14 Office resolves this index inside an unchanged response package.
+        if (!partial && selected.Count == 0 && hasKnownIndex && !index.IsNull)
+            selected.Add(index);
         // A reduced filter scope does not establish complete waterline possession.
         ulong waterline = !partial && scope is null && advertised.Count == metadata.Count ? sequence : 0;
         cellStorageId ??= cell.ShortId;

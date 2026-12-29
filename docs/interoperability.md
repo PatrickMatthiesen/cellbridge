@@ -261,21 +261,26 @@ MS-SHDACCWS `IsOnlyClient` operation reports pending coauthor transitions;
 it is not the RTC transport. See [protocol profiles](office-protocol-profiles.md)
 for the service boundaries and reference protocols.
 
-## Experimental Office collaboration
+## Office collaboration
 
-The [single-host OCS option](package-integration.md#experimental-office-collaboration)
-enables Excel and PowerPoint discovery for eligible writers. RTC still
-handles presence and client notifications. A channel 4 report with a valid
-`Id` and `OnBehalfOfOcs=true` requires write access. It does not publish
-a file or advance the room revision.
+The [Office Collaboration Service](package-integration.md#office-collaboration)
+is enabled by default for eligible files. RTC handles presence and client
+notifications. A channel 4 report with a valid `Id` and `OnBehalfOfOcs=true`
+requires write access. It does not publish a file or advance the room revision.
 
-The following desktop tests used Windows Office 16.0.20729.20116 on one
-machine. The test host exposed two loopback HTTPS endpoints for different
-CellBridge writers. Office omitted the port on a local RTC WebSocket
-handshake. The test host matched the listener to the origin from session
-discovery. Configure `PublicOrigin` with the public port for a single-origin
-deployment. These checks do not establish reliability on other desktops,
-Office builds or authentication systems.
+These tests used Windows Office 16.0.20729.20116 on one machine.
+Separate loopback HTTPS endpoints identified different CellBridge users.
+The multi-host runs used two ASP.NET Core processes, one PostgreSQL database,
+shared Data Protection keys and a Redis-compatible RTC backplane. Office
+omitted the port on a local RTC WebSocket handshake. The test host matched
+the listener to the origin from session discovery. Configure `PublicOrigin`
+with the public port for a single-origin deployment.
+
+Authenticated readers can join and fetch revisions. Automated tests joined
+130 participants across two hosts, including readers. There is no fixed
+per-document user limit. Request admission, storage and memory limits
+still apply. In the native read-only run, Excel opened the published
+workbook without requesting OCS properties. It did not receive pending edits.
 
 ### Excel
 
@@ -298,13 +303,27 @@ before expiry, adopted the replacement session token and refreshed again
 without rejoining. A change after the original expiry reached the downloaded
 workbook. An expired session still requires a new join.
 
-An earlier PostgreSQL trial exercised a stale base. Both processes sent
-a change at the same sequence. One received the intervening edit and
-retried. After Excel saved and the host and database restarted, the browser
-editor showed the same four cell values and the downloaded bytes matched.
-Two earlier dual-launch trials ended in Office process crashes between join
-and the first revision request. The crashes did not recur in the later
-multi-sheet checks. The cause remains unresolved.
+Three Excel processes on two hosts changed two inputs and a text cell from
+the same base. One update succeeded immediately. The other writers received
+the intervening changes and retried. All three displayed the new text and
+the formula result of 391 before the file version advanced. One writer
+saved. The downloaded workbook passed Open XML validation and three fresh
+Excel processes reopened it with the same values.
+
+In a separate test the host stopped after accepting an Excel edit and before
+receiving the corresponding package change. PostgreSQL retained the pending
+edit. The other host served the edit, accepted a second change and published
+both while the first host was down. After restart both writers displayed
+the result of 1,517. They then changed the same cell concurrently. One
+writer retried against the other's change. Both displayed 451 and a fresh
+open confirmed that result. In another run a fresh Excel process recovered
+pending edits after a restart and published them. Earlier checks also
+compared saved values in the browser editor and a downloaded workbook.
+
+Two earlier pairs of Excel processes crashed during startup. All four Windows
+reports identified `mso20win32client.dll`, exception `0x01483052` at offset
+`0x24a690`. No crash dump was available. Repeating the overlapping launches
+and reopens on the same Office build succeeded. The cause remains unknown.
 
 ### PowerPoint
 
@@ -317,8 +336,8 @@ presentation with AutoSave off did not join. The isolated negotiation
 test exercised a title change with version 1.0. The regular endpoint
 selected version 2.0.
 
-Two PowerPoint windows in one process joined as different writers with
-separate RTC connections. They edited different slides and both sent
+Two PowerPoint windows in one process joined as different writers on
+separate hosts with their own RTC connections. They edited different slides and both sent
 37-entry updates based on sequence 1. One update advanced the room to
 sequence 2. The other window merged the changes and sent a two-entry
 update based on sequence 2. Both windows displayed both edits. A fresh
@@ -340,33 +359,42 @@ MS-FSSHTTP with RTC. Both changes survived a fresh PowerPoint open.
 
 ### Word
 
-With OCS enabled for the other formats, Word and a `WordDocumentSession`
-exchanged edits through MS-FSSHTTP and RTC. Word saw the peer's paragraph
-and made a second edit. A fresh process and a download showed all three.
+Word offered `WPMv11`, `WPMv10` and `ocsb2`. CellBridge negotiates `ocsb2`
+for single-section documents with supported text and direct formatting.
+It generates the binary `stg/WordDocument` and `stg/1Table` streams and
+the other dictionary entries from the selected DOCX. The first native
+edit sent a format-1 update with 26 entries and 18 blob frames. Word's
+update included a skeletal ZIP with an empty document body. CellBridge
+reads the binary streams and updates the original `word/document.xml`,
+preserving other package parts.
 
-An isolated diagnostic host offered OCS to a disposable Word document.
-Word advertised `WPMv11` and `WPMv10` with feature lists and version
-`2.80.0`, then `ocsb2`. A ZIP-only dictionary failed. Word entered
-`ocsb2` with raw `stg/WordDocument` and `stg/1Table` streams generated
-by Word for this fixture, 11 compressed `pkg/` members and a UTF-16LE
-`SessionFormat` entry containing `{"OcsFormat":"ocsb2"}`. The first
-edit sent a format-1 update with 26 entries and 18 blob frames.
+Three native Word processes on two hosts changed separate paragraphs
+from the same revision. Word merged competing changes and retried. All
+three processes displayed the three edits. The host published them in
+one file revision. In two-writer tests the saved document retained
+landscape orientation, paragraph alignment and direct formatting. A fresh
+process and an Open XML check confirmed the saved result.
 
-Two native Word processes edited different paragraphs at sequence 1.
-The diagnostic service accepted the first update and returned
-`ChangeAccepted=false` with the intervening changes to the second.
-Word logged a successful three-way `COCSMergeTransaction` and retried
-with nine entries at sequence 2. Both processes displayed both edits
-at sequence 3. This demonstrates client-side merging for that `ocsb2`
-case. It does not establish WPM merge support.
+The host stopped twice between acceptance and publication. New processes
+recovered a paragraph containing Danish, Japanese and emoji characters.
+In the second case the two running processes resumed after restart and
+published another change. The download retained the original paragraph
+identifiers and assigned a new identifier to the inserted paragraph.
 
-The host file stayed at version 1 even when Word reported a save. The
-test service returned 409 to the pending synchronization requests on
-close. Word's update removed several ZIP parts, including styles and
-settings, and supplied binary streams. CellBridge has no general conversion
-between that state and a complete `.docx`. Production discovery therefore
-excludes Word. The diagnostic host and its generated fixtures are not
-part of CellBridge.
+A document that already contained a table used MS-FSSHTTP. Inserting a
+table during an OCS session also returned Word to MS-FSSHTTP. CellBridge
+published earlier accepted text before the transition and reported the
+saved revision to Word. A complete protocol 14 query for an unchanged
+file returned its current storage index without retransmitting file data.
+Both writers, the download and a fresh process showed the text and table.
+Separate saves through the same transition retained a heading, a header,
+a comment following a pending text edit, a bulleted list and a numbered
+list. In the three-writer test, one writer added another sentence followed
+by bullets. A fresh Word process reopened the file with all three writers'
+text and the list. The downloaded documents passed Open XML validation.
+
+In a separate MS-FSSHTTP and RTC check, Word and a `WordDocumentSession`
+exchanged edits. A fresh Word process and a download showed all three edits.
 
 ## Remaining collaboration work
 
@@ -376,13 +404,13 @@ test coverage. It is not an exhaustive Office conformance audit.
 | Area | Current gap |
 | --- | --- |
 | Participant names | Native Windows Excel cursor labels and the Word coauthor gallery resolved names in a same-account, two-desktop test after fixing EditorsTable storage-index mappings. Distinct-account labels and mobile clients remain unqualified. |
-| OCS | Excel and PowerPoint require a single host and write access. Unsaved room state can be lost. Production Word conversion and publication, read-only rooms and multi-host coordination remain unsupported. |
+| OCS | Excel needs a native package update to publish pending operations. Word supports a subset of DOCX and uses MS-FSSHTTP for other documents. Native read-only participation depends on the client. |
 | Publication notifications | Missing integration: the RTC hub relays client notifications, but persisted file publication does not generate a server notification. |
-| Multiple RTC hosts | Redis coordinates rooms and presence across hosts. Native Office behavior across multiple hosts remains unqualified; see [multi-host RTC](multi-host-rtc.md). |
+| Multiple RTC hosts | Native clients used two hosts on one Windows machine. Cross-machine failover and other Office builds need coverage. See [multi-host RTC](multi-host-rtc.md). |
 | Ticket renewal and reconnect | RTC tickets last 20 minutes. Native Word proactively renewed tickets in a short-lifetime test. Recovery after missed renewal, disconnect and presence loss needs coverage. |
 | Startup | Bounded admission queues absorb opening bursts. Reliable cold startup across all three apps needs broader coverage. |
 | Typing and latency | Desktop tests verified saved edits and selection changes. Attempts to reproduce character-by-character delivery before a save have been unsuccessful. The [paired capture procedure](capture-kit.md#compare-typing-before-commit) compares the same Office build on both hosts. End-to-end latency remains unmeasured. |
-| Conflicting/offline edits | Test gap: separate Word paragraph additions survived one outage/reconnect trial. Same-text, same-cell and same-object conflicts, undo and longer outages need coverage. |
+| Conflicting/offline edits | Word recovered paragraph edits and Excel retried a same-cell conflict. Same-text and same-object conflicts, undo and longer outages need coverage. |
 | Native sharing | CellBridge implements read-only `GetSharingInformation` and a Word Share dialog for copying the document URL and viewing existing access. Hosts can supply recipient names for existing grants. Native Office grant changes, email invitations and anonymous links are unimplemented. See [protocol profiles](office-protocol-profiles.md#native-sharing). |
 | WOPI integration | A host adapter must use indexed APIs, supply a production conditional revision destination and qualify OOS framing. CSPP Plus coauthor locks, chunk operations and sequence operations are not implemented by the RTC hub. |
 

@@ -20,6 +20,7 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
     private const int MaxUrlLength = 4096;
     private const int MaxTicketLength = 12 * 1024;
     private const int MaxSessionTokenLength = 512;
+    private const DocumentAccess WriterAccess = DocumentAccess.Read | DocumentAccess.Write;
     private static readonly TimeSpan TicketLifetime = TimeSpan.FromMinutes(20);
 
     public IReadOnlyCollection<string> PropertyNames { get; } =
@@ -37,7 +38,7 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
     {
         var discovery = await DiscoverAsync(document, actor, publicBase, cancellationToken);
         if (discovery is null) return new Dictionary<string, string>();
-        var (head, source, endpoint) = discovery.Value;
+        var (head, source, endpoint, access) = discovery.Value;
         var expires = time.GetUtcNow().Add(TicketLifetime).ToUnixTimeMilliseconds();
 
         var properties = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -50,7 +51,7 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         {
             try
             {
-                var data = new TicketData(Guid.NewGuid(), head.ResourceId, head.LifecycleGeneration, actor.Identity,
+                var data = new TicketData(Guid.NewGuid(), head.ResourceId, head.LifecycleGeneration, actor.Identity, access,
                     AccessCeiling.From(actor.AccessLimit), head.Security.AuthorizationPolicy, source, endpoint, expires);
                 var token = TicketProtector(endpoint).Protect(JsonSerializer.Serialize(data));
                 if (token.Length > MaxTicketLength) return new Dictionary<string, string>();
@@ -61,36 +62,34 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         return properties;
     }
 
-    private async ValueTask<(DocumentHead Head, string Source, string Endpoint)?> DiscoverAsync(DocumentHead document,
+    private async ValueTask<(DocumentHead Head, string Source, string Endpoint, DocumentAccess Access)?> DiscoverAsync(DocumentHead document,
         CellBridgeActor actor, string publicBase, CancellationToken cancellationToken)
     {
-        if (!options.EnableExperimentalOfficeCollaboration || !IsHttpsBase(publicBase) ||
+        if (!options.EnableOfficeCollaboration || !IsHttpsBase(publicBase) ||
             !CellBridgeDocumentService.SupportsOfficeCollaboration(document) || !ValidIdentity(actor.Identity))
             return null;
 
-        OfficeRealTimeAdmission? admission;
+        (OfficeRealTimeAdmission Admission, DocumentAccess Access)? result;
         try
         {
-            admission = await documents.AuthorizeOfficeCollaborationAsync(document.ResourceId, document.LifecycleGeneration,
+            result = await documents.AuthorizeOfficeCollaborationAsync(document.ResourceId, document.LifecycleGeneration,
                 actor, cancellationToken).ConfigureAwait(false);
         }
         catch (OfficeRealTimeAdmissionBusyException) { return null; }
-        if (admission is null) return null;
+        if (result is not { } allowed) return null;
 
-        var head = admission.Control.Head;
-        if (head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase) &&
-            !await package.Presentations.CanOpenAsync(head, cancellationToken))
-            return null;
+        var head = allowed.Admission.Control.Head;
+        if (!await package.CanOpenAsync(head, cancellationToken)) return null;
         var source = DocumentRequestResolver.CanonicalUrl(head, publicBase);
         var endpoint = publicBase + Path;
         if (source.Length > MaxUrlLength || endpoint.Length > MaxUrlLength) return null;
-        return (head, source, endpoint);
+        return (head, source, endpoint, allowed.Access);
     }
 
     internal bool TryReadTicket(HttpContext context, [NotNullWhen(true)] out OcsTicket? ticket)
     {
         ticket = null;
-        if (!options.EnableExperimentalOfficeCollaboration || !context.Request.IsHttps ||
+        if (!options.EnableOfficeCollaboration || !context.Request.IsHttps ||
             !TryReadHeader(context.Request.Headers, "MOCSI-AccessToken", MaxTicketLength, out var token) ||
             !IsProtectedToken(token) ||
             !TryReadHeader(context.Request.Headers, "MOCSI-WopiSrc", MaxUrlLength, out var source))
@@ -107,14 +106,15 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
             if (data is null || data.Id == Guid.Empty || data.ResourceId == Guid.Empty || data.LifecycleGeneration <= 0 ||
                 data.Source != source || !source.StartsWith(publicBase + "/", StringComparison.Ordinal) ||
                 data.Endpoint != endpoint || !ValidIdentity(data.Identity) ||
-                data.AccessLimit is { } limit && !limit.PermitsWrite(data.ResourceId, data.LifecycleGeneration))
+                data.Access is not (DocumentAccess.Read or WriterAccess) ||
+                data.AccessLimit is { } limit && !limit.Permits(data.ResourceId, data.LifecycleGeneration, data.Access))
                 return false;
 
             var expires = DateTimeOffset.FromUnixTimeMilliseconds(data.ExpiresUnixMilliseconds);
             if (!IsLive(expires)) return false;
             ticket = new(data.Id, data.ResourceId, data.LifecycleGeneration,
                 new CellBridgeActor(data.Identity) { AccessLimit = data.AccessLimit?.ToLimit() },
-                data.PolicyBinding, source, endpoint, expires);
+                data.PolicyBinding, source, endpoint, expires, canWrite: data.Access == WriterAccess);
             return true;
         }
         catch (Exception error) when (error is CryptographicException or JsonException or ArgumentException or FormatException)
@@ -125,17 +125,18 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
 
     internal async ValueTask<OfficeRealTimeAdmission?> AuthorizeAsync(OcsTicket ticket, CancellationToken cancellationToken)
     {
-        if (!options.EnableExperimentalOfficeCollaboration || !IsLive(ticket.ExpiresUtc)) return null;
+        if (!options.EnableOfficeCollaboration || !IsLive(ticket.ExpiresUtc)) return null;
         var publicBase = ticket.Endpoint[..^Path.Length];
         var admission = await documents.AuthorizeOfficeCollaborationAsync(ticket.ResourceId, ticket.LifecycleGeneration,
-            ticket.Actor, cancellationToken, head => head.Security.AuthorizationPolicy == ticket.PolicyBinding &&
+            ticket.Actor, cancellationToken, ticket.CanWrite ? WriterAccess : DocumentAccess.Read,
+            head => head.Security.AuthorizationPolicy == ticket.PolicyBinding &&
                 DocumentRequestResolver.CanonicalUrl(head, publicBase) == ticket.Source).ConfigureAwait(false);
-        return IsLive(ticket.ExpiresUtc) ? admission : null;
+        return IsLive(ticket.ExpiresUtc) ? admission?.Admission : null;
     }
 
     internal string IssueSession(OcsTicket ticket, string clientId, string sessionId, string clientSessionId)
     {
-        if (!options.EnableExperimentalOfficeCollaboration || !IsLive(ticket.ExpiresUtc))
+        if (!options.EnableOfficeCollaboration || !IsLive(ticket.ExpiresUtc))
             throw new InvalidOperationException("The OCS ticket is expired or unavailable.");
         if (!ValidSessionFields(clientId, sessionId, clientSessionId))
             throw new ArgumentException("Invalid OCS session identifiers.");
@@ -147,7 +148,7 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         string sessionToken, out Guid proofTicket)
     {
         proofTicket = default;
-        if (!options.EnableExperimentalOfficeCollaboration || !IsLive(ticket.ExpiresUtc) ||
+        if (!options.EnableOfficeCollaboration || !IsLive(ticket.ExpiresUtc) ||
             !ValidSessionFields(clientId, sessionId, clientSessionId) ||
             sessionToken is not { Length: > 0 and <= MaxSessionTokenLength } || !IsProtectedToken(sessionToken))
             return false;
@@ -172,17 +173,17 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
 
     private static byte[] SessionBinding(OcsTicket ticket, string clientId, string sessionId, string clientSessionId)
     {
-        var data = new SessionData(ticket.ResourceId, ticket.LifecycleGeneration, ticket.Actor.Identity,
-            AccessCeiling.From(ticket.Actor.AccessLimit), ticket.PolicyBinding, ticket.Source, ticket.Endpoint,
+        var data = new SessionData(ticket.ResourceId, ticket.LifecycleGeneration, ticket.Actor.Identity, ticket.CanWrite,
+            AccessCeiling.From(ticket.OriginalAccessLimit), ticket.PolicyBinding, ticket.Source, ticket.Endpoint,
             clientId, sessionId, clientSessionId);
         return SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(data));
     }
 
     private IDataProtector TicketProtector(string endpoint) =>
-        protection.CreateProtector("CellBridge.OfficeCollaboration.Ticket.v1", endpoint);
+        protection.CreateProtector("CellBridge.OfficeCollaboration.Ticket.v2", endpoint);
 
     private IDataProtector SessionProtector(string endpoint) =>
-        protection.CreateProtector("CellBridge.OfficeCollaboration.Session.v1", endpoint);
+        protection.CreateProtector("CellBridge.OfficeCollaboration.Session.v2", endpoint);
 
     private bool IsLive(DateTimeOffset expires)
     {
@@ -219,13 +220,13 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         return true;
     }
 
-    private sealed record TicketData(Guid Id, Guid ResourceId, long LifecycleGeneration, SubjectIdentity Identity,
+    private sealed record TicketData(Guid Id, Guid ResourceId, long LifecycleGeneration, SubjectIdentity Identity, DocumentAccess Access,
         AccessCeiling? AccessLimit, DocumentAuthorizationBinding? PolicyBinding, string Source, string Endpoint,
         long ExpiresUnixMilliseconds);
 
     private sealed record SessionProof(Guid Ticket, DateTimeOffset Expires, byte[] Binding);
 
-    private sealed record SessionData(Guid ResourceId, long LifecycleGeneration, SubjectIdentity Identity,
+    private sealed record SessionData(Guid ResourceId, long LifecycleGeneration, SubjectIdentity Identity, bool CanWrite,
         AccessCeiling? AccessLimit, DocumentAuthorizationBinding? PolicyBinding, string Source, string Endpoint,
         string ClientId, string SessionId, string ClientSessionId);
 
@@ -234,8 +235,8 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         internal static AccessCeiling? From(DocumentAccessLimit? limit) =>
             limit is null ? null : new(limit.ResourceId, limit.Access, limit.LifecycleGeneration);
 
-        internal bool PermitsWrite(Guid resourceId, long lifecycleGeneration) =>
-            ResourceId == resourceId && Access == (DocumentAccess.Read | DocumentAccess.Write) &&
+        internal bool Permits(Guid resourceId, long lifecycleGeneration, DocumentAccess access) =>
+            ResourceId == resourceId && Access is DocumentAccess.Read or WriterAccess && (Access & access) == access &&
             (LifecycleGeneration is null || LifecycleGeneration == lifecycleGeneration);
 
         internal DocumentAccessLimit ToLimit() => new(ResourceId, Access) { LifecycleGeneration = LifecycleGeneration };
@@ -243,12 +244,19 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
 }
 
 internal sealed class OcsTicket(Guid id, Guid resourceId, long lifecycleGeneration, CellBridgeActor actor,
-    DocumentAuthorizationBinding? policyBinding, string source, string endpoint, DateTimeOffset expiresUtc)
+    DocumentAuthorizationBinding? policyBinding, string source, string endpoint, DateTimeOffset expiresUtc, bool canWrite = true)
 {
     internal Guid Id { get; } = id;
     internal Guid ResourceId { get; } = resourceId;
     internal long LifecycleGeneration { get; } = lifecycleGeneration;
-    internal CellBridgeActor Actor { get; } = actor;
+    internal bool CanWrite { get; } = canWrite;
+    internal DocumentAccessLimit? OriginalAccessLimit { get; } = actor.AccessLimit;
+    internal CellBridgeActor Actor { get; } = canWrite ? actor : actor with
+    {
+        AccessLimit = new(actor.AccessLimit?.ResourceId ?? resourceId,
+            (actor.AccessLimit?.Access ?? DocumentAccess.Read) & DocumentAccess.Read)
+        { LifecycleGeneration = actor.AccessLimit?.LifecycleGeneration ?? lifecycleGeneration },
+    };
     internal DocumentAuthorizationBinding? PolicyBinding { get; } = policyBinding;
     internal string Source { get; } = source;
     internal string Endpoint { get; } = endpoint;
