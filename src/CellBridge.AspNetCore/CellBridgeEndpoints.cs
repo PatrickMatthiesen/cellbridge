@@ -92,7 +92,7 @@ public static class CellBridgeEndpoints
             services.AddSingleton(sp =>
             {
                 var service = ActivatorUtilities.CreateInstance<CellBridgeDocumentService>(sp);
-                service.CollectOfficeCollaborationIds = true;
+                service.OfficeCollaborationOptions = options;
                 return service;
             });
         }

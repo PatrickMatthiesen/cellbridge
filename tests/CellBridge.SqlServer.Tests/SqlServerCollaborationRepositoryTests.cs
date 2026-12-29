@@ -30,6 +30,13 @@ public sealed class SqlServerCollaborationRepositoryTests(SqlServerFixture fixtu
     }
 
     [Fact]
+    public async Task OnlyTheOwnerCanDiscardAnAbandonedPendingRoom()
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture);
+        await RecoverAbandonedRoomAsync(database.Provider(), database.Provider(), SqlServerDocuments.Actor);
+    }
+
+    [Fact]
     public async Task CheckpointPublishesDocumentAndRoomTogether()
     {
         var database = await SqlServerDocuments.CreateAsync(fixture);

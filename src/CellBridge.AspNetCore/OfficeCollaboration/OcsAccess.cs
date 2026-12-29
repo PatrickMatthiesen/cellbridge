@@ -65,8 +65,7 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
     private async ValueTask<(DocumentHead Head, string Source, string Endpoint, DocumentAccess Access)?> DiscoverAsync(DocumentHead document,
         CellBridgeActor actor, string publicBase, CancellationToken cancellationToken)
     {
-        if (!options.EnableOfficeCollaboration || !IsHttpsBase(publicBase) ||
-            !CellBridgeDocumentService.SupportsOfficeCollaboration(document) || !ValidIdentity(actor.Identity))
+        if (!documents.SupportsOfficeCollaboration(document) || !IsHttpsBase(publicBase) || !ValidIdentity(actor.Identity))
             return null;
 
         (OfficeRealTimeAdmission Admission, DocumentAccess Access)? result;

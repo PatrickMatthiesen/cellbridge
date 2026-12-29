@@ -56,11 +56,13 @@ public sealed partial class CellBridgeDocumentService
             : DocumentDeletionStatus.Conflict;
     }
 
-    private void EnsureOwnerWriteAccess(CellBridgeActor actor, DocumentHead state)
+    private DocumentActorAdmission EnsureOwnerWriteAccess(CellBridgeActor actor, DocumentHead state)
     {
-        if (!string.Equals(state.Security.Owner, actor.Identity.Subject, StringComparison.Ordinal) ||
-            !Access(actor, state).HasFlag(DocumentAccess.Write))
-            throw new UnauthorizedAccessException("Only the document owner with current write access can delete it.");
+        var admission = Admission(actor, state);
+        if (string.IsNullOrWhiteSpace(state.Security.Owner) || state.Security.Owner != actor.Identity.Subject ||
+            !admission.Access.HasFlag(DocumentAccess.Write))
+            throw new UnauthorizedAccessException("This operation requires the document owner with current write access.");
+        return admission;
     }
 
     private static bool HasActiveEditorsOrLocks(DocumentControlRead current)

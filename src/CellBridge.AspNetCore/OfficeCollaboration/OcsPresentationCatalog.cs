@@ -5,7 +5,7 @@ namespace CellBridge.AspNetCore;
 
 // Office needs stable presentation IDs before it can join. Check those at discovery
 // so an older deck without creation IDs can still use the ordinary file protocol.
-internal sealed class OcsPresentationCatalog(StorageProvider provider, OcsBlobBudget budget) : IDisposable
+internal sealed class OcsPresentationCatalog(StorageProvider provider, OcsBlobBudget scratch) : IDisposable
 {
     // One immutable map per validated ZIP index. Eviction only causes a rebuild.
     private readonly MemoryCache cache = new(new MemoryCacheOptions { SizeLimit = 16 * 1024 });
@@ -47,7 +47,7 @@ internal sealed class OcsPresentationCatalog(StorageProvider provider, OcsBlobBu
             foreach (var part in parts)
             {
                 ct.ThrowIfCancellationRequested();
-                data.Add(part.FullName, (await OcsPartBuffer.ReadAsync(chunks, part, budget, ct), part));
+                data.Add(part.FullName, (await OcsPartBuffer.ReadAsync(chunks, part, scratch, ct), part));
             }
 
             var names = zip.Entries.Select(e => e.FullName).ToHashSet(StringComparer.Ordinal);

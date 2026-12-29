@@ -28,13 +28,44 @@ public sealed partial class OcsEndpointTests
     private const string EditedWordText = "Pending Word edit & formatting";
     private static readonly XNamespace WordXml = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
+    private static Task<Fixture> StartWordAsync(byte[]? document = null, TimeProvider? clock = null, Fixture? shared = null) =>
+        Fixture.StartAsync(configure: options => options.EnableWordCollaboration = true, documentPath: WordPath,
+            originalWorkbook: shared is null ? document ?? MinimalDocx.Create(OriginalWordText) : null,
+            clock: clock, shared: shared);
+
+    [Fact]
+    public async Task Disabled_Word_OCS_rejects_live_tickets_and_preserves_native_editing()
+    {
+        await using var enabled = await StartWordAsync();
+        using var owner = enabled.Client("writer");
+        using var ocs = enabled.Client();
+        var ticket = await enabled.GetTicketAsync(owner);
+        var member = await JoinWordAsync(ocs, ticket, "existing-word-client");
+
+        await using var disabled = await Fixture.StartAsync(shared: enabled);
+        using var native = disabled.Client("writer");
+        using var disabledOcs = disabled.Client();
+        AssertDiscoveryOmitted(await disabled.DiscoverAsync(native));
+        using (var join = JoinRequest(ticket, "new-word-client", Frame(WordJoinControl)))
+            await AssertRejectedAsync(disabledOcs, join, HttpStatusCode.Forbidden);
+        using (var poll = SessionRequest(ticket, member, "GET_REVISION", WordPoll()))
+            await AssertRejectedAsync(disabledOcs, poll, HttpStatusCode.Forbidden);
+
+        await using var writer = await OpenWordWriterAsync(native);
+        var snapshot = writer.GetSnapshot();
+        Assert.Equal(enabled.Workbook, snapshot.Package);
+        var replacement = MinimalDocx.Create("Saved through MS-FSSHTTP");
+        var commit = await writer.TryCommitAsync(snapshot.Revision, replacement);
+        Assert.Equal(CellBridgeCommitStatus.Committed, commit.Status);
+        Assert.Equal(replacement, await native.GetByteArrayAsync(WordPath));
+    }
+
     [Fact]
     public async Task Word_discovery_serves_a_binary_baseline_and_peers_observe_a_pending_update_on_either_host()
     {
         var clock = new TicketClock();
-        await using var first = await Fixture.StartAsync(originalWorkbook: MinimalDocx.Create(OriginalWordText),
-            documentPath: WordPath, clock: clock);
-        await using var second = await Fixture.StartAsync(shared: first, clock: clock);
+        await using var first = await StartWordAsync(clock: clock);
+        await using var second = await StartWordAsync(shared: first, clock: clock);
         await first.SetAccessAsync([
             KeyValuePair.Create("tests:editor", DocumentAccess.Read | DocumentAccess.Write),
             KeyValuePair.Create("tests:reader", DocumentAccess.Read),
@@ -118,9 +149,8 @@ public sealed partial class OcsEndpointTests
     [Fact]
     public async Task Word_can_move_a_shared_clock_blob_even_when_the_old_key_is_deleted_first()
     {
-        await using var first = await Fixture.StartAsync(originalWorkbook: MinimalDocx.Create(OriginalWordText),
-            documentPath: WordPath);
-        await using var second = await Fixture.StartAsync(shared: first);
+        await using var first = await StartWordAsync();
+        await using var second = await StartWordAsync(shared: first);
         using var owner = first.Client("writer");
         using var ocs = first.Client();
         using var other = second.Client();
@@ -158,8 +188,7 @@ public sealed partial class OcsEndpointTests
     [Fact]
     public async Task Last_Word_writer_can_close_a_pending_room_only_with_its_checkpoint()
     {
-        await using var fixture = await Fixture.StartAsync(originalWorkbook: MinimalDocx.Create(OriginalWordText),
-            documentPath: WordPath);
+        await using var fixture = await StartWordAsync();
         using var owner = fixture.Client("writer");
         using var ocs = fixture.Client();
         await using var native = await OpenWordWriterAsync(owner);
@@ -201,8 +230,7 @@ public sealed partial class OcsEndpointTests
         JsonElement pending;
         UpdatePart[] parts;
         CollaborationState pendingState;
-        await using (first = await Fixture.StartAsync(originalWorkbook: CreateWordPackageWithDirectFont(),
-            documentPath: WordPath, clock: clock))
+        await using (first = await StartWordAsync(document: CreateWordPackageWithDirectFont(), clock: clock))
         {
             await first.SetEditorAccessAsync(DocumentAccess.Read | DocumentAccess.Write);
             using var owner = first.Client("writer");
@@ -239,8 +267,8 @@ public sealed partial class OcsEndpointTests
             Assert.Equal(first.Workbook, await owner.GetByteArrayAsync(WordPath));
         }
 
-        await using var restarted = await Fixture.StartAsync(shared: first, clock: clock);
-        await using var peer = await Fixture.StartAsync(shared: restarted, clock: clock);
+        await using var restarted = await StartWordAsync(shared: first, clock: clock);
+        await using var peer = await StartWordAsync(shared: restarted, clock: clock);
         var repository = restarted.Services.GetRequiredService<ICollaborationRepository>();
         var recoveredJournal = await repository.ReadCollaborationAsync(resource, after: null);
         Assert.Equal(pendingState, recoveredJournal.State);
@@ -332,8 +360,7 @@ public sealed partial class OcsEndpointTests
     [Fact]
     public async Task Undoing_an_edit_before_the_checkpoint_releases_the_fence_without_publishing_a_copy()
     {
-        await using var fixture = await Fixture.StartAsync(originalWorkbook: MinimalDocx.Create(OriginalWordText),
-            documentPath: WordPath, clock: new TicketClock());
+        await using var fixture = await StartWordAsync(clock: new TicketClock());
         using var owner = fixture.Client("writer");
         using var ocs = fixture.Client();
         await using var nativeWriter = await OpenWordWriterAsync(owner);
@@ -372,9 +399,8 @@ public sealed partial class OcsEndpointTests
         bool priorEdit, bool alreadyPublished, string key)
     {
         var clock = new TicketClock();
-        await using var first = await Fixture.StartAsync(originalWorkbook: MinimalDocx.Create(OriginalWordText),
-            documentPath: WordPath, clock: clock);
-        await using var second = await Fixture.StartAsync(shared: first, clock: clock);
+        await using var first = await StartWordAsync(clock: clock);
+        await using var second = await StartWordAsync(shared: first, clock: clock);
         using var owner = first.Client("writer");
         using var local = first.Client();
         using var remote = second.Client();
@@ -415,7 +441,7 @@ public sealed partial class OcsEndpointTests
                 Assert.Empty(frames);
             }
         }
-        await using var restarted = await Fixture.StartAsync(shared: first, clock: clock);
+        await using var restarted = await StartWordAsync(shared: first, clock: clock);
         using var fresh = restarted.Client();
         using (var request = SessionRequestWithBlobs(ticket, writer, "UPDATE", WordUpdate(current, changes), changes))
             await AssertRejectedAsync(fresh, request, HttpStatusCode.Gone);
@@ -461,8 +487,7 @@ public sealed partial class OcsEndpointTests
     [Fact]
     public async Task Invalid_Word_dictionary_entries_leave_the_host_and_room_revision_unchanged()
     {
-        await using var fixture = await Fixture.StartAsync(originalWorkbook: MinimalDocx.Create(OriginalWordText),
-            documentPath: WordPath, clock: new TicketClock());
+        await using var fixture = await StartWordAsync(clock: new TicketClock());
         using var owner = fixture.Client("writer");
         using var ocs = fixture.Client();
         await using var nativeWriter = await OpenWordWriterAsync(owner);
@@ -544,8 +569,7 @@ public sealed partial class OcsEndpointTests
             document.Save(output);
         }
         var original = stream.ToArray();
-        await using var fixture = await Fixture.StartAsync(originalWorkbook: MinimalDocx.Create(OriginalWordText),
-            documentPath: WordPath);
+        await using var fixture = await StartWordAsync();
         using var owner = fixture.Client("writer");
         var oldTicket = await fixture.GetTicketAsync(owner);
         await fixture.PublishAsync(original);

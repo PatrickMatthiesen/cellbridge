@@ -481,6 +481,9 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
 
     private sealed class SynchronizedRepository(ICollaborationRepository inner, CompetingWrites race) : ICollaborationRepository
     {
+        public ValueTask<PendingCollaborationRead?> ReadPendingCollaborationAsync(Guid resourceId, CancellationToken ct) =>
+            inner.ReadPendingCollaborationAsync(resourceId, ct);
+
         public ValueTask<CollaborationRead> ReadCollaborationAsync(Guid resourceId, CollaborationCursor? after, CancellationToken ct) =>
             inner.ReadCollaborationAsync(resourceId, after, ct);
 

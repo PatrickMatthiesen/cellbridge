@@ -143,6 +143,37 @@ internal static partial class OcsWordBinaryReader
         return (id, (int)mode);
     }
 
+    // MS-DOC 2.8.24. Plcflad tracks language detection work, not the language
+    // formatting of a run. Native Word can include trailing positions past ccpText.
+    private static void ValidateLanguageDetection(Stream table, Extent extent, CancellationToken ct)
+    {
+        if (extent.Length == 0) return;
+        if (extent.Length < 4 || (extent.Length - 4) % 6 != 0)
+            throw Invalid("invalid language detection table length");
+
+        int ranges = (extent.Length - 4) / 6;
+        int states = extent.Start + (ranges + 1) * 4;
+        uint previous = 0;
+        for (int offset = extent.Start; offset < states; offset += 4)
+        {
+            ct.ThrowIfCancellationRequested();
+            uint cp = ReadDword(table, offset, states);
+            if (cp < previous || cp > int.MaxValue)
+                throw Invalid("invalid language detection position");
+            previous = cp;
+        }
+
+        // LadSpls permits fError only on dirty or edited ranges.
+        Span<byte> bytes = stackalloc byte[2];
+        for (int offset = states; offset < extent.End; offset += 2)
+        {
+            ct.ThrowIfCancellationRequested();
+            ReadAt(table, offset, bytes, extent.End);
+            if (U16(bytes, 0) is not (2 or 3 or 4 or 5 or 7 or 8 or 0x13 or 0x14))
+                throw Invalid("invalid language detection state");
+        }
+    }
+
     private static void ValidateEmptyTable(Stream table, Extent extent, ReadOnlySpan<byte> empty)
     {
         if (extent.Length == 0)

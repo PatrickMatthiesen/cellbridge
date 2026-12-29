@@ -6,8 +6,20 @@ public sealed class CellBridgeOptions
     /// <remarks>Requires stored grants or an immutable versioned policy, without an ordinary async provider or legacy access evaluator.</remarks>
     public bool EnableOfficeRealTime { get; set; } = true;
 
-    /// <summary>Allows Office clients to join a shared editing session over HTTPS. Enabled by default for repositories that implement ICollaborationRepository.</summary>
+    /// <summary>Enables OCS over HTTPS for eligible Excel and PowerPoint files by default when the
+    /// repository implements ICollaborationRepository. Word also requires EnableWordCollaboration.</summary>
     public bool EnableOfficeCollaboration { get; set; } = true;
+
+    /// <summary>Enables Word OCS when Office collaboration is enabled. Defaults to false.</summary>
+    public bool EnableWordCollaboration { get; set; }
+
+    internal bool AllowsOfficeCollaboration(string path) => EnableOfficeCollaboration &&
+        (OfficeDocumentFormat.ForPath(path)?.Extension switch
+        {
+            ".xlsx" or ".pptx" => true,
+            ".docx" => EnableWordCollaboration,
+            _ => false,
+        });
 
     /// <summary>Discover notebooks by their readable Open Notebook.onetoc2 and accept an initial
     /// section publication from the index owner when they also have document creation rights.</summary>

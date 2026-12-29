@@ -11,13 +11,13 @@ internal sealed record OcsCommand(string Operation, OcsTicket Ticket, string Cli
 
 internal interface IOcsRoomStore
 {
-    ValueTask<OcsReply> ExecuteAsync(OcsCommand command, CancellationToken ct);
+    ValueTask<OcsReply> ExecuteAsync(OcsCommand command, OcsFrameLimits limits, CancellationToken ct);
 }
 
 internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, ICollaborationRepository repository,
     OcsPackage package, OcsUpdates updates, OcsBlobBudget budget, TimeProvider time) : IOcsRoomStore
 {
-    public async ValueTask<OcsReply> ExecuteAsync(OcsCommand command, CancellationToken ct)
+    public async ValueTask<OcsReply> ExecuteAsync(OcsCommand command, OcsFrameLimits limits, CancellationToken ct)
     {
         var (operation, ticket, client, session, participant, _, control, _) = command;
         var json = control.RootElement;
@@ -141,6 +141,9 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     }
                     if (room.Modified)
                     {
+                        // A rejected join or ticket renewal must not leave the caller
+                        // registered with a session proof it never received.
+                        if (reply.Status == 200) reply.PrepareResponse(limits);
                         var change = room.PrepareChange();
                         if (!await repository.TryApplyCollaborationAsync(ticket.ResourceId, head.StateVersion, change, ct))
                         {
@@ -158,6 +161,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     if (!keep)
                     {
                         room.Clear();
+                        reply?.EncodedControl?.Dispose();
                         if (reply?.Lease is { } pending) await pending.DisposeAsync();
                     }
                 }
@@ -269,7 +273,6 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
     {
         var (requested, formats, readOnly) = offer;
         var head = admission.Control.Head;
-        if (!CellBridgeDocumentService.SupportsOfficeCollaboration(head)) return new(501);
         bool active = !room.IsEmpty && room.Matches(head);
         if (existing && (!active || requested is not null && requested != room.Id)) return new(410);
         var format = active ? room.Format :

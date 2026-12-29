@@ -8,7 +8,7 @@ namespace CellBridge.AspNetCore;
 
 // A DOCX can be edited over MS-FSSHTTP even when the binary collaboration
 // format cannot describe its content. Decide before advertising OCS.
-internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget budget) : IDisposable
+internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scratch, OcsBlobBudget budget) : IDisposable
 {
     private readonly MemoryCache eligibility = new(new MemoryCacheOptions { SizeLimit = 1024 });
 
@@ -57,7 +57,7 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget bud
             foreach (var part in parts)
             {
                 ct.ThrowIfCancellationRequested();
-                data.Add(part.FullName, (await OcsPartBuffer.ReadAsync(chunks, part, budget, ct), part));
+                data.Add(part.FullName, (await OcsPartBuffer.ReadAsync(chunks, part, scratch, ct), part));
             }
 
             using var source = Open(OcsWord.DocumentPath) ?? throw new OcsUnsupportedException();

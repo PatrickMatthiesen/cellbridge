@@ -20,6 +20,10 @@ public sealed class InMemoryCollaborationRepositoryTests
         WithProvider(provider => ExpiryAndLifecycleAsync(provider, TestActor.Value));
 
     [Fact]
+    public Task OnlyTheOwnerCanDiscardAnAbandonedPendingRoom() =>
+        WithProvider(provider => RecoverAbandonedRoomAsync(provider, provider, TestActor.Value));
+
+    [Fact]
     public Task CheckpointPublishesDocumentAndRoomTogether() =>
         WithProvider(provider => CollaborationCheckpointScenario.RunAsync(provider, provider, TestActor.Value,
             (store, id, bytes, key) => PublicationTestPlans.WholeFileAsync(store, id, bytes, key)));
@@ -41,6 +45,10 @@ public sealed class PostgreSqlCollaborationRepositoryTests
     [PostgreSqlFact]
     public Task ExpiryRenameAndDeleteRemoveOnlyCleanRooms() => RepositoryTestDatabase.WithDatabase(new(), source =>
         ExpiryAndLifecycleAsync(Provider(source), TestActor.Value));
+
+    [PostgreSqlFact]
+    public Task OnlyTheOwnerCanDiscardAnAbandonedPendingRoom() => RepositoryTestDatabase.WithDatabase(new(), source =>
+        RecoverAbandonedRoomAsync(Provider(source), Provider(source), TestActor.Value));
 
     [PostgreSqlFact]
     public Task CheckpointPublishesDocumentAndRoomInOneTransaction() => RepositoryTestDatabase.WithDatabase(new(), async source =>

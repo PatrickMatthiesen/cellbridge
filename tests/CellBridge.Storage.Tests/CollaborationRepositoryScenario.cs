@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
@@ -184,6 +185,143 @@ internal static class CollaborationRepositoryScenario
 
     internal static ICollaborationRepository Repository(StorageProvider provider) =>
         Assert.IsAssignableFrom<ICollaborationRepository>(provider.Documents);
+
+    internal static async Task RecoverAbandonedRoomAsync(StorageProvider writer, StorageProvider peer, CellBridgeActor owner)
+    {
+        var service = new CellBridgeDocumentService(writer);
+        var recovery = new CellBridgeDocumentService(peer);
+        var rooms = Repository(writer);
+        var head = await CreateAsync(writer, owner, "abandoned");
+        var id = head.ResourceId;
+        var editor = new CellBridgeActor(new("collaboration:editor", "editor", "Editor"));
+        Assert.Equal(DocumentSharingUpdateStatus.Applied, await service.SetRecipientGrantAsync(id,
+            head.LifecycleGeneration, head.AuthorityGeneration, owner, editor.Identity, DocumentAccess.Read | DocumentAccess.Write));
+        head = await ReadHeadAsync(writer, head);
+        Assert.Null(await recovery.GetPendingCollaborationAsync(id, owner));
+
+        var now = (await writer.Documents.ReadControlAsync(id))!.UtcNow;
+        var expired = Member(now.AddMinutes(-5));
+        var live = Member(now.AddMinutes(15));
+        var edit = Record("a:changed", 42, CollaborationChange.MaxPageBytes, 129);
+        var room = Start(head);
+        Assert.True(await rooms.TryApplyCollaborationAsync(id, head.StateVersion,
+            new(null, room, [expired, live, edit], [])));
+        Assert.Equal(0, await rooms.ExpireCollaborationAsync(now.AddDays(1), 10));
+        Assert.False(await rooms.TryApplyCollaborationAsync(id, head.StateVersion, new(room.Cursor, null, [], [])));
+
+        var active = await Inspect();
+        Assert.Equal(now.AddMinutes(15), active.LastParticipantExpiresUtc);
+        Assert.False(active.CanDiscard);
+        Assert.False(await recovery.TryDiscardPendingCollaborationAsync(active with
+        {
+            CanDiscard = true, LastParticipantExpiresUtc = null,
+        }, owner));
+        Assert.Equal(DocumentDeletionStatus.Conflict, await service.DeleteDocumentAsync(id,
+            head.LifecycleGeneration, head.StateVersion, owner));
+
+        // A missing expiry is not evidence that the participant left.
+        await Change([new(live.Key, "{}"u8.ToArray(), [])], []);
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => recovery.GetPendingCollaborationAsync(id, owner).AsTask());
+        await Change([], [live.Key]);
+        var idle = await Inspect();
+        Assert.True(idle.CanDiscard);
+        Assert.Equal(now.AddMinutes(-5), idle.LastParticipantExpiresUtc);
+        foreach (var actor in new[] { editor, owner with { AccessLimit = new(id, DocumentAccess.Read) } })
+        {
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => recovery.GetPendingCollaborationAsync(id, actor).AsTask());
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => recovery.TryDiscardPendingCollaborationAsync(idle, actor).AsTask());
+        }
+
+        var locks = new SharedDocumentLocks(service);
+        Assert.True((await locks.ApplyAsync(id, HostLockOperation.Acquire, "recovery", owner)).Success);
+        var locked = await Inspect();
+        Assert.False(locked.CanDiscard);
+        Assert.False(await recovery.TryDiscardPendingCollaborationAsync(locked, owner));
+        var bytes = MinimalDocx.Create("replacement");
+        using var upload = new MemoryStream(bytes);
+        await Assert.ThrowsAsync<WholeFileSaveConflictException>(() =>
+            service.SaveWholeFileAsync(id, upload, "replace", owner, "recovery").AsTask());
+        Assert.True((await locks.ApplyAsync(id, HostLockOperation.Release, "recovery", owner)).Success);
+        head = await ReadHeadAsync(writer, head);
+        Assert.False(await recovery.TryDiscardPendingCollaborationAsync(idle, owner));
+        var selected = await Inspect();
+        Assert.True(selected.CanDiscard);
+        Assert.False(await recovery.TryDiscardPendingCollaborationAsync(selected with { ResourceId = Guid.NewGuid() }, owner));
+        Assert.False(await recovery.TryDiscardPendingCollaborationAsync(selected with { LifecycleGeneration = head.LifecycleGeneration + 1 }, owner));
+        Assert.False(await recovery.TryDiscardPendingCollaborationAsync(selected with { ContentVersion = head.ContentVersion + 1 }, owner));
+        Assert.False(await recovery.TryDiscardPendingCollaborationAsync(selected with { Cursor = new(Guid.NewGuid(), room.Cursor.Version) }, owner));
+        await Change([Record("a:newer", 2, 77)], []);
+        Assert.False(await recovery.TryDiscardPendingCollaborationAsync(selected, owner));
+        EqualRecord(edit, Assert.Single((await rooms.ReadCollaborationAsync(id, null)).Records, item => item.Key == edit.Key));
+        selected = await Inspect();
+        // A rejoin on one host and a discard on another must have exactly one winner.
+        var next = Next(room);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rejoin = RejoinAsync();
+        var discard = DiscardAsync();
+        release.SetResult();
+        await Task.WhenAll(rejoin, discard);
+        Assert.NotEqual(await rejoin, await discard);
+        if (await rejoin)
+        {
+            room = next;
+            var joined = await Inspect();
+            Assert.False(joined.CanDiscard);
+            Assert.Equal(next.Cursor, joined.Cursor);
+            EqualRecord(edit, Assert.Single((await rooms.ReadCollaborationAsync(id, null)).Records, item => item.Key == edit.Key));
+            await Change([], [live.Key]);
+            Assert.True(await recovery.TryDiscardPendingCollaborationAsync(await Inspect(), owner));
+        }
+        Assert.False(await recovery.TryDiscardPendingCollaborationAsync(selected, owner));
+        Assert.Null(await recovery.GetPendingCollaborationAsync(id, owner));
+        await AssertEmptyAsync(rooms, head, room.Cursor);
+        Assert.False(await rooms.TryApplyCollaborationAsync(id, head.StateVersion, new(room.Cursor, Next(room), [live], [])));
+        var unchanged = await ReadHeadAsync(writer, head);
+        Assert.Equal(head.Package, unchanged.Package);
+        Assert.Equal(head.StateVersion, unchanged.StateVersion);
+        Assert.Equal(head.LatestRevisionNumber, unchanged.LatestRevisionNumber);
+
+        Assert.True((await locks.ApplyAsync(id, HostLockOperation.Acquire, "recovery", owner)).Success);
+        upload.Position = 0;
+        var saved = await service.SaveWholeFileAsync(id, upload, "replace", owner, "recovery");
+        Assert.Equal(head.ContentVersion + 1, saved.Revision.ContentVersion);
+        Assert.True((await locks.ApplyAsync(id, HostLockOperation.Release, "recovery", owner)).Success);
+        var restored = await service.RestoreRevisionAsync(id, head.LatestRevisionNumber, saved.Revision.RevisionNumber,
+            "restore", owner);
+        Assert.Equal(head.ContentVersion + 2, restored.Revision.ContentVersion);
+        var path = "/recovered-" + id.ToString("N") + ".docx";
+        var rename = await writer.Documents.ChangePathAsync(new(id, Admit(await ReadHeadAsync(writer, head), owner),
+            path, StorageIds.PathKey(path), ImmutableDictionary<string, string>.Empty));
+        Assert.True(rename.Changed);
+        Assert.Equal(DocumentDeletionStatus.Deleted, await recovery.DeleteDocumentAsync(id,
+            rename.Current.LifecycleGeneration, rename.Current.StateVersion, owner));
+
+        static CollaborationRecord Member(DateTime until) =>
+            new("m:" + Guid.NewGuid().ToString("D"), JsonSerializer.SerializeToUtf8Bytes(new { Expires = until }), []);
+
+        async Task<bool> RejoinAsync()
+        {
+            await release.Task;
+            return await rooms.TryApplyCollaborationAsync(id, head.StateVersion, new(room.Cursor, next, [live], []));
+        }
+
+        async Task<bool> DiscardAsync()
+        {
+            await release.Task;
+            return await recovery.TryDiscardPendingCollaborationAsync(selected, owner);
+        }
+
+        async Task<PendingCollaboration> Inspect() =>
+            Assert.IsType<PendingCollaboration>(await recovery.GetPendingCollaborationAsync(id, owner));
+
+        async Task Change(CollaborationRecord[] records, string[] removed)
+        {
+            var next = Next(room);
+            Assert.True(await rooms.TryApplyCollaborationAsync(id, head.StateVersion,
+                new(room.Cursor, next, records, removed)));
+            room = next;
+        }
+    }
 
     internal static DocumentActorAdmission Admit(DocumentHead head, CellBridgeActor actor) =>
         new(actor.Identity, head.ResourceId, head.LifecycleGeneration,

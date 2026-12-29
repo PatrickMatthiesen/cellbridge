@@ -95,7 +95,7 @@ public sealed partial class CellBridgeDocumentService
             try
             {
                 prepared = await owned.PrepareAsync(preparation, admission, attributes, provider.Documents,
-                    stagingContent, provider.Limits, cancellationToken, canAppend, CollectOfficeCollaborationIds);
+                    stagingContent, provider.Limits, cancellationToken, canAppend, CollectOfficeCollaborationIdsFor(head.Path));
             }
             catch (StagingAdmissionChangedException) { continue; }
             if (prepared.ErrorCode is { } preparationError) return new(prepared.Response, head, preparationError);

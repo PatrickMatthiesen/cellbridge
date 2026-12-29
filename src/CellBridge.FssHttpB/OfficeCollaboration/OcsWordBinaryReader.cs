@@ -16,6 +16,7 @@ internal static partial class OcsWordBinaryReader
     private const int MainFieldsTable = 16;
     private const int HeaderFieldsTable = 17;
     private const int PieceTable = 33;
+    private const int LanguageDetectionTable = 98;
 
     // The caller retains ownership of WordDocument, 1Table and previousStyles. An OCSB2
     // resolver returns a new, owned stream for each named external part.
@@ -32,6 +33,7 @@ internal static partial class OcsWordBinaryReader
         // The empty command table is Word's Tcg version byte and terminator.
         ValidateEmptyTable(table, pairs[24], [0xFF, 0x40]);
         ValidateDrawingShell(table, pairs[50]);
+        ValidateLanguageDetection(table, pairs[LanguageDetectionTable], ct);
         return ReadNativeDocument(wordDocument, table, fib, pairs, openExternal, expected, expectedDocumentId,
             previousStyles, ct);
     }
@@ -128,7 +130,8 @@ internal static partial class OcsWordBinaryReader
                     throw Invalid($"unexpected header story data at slot {i}");
             }
             else if (i is not (SectionTable or CharacterPageTable or ParagraphPageTable or MainFieldsTable or
-                24 or 32 or PieceTable or 50 or 51 or 55 or 73 or 74 or 90 or 91 or 93 or 94 or 96 or 99))
+                24 or 32 or PieceTable or 50 or 51 or 55 or 73 or 74 or 90 or 91 or 93 or 94 or 96 or
+                LanguageDetectionTable or 99))
                 throw Invalid($"unsupported FIB data at slot {i}");
             if (offset > tableLength || length > tableLength - offset)
                 throw Invalid($"FIB data at slot {i} is outside 1Table");
@@ -140,7 +143,7 @@ internal static partial class OcsWordBinaryReader
         ReadOnlySpan<int> requiredPairs = [SectionTable, CharacterPageTable, ParagraphPageTable, PieceTable];
         ReadOnlySpan<int> structuralPairs =
             [SectionTable, CharacterPageTable, ParagraphPageTable, PieceTable, HeaderTable, MainFieldsTable,
-             HeaderFieldsTable, 73, 74, 91, 96, 99];
+             HeaderFieldsTable, 73, 74, 91, 96, LanguageDetectionTable, 99];
         foreach (int i in structuralPairs)
         {
             if (pairs[i].Length == 0)

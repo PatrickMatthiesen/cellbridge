@@ -264,11 +264,25 @@ for the service boundaries and reference protocols.
 ## Office collaboration
 
 The [Office Collaboration Service](package-integration.md#office-collaboration)
-is enabled by default for eligible files. RTC handles presence and client
+is enabled by default for eligible Excel and PowerPoint files. Word uses
+MS-FSSHTTP and RTC by default. Word OCS requires `EnableWordCollaboration = true`
+as well as `EnableOfficeCollaboration = true`. RTC handles presence and client
 notifications. A channel 4 report with a valid `Id` and `OnBehalfOfOcs=true`
 requires write access. It does not publish a file or advance the room revision.
 
-These tests used Windows Office 16.0.20729.20116 on one machine.
+On Snowfall, Windows Office 16.0.20625.20254 used a local HTTPS host with
+in-memory storage and two test identities. Two Word processes saved and
+exchanged text through MS-FSSHTTP and RTC with the default options. The host
+received no Word OCS discovery callbacks. With Word OCS enabled, both
+processes negotiated `ocsb2` and exchanged a plain text edit. A separate
+plain text file contained `w:proofErr` markers, so the host skipped OCS for
+that file. Two Excel processes negotiated `revStream` and shared a cell edit.
+Windowed PowerPoint negotiated `ppt.wire-ooxml.2.0` and a CellBridge client
+read the updated title.
+Fresh Office processes reopened the downloaded files and verified the edits.
+In this run Office requested OCS discovery only after a second writer joined.
+
+The following multi-host tests used Windows Office 16.0.20729.20116 on one machine.
 Separate loopback HTTPS endpoints identified different CellBridge users.
 The multi-host runs used two ASP.NET Core processes, one PostgreSQL database,
 shared Data Protection keys and a Redis-compatible RTC backplane. Office
@@ -359,6 +373,8 @@ MS-FSSHTTP with RTC. Both changes survived a fresh PowerPoint open.
 
 ### Word
 
+The following checks used Word OCS. On a default host the Word discovery
+request skips the OCS catalog and binary conversion. With Word OCS enabled,
 Word offered `WPMv11`, `WPMv10` and `ocsb2`. CellBridge negotiates `ocsb2`
 for single-section documents with supported text and direct formatting.
 It generates the binary `stg/WordDocument` and `stg/1Table` streams from
@@ -406,7 +422,7 @@ test coverage. It is not an exhaustive Office conformance audit.
 | Area | Current gap |
 | --- | --- |
 | Participant names | Native Windows Excel cursor labels and the Word coauthor gallery resolved names in a same-account, two-desktop test after fixing EditorsTable storage-index mappings. Distinct-account labels and mobile clients remain unqualified. |
-| OCS | Excel needs a native package update to publish pending operations. Word supports a subset of DOCX and uses MS-FSSHTTP for other documents. Native read-only participation depends on the client. |
+| OCS | Excel needs a native package update to publish pending operations. Word OCS is opt-in and covers a subset of DOCX. Native read-only participation depends on the client. |
 | Publication notifications | Missing integration: the RTC hub relays client notifications, but persisted file publication does not generate a server notification. |
 | Multiple RTC hosts | Native clients used two hosts on one Windows machine. Cross-machine failover and other Office builds need coverage. See [multi-host RTC](multi-host-rtc.md). |
 | Ticket renewal and reconnect | RTC tickets last 20 minutes. Native Word proactively renewed tickets in a short-lifetime test. Recovery after missed renewal, disconnect and presence loss needs coverage. |

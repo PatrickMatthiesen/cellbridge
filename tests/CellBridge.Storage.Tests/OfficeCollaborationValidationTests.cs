@@ -23,7 +23,7 @@ public sealed class OfficeCollaborationValidationTests(ITestOutputHelper output)
     public async Task CreateAndWholeFileSavePersistVerifiedCompressedIds()
     {
         var provider = StorageTestDocuments.Memory();
-        var service = new CellBridgeDocumentService(provider) { CollectOfficeCollaborationIds = true };
+        var service = new CellBridgeDocumentService(provider) { OfficeCollaborationOptions = new() };
         var stored = CreateWorkbook();
         var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/book.XLSX", stored, TestActor.Value));
         var created = await ReadVerifiedIndexAsync(provider, head);
@@ -61,7 +61,7 @@ public sealed class OfficeCollaborationValidationTests(ITestOutputHelper output)
             head.ResourceId, head.LifecycleGeneration, head.Package.PackageDigest));
         Assert.Null(head.Package.ZipCollaborationIdsSha256);
         Assert.All(parent.Entries, entry => Assert.Null(entry.CollaborationBlobId));
-        service.CollectOfficeCollaborationIds = true;
+        service.OfficeCollaborationOptions = new();
 
         var graph = await StorageTestDocuments.GraphAsync(service, head);
         var unchanged = SyntheticWorkload.Save(graph, [], "delta-chain", 1, new Random(1));
@@ -144,22 +144,42 @@ public sealed class OfficeCollaborationValidationTests(ITestOutputHelper output)
         Assert.Contains("Invalid padding", invalid.Message);
     }
 
-    [Fact]
-    public async Task WordAndPowerPointCreationPersistVerifiedCompressedIds()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PowerPointCollectsCompressedIdsAndWordSkipsThem(bool enableWordCollaboration)
     {
         var provider = StorageTestDocuments.Memory();
-        var service = new CellBridgeDocumentService(provider) { CollectOfficeCollaborationIds = true };
-        var word = await service.CreateAsync("/document.docx", MinimalDocx.Create(), TestActor.Value);
+        var service = new CellBridgeDocumentService(provider)
+        {
+            OfficeCollaborationOptions = new() { EnableWordCollaboration = enableWordCollaboration },
+        };
+        var word = Assert.IsType<DocumentHead>(await service.CreateAsync("/document.docx", MinimalDocx.Create(), TestActor.Value));
         var slides = await service.CreateAsync("/slides.pptx", MinimalPptx.Create(), TestActor.Value);
-        await ReadVerifiedIndexAsync(provider, Assert.IsType<DocumentHead>(word));
+        Assert.Null(word.Package.ZipCollaborationIdsSha256);
+        var index = Assert.IsType<ValidatedZipIndex>(await provider.Documents.ReadPackageIndexAsync(
+            word.ResourceId, word.LifecycleGeneration, word.Package.PackageDigest));
+        Assert.All(index.Entries, entry => Assert.Null(entry.CollaborationBlobId));
         await ReadVerifiedIndexAsync(provider, Assert.IsType<DocumentHead>(slides));
+    }
+
+    [Fact]
+    public async Task WordPackagesWithPreviouslyCollectedIdsStillOpen()
+    {
+        var provider = StorageTestDocuments.Memory();
+        var security = DocumentSecurity.Create(TestActor.Value.Identity);
+        var legacy = await IndexedDocumentPublicationBuilder.CreateAsync(Guid.NewGuid(), "/legacy.docx",
+            MinimalDocx.Create(), security, provider.Content, provider.Limits, default, collectCollaborationIds: true);
+        var created = await provider.Documents.CreateAsync(legacy);
+        Assert.True(created.Created);
+        await ReadVerifiedIndexAsync(provider, Assert.IsType<DocumentHead>(created.Current));
     }
 
     [Fact]
     public async Task MacroEnabledCreationDoesNotBuildCollaborationIndex()
     {
         var provider = StorageTestDocuments.Memory();
-        var service = new CellBridgeDocumentService(provider) { CollectOfficeCollaborationIds = true };
+        var service = new CellBridgeDocumentService(provider) { OfficeCollaborationOptions = new() };
         var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/document.docm",
             InertMacroOfficePackage.Create(".docm"), TestActor.Value));
         Assert.Null(head.Package.ZipCollaborationIdsSha256);

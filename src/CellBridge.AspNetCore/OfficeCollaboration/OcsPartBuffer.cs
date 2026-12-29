@@ -10,7 +10,7 @@ namespace CellBridge.AspNetCore;
 internal sealed class OcsPartBuffer(OcsBlobBudget budget) : Stream
 {
     internal const int Limit = 1024 * 1024;
-    private readonly OcsBlob output = new("", Limit, budget, pageBytes: 1024);
+    private readonly OcsBlob output = new("", Limit, budget, generated: true);
     private bool transferred;
 
     internal static async ValueTask<OcsBlob> ReadAsync(ChunkMapStream package, ValidatedZipEntry entry,

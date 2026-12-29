@@ -59,7 +59,7 @@ internal static class OuterDocumentOperations
                         break;
                     case SubRequestType.Properties:
                         await PropertiesAsync(state, request, response, actor, origin, realTimeProperties,
-                            collaborationProperties, cancellationToken);
+                            service.SupportsOfficeCollaboration(state) ? collaborationProperties : null, cancellationToken);
                         break;
                 }
 

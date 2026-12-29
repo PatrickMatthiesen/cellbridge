@@ -105,7 +105,7 @@ internal sealed partial class OcsRoom
     private void RecordMember(string participant)
     {
         var member = members[participant];
-        Record("m:" + participant, new ParticipantData(member.Ticket, member.ClientId, member.Expires,
+        Record(PendingCollaborationRead.MemberPrefix + participant, new ParticipantData(member.Ticket, member.ClientId, member.Expires,
             member.CanWrite, member.Clocks.Select(c => new OcsClock(c.Key.Client, c.Key.Prefix, c.Value)).ToArray(),
             member.Transition, member.Retry));
     }

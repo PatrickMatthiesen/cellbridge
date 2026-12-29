@@ -58,6 +58,27 @@ public sealed class AsyncDocumentAuthorizationTests
     }
 
     [Fact]
+    public async Task PendingCollaborationRequiresFreshOwnerAuthorizationWhenDiscarding()
+    {
+        var policy = new Policy();
+        var service = Service(policy);
+        var head = await Import(service);
+        var rooms = CollaborationRepositoryScenario.Repository(service.Provider);
+        var room = CollaborationRepositoryScenario.Start(head);
+        Assert.True(await rooms.TryApplyCollaborationAsync(head.ResourceId, head.StateVersion, new(null, room, [], [])));
+        var selected = await service.GetPendingCollaborationAsync(head.ResourceId, Owner);
+        Assert.NotNull(selected);
+        Assert.True(selected.CanDiscard);
+        policy.Allow = false;
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            service.TryDiscardPendingCollaborationAsync(selected, Owner).AsTask());
+        Assert.Equal(room, (await rooms.ReadPendingCollaborationAsync(head.ResourceId))!.State);
+        Assert.Equal(2, policy.Count(DocumentAction.Write, Owner.Identity.Subject));
+        policy.Allow = true;
+        Assert.True(await service.TryDiscardPendingCollaborationAsync(selected, Owner));
+    }
+
+    [Fact]
     public async Task BoundDocumentUsesFreshAsyncDecisionsAndIgnoresTheStoredOwnerGrant()
     {
         var policy = new Policy();

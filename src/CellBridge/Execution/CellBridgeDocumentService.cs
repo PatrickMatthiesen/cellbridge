@@ -37,7 +37,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
 
     internal bool UsesStoredGrants => _externalAuthorization is null && _access is null && _policy is StoredGrantAuthorizationPolicy;
 
-    internal bool CollectOfficeCollaborationIds { get; set; }
+    internal CellBridgeOptions? OfficeCollaborationOptions { get; set; }
 
     private void LogAuthorizationFailure(Guid resourceId, string operation, Exception error) =>
         logger?.LogWarning("Document authorization failed during {Operation} for resource {ResourceId} ({ErrorType}). Access denied.",
@@ -113,7 +113,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
             throw new InvalidOperationException("External documents require an explicit trusted scope."));
         security = security with { AuthorizationPolicy = binding };
         var prepared = await IndexedDocumentPublicationBuilder.CreateAsync(id, path, bytes, security,
-            provider.Content, provider.Limits, cancellationToken, CollectOfficeCollaborationIds);
+            provider.Content, provider.Limits, cancellationToken, CollectOfficeCollaborationIdsFor(path));
         if (externalBinding is null && ResolvePolicy(prepared.Head) is null)
             throw new UnauthorizedAccessException("Document authorization could not be initialized.");
         var result = await provider.Documents.CreateAsync(prepared, cancellationToken);
@@ -225,7 +225,7 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                     // When a cached room has ended, Office downloads the current file
                     // and asks for optional host properties and a collaboration clock.
                     // Neither is stored with CellBridge's published file partition.
-                    if (!CollectOfficeCollaborationIds || request.ProtocolVersion != 14 ||
+                    if (request.ProtocolVersion != 14 ||
                         selectedKind != DocumentPartitionKind.FileContents || !SupportsOfficeCollaboration(state) ||
                         request.SubRequests.Count != 1 || request.DataElementPackage?.DataElements.Count > 0)
                     {

@@ -11,15 +11,17 @@ namespace CellBridge.FssHttp.Tests;
 public sealed partial class OcsEndpointTests
 {
     [Theory]
-    [InlineData(true, WorkbookPath, 14, true)]
-    [InlineData(false, WorkbookPath, 14, false)]
-    [InlineData(true, "/shared/document.docx", 14, true)]
-    [InlineData(false, "/shared/document.docx", 14, false)]
-    [InlineData(true, WorkbookPath, 12, false)]
+    [InlineData(true, false, WorkbookPath, 14, true)]
+    [InlineData(false, false, WorkbookPath, 14, false)]
+    [InlineData(true, true, "/shared/document.docx", 14, true)]
+    [InlineData(true, false, "/shared/document.docx", 14, false)]
+    [InlineData(false, true, "/shared/document.docx", 14, false)]
+    [InlineData(true, false, WorkbookPath, 12, false)]
     public async Task Returning_to_the_host_requires_an_enabled_file_profile_and_protocol_14(
-        bool enabled, string path, ushort version, bool supported)
+        bool enabled, bool wordEnabled, string path, ushort version, bool supported)
     {
         await using var fixture = await Fixture.StartAsync(enabled, documentPath: path,
+            configure: options => options.EnableWordCollaboration = wordEnabled,
             originalWorkbook: path == WorkbookPath ? MinimalXlsx.Create() : MinimalDocx.Create());
         using var owner = fixture.Client("writer");
         var parts = await ReadHostTransitionAsync(owner, path, version);
@@ -47,8 +49,8 @@ public sealed partial class OcsEndpointTests
     [Fact]
     public async Task Host_transition_with_current_knowledge_returns_the_same_file_index()
     {
-        const string path = "/shared/document.docx";
-        await using var fixture = await Fixture.StartAsync(enabled: true, documentPath: path, originalWorkbook: MinimalDocx.Create());
+        const string path = WordPath;
+        await using var fixture = await StartWordAsync();
         using var owner = fixture.Client("writer");
         var firstParts = await ReadHostTransitionAsync(owner, path, 14);
         var first = FsshttpbResponse.FromBytes(firstParts[1].ContentMemory);

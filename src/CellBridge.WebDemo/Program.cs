@@ -73,6 +73,7 @@ builder.Services.AddCellBridge(provider, requireDurability: !storageKind.Equals(
     {
         options.EnableOfficeRealTime = builder.Configuration.GetValue("Protocol:EnableOfficeRealTime", true);
         options.EnableOfficeCollaboration = builder.Configuration.GetValue("Protocol:EnableOfficeCollaboration", true);
+        options.EnableWordCollaboration = builder.Configuration.GetValue("Protocol:EnableWordCollaboration", false);
         options.EnableOneNoteDiscovery = builder.Configuration.GetValue("Protocol:EnableOneNoteDiscovery", false);
         options.OfficeRealTimeRedisConnectionString = builder.Configuration["Protocol:OfficeRealTimeRedisConnectionString"];
         options.OfficeRealTimeRedisNamespace = builder.Configuration["Protocol:OfficeRealTimeRedisNamespace"];

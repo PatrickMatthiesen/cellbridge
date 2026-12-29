@@ -38,9 +38,14 @@ public sealed partial class CellBridgeDocumentService
         return staging.PublishAsync(publication, cancellationToken);
     }
 
-    internal static bool SupportsOfficeCollaboration(DocumentHead head) =>
+    internal bool SupportsOfficeCollaboration(DocumentHead head) =>
         head.Package.HostFileExtension is null && head.Package.ZipIndexSha256 is not null &&
-        OfficeDocumentFormat.ForPath(head.Path)?.Extension is ".xlsx" or ".pptx" or ".docx";
+        OfficeCollaborationOptions?.AllowsOfficeCollaboration(head.Path) == true;
+
+    // Word OCS builds binary streams from XML and does not use compressed ZIP blob IDs.
+    private bool CollectOfficeCollaborationIdsFor(string path) =>
+        OfficeCollaborationOptions?.EnableOfficeCollaboration == true &&
+        OfficeDocumentFormat.ForPath(path)?.Extension is ".xlsx" or ".pptx";
 
     internal async ValueTask<(OfficeRealTimeAdmission Admission, DocumentAccess Access)?> AuthorizeOfficeCollaborationAsync(Guid resourceId,
         long lifecycleGeneration, CellBridgeActor actor, CancellationToken cancellationToken,

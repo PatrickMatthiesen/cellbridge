@@ -4,6 +4,9 @@ namespace CellBridge.Storage.SqlServer;
 
 public sealed partial class SqlServerStateStore : ICollaborationRepository
 {
+    ValueTask<PendingCollaborationRead?> ICollaborationRepository.ReadPendingCollaborationAsync(Guid resourceId,
+        CancellationToken ct) => repository.ReadPendingCollaborationAsync(resourceId, ct);
+
     ValueTask<CollaborationRead> ICollaborationRepository.ReadCollaborationAsync(Guid resourceId, CollaborationCursor? after,
         CancellationToken ct) => repository.ReadCollaborationAsync(resourceId, after, ct);
 
