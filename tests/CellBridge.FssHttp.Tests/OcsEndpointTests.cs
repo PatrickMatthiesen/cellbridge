@@ -1068,9 +1068,9 @@ public sealed partial class OcsEndpointTests
     private sealed class Fixture(WebApplication app, SharedDocument document) : IAsyncDisposable
     {
         private TestServer Server => app.GetTestServer();
-        private CellBridgeDocumentService Documents => Services.GetRequiredService<CellBridgeDocumentService>();
+        public CellBridgeDocumentService Documents => Services.GetRequiredService<CellBridgeDocumentService>();
         private SharedDocument Document { get; } = document;
-        private DocumentHead Head => Document.Head;
+        public DocumentHead Head => Document.Head;
         public IServiceProvider Services => app.Services;
         public byte[] Workbook => Document.Workbook;
 

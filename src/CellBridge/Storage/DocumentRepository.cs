@@ -176,6 +176,7 @@ public sealed record PreparedDocumentPublication(Guid ResourceId, DocumentActorA
     public string? HostLockToken { get; init; }
     public ValidatedZipIndex? ZipIndex { get; init; }
     internal bool SignalBrowserSave { get; init; }
+    internal Guid? ActiveExcelWriter { get; init; }
     /// <summary>The room transition to commit atomically with an Office checkpoint.</summary>
     public CollaborationChange? Collaboration { get; internal init; }
 }
@@ -242,6 +243,7 @@ public sealed record ControlResult(DocumentControlRead Current, bool Changed)
 {
     public string? ErrorCode { get; init; }
     public FssHttpSubResponse? Response { get; init; }
+    internal bool EnteredCoauthoring { get; init; }
 }
 public sealed record DocumentPathCommand(Guid ResourceId, DocumentActorAdmission Admission,
     string NewPath, string NewPathKey, ImmutableDictionary<string, string> LockAttributes);

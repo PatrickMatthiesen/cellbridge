@@ -553,6 +553,9 @@ public sealed class OfficeClassicSignalRLifecycleTests
 
     private sealed class FakeSessionStore : IOfficeRealTimeSessionStore
     {
+        public Task PublishServerNotificationAsync(OfficeRealTimeServerNotification notification, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         internal ConcurrentQueue<ConnectResult> ConnectResults { get; } = new();
         internal ConcurrentQueue<OfficeRealTimeConnection> Connections { get; } = new();
         internal ConcurrentQueue<string> DisconnectedIds { get; } = new();

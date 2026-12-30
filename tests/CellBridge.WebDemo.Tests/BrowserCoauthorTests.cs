@@ -132,7 +132,7 @@ public sealed class BrowserCoauthorTests
                 view = accepted;
                 await AssertOnlyOfficeWriterAsync(fixture, id, session.ClientId);
                 if (enableOfficeRealTime)
-                    await AssertPersistedContentHintAsync(session);
+                    await AssertPersistedContentHintAsync(session, (await ReadControlAsync(fixture, id)).Head);
 
                 if (save == saveCount / 2)
                 {
@@ -174,7 +174,7 @@ public sealed class BrowserCoauthorTests
         using var owner = await fixture.SignInAsync(Owner);
         var (id, download) = await BrowserEditorFixture.CreateDocumentAsync(owner, $"Coauthor.{type}", type);
         await SetAccessAsync(fixture, id, Office, ReadWrite);
-        await using var session = await OpenOfficeAsync(fixture, download);
+        await using var session = await OpenOfficeAsync(fixture, download, enableRealTime: true);
         var path = $"/api/{route}/{id:D}";
         var view = Assert.IsType<EditView>(await owner.GetFromJsonAsync<EditView>(path));
         const string text = "Browser edit with Office open";
@@ -190,6 +190,7 @@ public sealed class BrowserCoauthorTests
         Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
         var accepted = Assert.IsType<EditView>(await saved.Content.ReadFromJsonAsync<EditView>());
         Assert.NotEqual(view.Version, accepted.Version);
+        await AssertPersistedContentHintAsync(session, (await ReadControlAsync(fixture, id)).Head);
 
         using var stale = await PostAsync(owner, path, edit, view.CsrfToken);
         Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
@@ -243,11 +244,12 @@ public sealed class BrowserCoauthorTests
             Assert.Contains(published.Coordination.SchemaOwners, lease => lease.OwnerSubject == Browser);
             Assert.Contains(published.Coordination.SchemaOwners, lease => lease.OwnerSubject == Office && lease.BrowserRefreshPending);
             Assert.False(await IsOnlyClientAsync(office, id));
+            // The browser has not received its PutChanges response, so only the server can send this hint.
+            await AssertPersistedContentHintAsync(session, published.Head);
         }
         finally { gate.Resume.TrySetResult(); }
         using var save = await saveRequest;
         await ReadWordAsync(save);
-        await AssertPersistedContentHintAsync(session);
         await AssertOnlyOfficeWriterAsync(fixture, id, session.ClientId);
         Assert.False(await IsOnlyClientAsync(office, id));
         Assert.True(await IsOnlyClientAsync(browser, id));
@@ -613,7 +615,7 @@ public sealed class BrowserCoauthorTests
         Assert.Null(control.Coordination.HostLock);
     }
 
-    private static async Task AssertPersistedContentHintAsync(CellBridgeDocumentSession session)
+    private static async Task AssertPersistedContentHintAsync(CellBridgeDocumentSession session, DocumentHead head)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await foreach (var notification in session.ReadNotificationsAsync(deadline.Token))
@@ -621,11 +623,13 @@ public sealed class BrowserCoauthorTests
             using var message = JsonDocument.Parse(notification);
             if (message.RootElement.GetProperty("M").GetString() != "updateNotification") continue;
             var arguments = message.RootElement.GetProperty("A");
-            if (arguments[0].GetInt32() != 14) continue;
-
+            if (arguments[0].GetInt32() != 4) continue;
             using var payload = JsonDocument.Parse(arguments[1].GetString()!);
-            Assert.Equal("PersistedContentUpdate",
-                Assert.Single(payload.RootElement.GetProperty("etts").EnumerateArray()).GetString());
+            // A preceding save by this Office session can also be queued.
+            if (payload.RootElement.GetProperty("SyncToken").GetString() !=
+                head.LatestRevisionNumber.ToString(CultureInfo.InvariantCulture)) continue;
+            Assert.Equal(head.ContentVersion.ToString(CultureInfo.InvariantCulture),
+                payload.RootElement.GetProperty("ChangeToken").GetString());
             return;
         }
 

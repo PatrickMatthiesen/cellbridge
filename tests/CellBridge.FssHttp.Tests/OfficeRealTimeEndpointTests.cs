@@ -613,6 +613,8 @@ public sealed class OfficeRealTimeEndpointTests
     {
         await using var fixture = await Fixture.Start(enabled: false);
         Assert.Null(fixture.App.Services.GetService<IOfficeRealTimePropertiesProvider>());
+        Assert.Empty(fixture.App.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>()
+            .OfType<OfficePublicationDispatcher>());
         using var response = await fixture.Client.GetAsync("/_cellbridge/rtc/FindSession");
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }

@@ -309,6 +309,7 @@ public sealed class WordDocument
         var original = string.Concat(runTexts);
         if (original == text)
             return false;
+        WordPackage.MarkTextChanged(target);
         if (runs.Length == 0)
         {
             target.Add(new XElement(w + "r", package.TextElements(text)));

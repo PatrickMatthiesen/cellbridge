@@ -177,7 +177,7 @@ the captured Office iPhone SignalR 1.4 WebSocket subset on the same session
 store. Both transports share ticket checks, participant permissions, presence,
 notifications, revocation and Redis fanout. Both transports accept the
 captured Excel channel-3 client classifications: desktop `0` and iPhone `2`.
-Notifications require write access and retain their field and sender checks.
+Client relays require write access and retain their field and sender checks.
 The local and Redis stores also accept version-2 Excel notification envelopes
 with `ClientType` 0 or 2. Inner `PresenceType` 2 and 5 through 10 use outer
 channel 3; inner type 3 uses outer channel 8 without requiring `SL2`.
@@ -204,11 +204,9 @@ and an owned editing lease for that same RTC client. Rooms remain isolated by
 document and lifecycle generation. Existing `A`-bound channel-3 messages and
 channel-8 `SL2` messages retain their existing contracts.
 
-Channel 4 still accepts only exact `{Id,TD}` latency reports and acknowledges
-them locally. The checked Snowfall RTC library names outer 4 as persisted
-content, but the checked Excel JSON writer fails for inner type 4. This evidence
-does not establish a second supported channel-4 JSON schema. The captured
-channel-14 notification contract also remains unchanged.
+The hub handles client channel 4 latency reports with exactly `Id` and `TD`
+locally. See [Office collaboration](#office-collaboration) for the OCS save
+report. Clients cannot submit the server's file publication message.
 
 These envelope families follow checked Snowfall Excel writer/sender instructions
 and RTC channel dispatch, rather than a new live capture. They extend the
@@ -256,19 +254,108 @@ use the same discovery profile and advertise only their implemented methods.
 Presence is keyed to the authenticated client; payloads need not contain an
 `A` sender field.
 
-RTC does not publish file revisions or implement OCS or WOPI. The separate
-MS-SHDACCWS `IsOnlyClient` operation reports pending coauthor transitions;
-it is not the RTC transport. See [protocol profiles](office-protocol-profiles.md)
-for the service boundaries and reference protocols.
+The separate MS-SHDACCWS `IsOnlyClient` operation reports pending coauthor
+transitions. See [protocol profiles](office-protocol-profiles.md) for the
+service boundaries and reference protocols.
+
+### File publication notifications
+
+CellBridge queues a refresh hint after the repository commits a new file
+version. This includes file `PutChanges`, browser saves, whole-file replacements,
+history restores and OCS checkpoints. Pending OCS edits, rejected operations,
+metadata revisions, unchanged uploads and receipt replays do not queue one.
+If the commit reply is lost, the server verifies that the accepted file root
+matches the proposed root before queuing the hint. The writer needs no RTC
+connection. The .NET client and browser editor no longer send a separate
+channel 14 message after a save.
+
+The server calls `updateNotification` on channel 4 with a JSON string containing
+a fresh `Id` and two local version markers, `ChangeToken` and `SyncToken`.
+The message contains no document bytes, path, user identity or credentials.
+Only connected readers who still own an Office client for the resource and
+lifecycle generation qualify. Delivery is best effort. A client can receive
+its own save hint, miss one or see it before the writer gets the save response.
+Clients still query the authoritative file. See [queue limits and Redis
+delivery](multi-host-rtc.md#file-publications).
+
+The private Excel Core reference records additional `SubscriptionId` and
+source-app fields in capture `worktree-20261030T222911Z-live-b04ed797`, flow
+`cde15950-5a61-4b55-bb07-4557a988476f`, frame `00000056.json`. It does not
+establish how Microsoft generates the tokens. On the Windows build below,
+Office initially requested editor-table and file-name updates on channel 14.
+Excel classified a test message with a subscription ID as a host notification
+and reported `SubscribedToHostNotifications=false` and `Download=false`.
+It queried again about a minute later. CellBridge omits the subscription ID.
+It does not issue Microsoft subscription tokens or negotiate a channel 13
+subscription.
+
+On Raindance, Windows Office 16.0.20729.20116 opened synthetic files over
+loopback HTTPS. A separate .NET session with RTC disabled or the browser
+editor's HTTP save endpoint changed the file. Checks covered one host with
+in-memory RTC and two hosts sharing PostgreSQL and Redis. The second host
+also restored a previous revision while each app was open.
+
+| Desktop client | Observed result |
+| --- | --- |
+| Excel | Displayed the changed cell and the restored version. Before the host supplied [OCS cell edits](#excel-cell-edits-from-other-writers), both writers in a separate run fetched a second replacement and showed **Refresh Recommended**. Reopening displayed that change and both prior native edits. |
+| Word | Displayed paragraph additions and the restored version. Three same-length browser replacements initially downloaded but left the old text visible. After the editor updated [`w14:textId`](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-docx/b7eeddec-7c50-47fb-88b6-1feec3ed832c) on text changes, Word displayed three browser and two .NET same-length replacements. |
+| PowerPoint | Displayed the changed slide title and the restored version. |
+
+Across these connected checks the next file request reached the server
+6.5 to 24.1 ms after the RTC send completed. That interval excludes queueing,
+the download and the native merge. With the server hint suppressed, none
+of the three connected apps requested the file in the 13 seconds after a
+session save.
+
+A separate two-host test used the browser controls and waited for autosave.
+Each native app displayed the edit without a manual refresh on a fresh file.
+The next file request followed the RTC send by 30.8 ms for an Excel cell,
+9.9 ms for a same-length Word replacement and 10.9 ms for a PowerPoint title.
+In an earlier file-only test, a second browser autosave triggered
+**Refresh Recommended**. Reopening showed the second value.
+
+On 2026-12-30 a two-host test interrupted each desktop app's RTC connection
+after a .NET save. All three reconnected and displayed the next edit. The
+owner then removed the editor's grant on the other host. Each connection
+closed and the next FindSession request returned HTTP 404. A third save
+committed. No channel 4 message reached the revoked window and the earlier
+text stayed visible. Excel switched to read-only and turned off AutoSave.
+Removing access does not erase the copy already open on a desktop.
+
+Word can display an edit much later than it downloads it. In a separate
+run Word requested three .NET paragraph additions within 24 ms of each
+notification. The first appeared 1.7 seconds after the save returned, the
+second after 29.5 seconds and the third after 26.2 seconds. Three browser
+replacements took 1.7, 29.5 and 29.6 seconds to appear. In the interruption
+test Word displayed the edit made after reconnecting in 25.3 seconds.
+None of those changes required reopening.
+
+In separate whole-file upload checks, the apps opened with read-only
+grants and did not connect to RTC. They did not refresh during
+the observation window. On 2026-12-30 each app also opened with a stored
+Read grant twice, once alone and once with a writer present. All six opens
+fetched the file. None requested RTC or OCS properties, called FindSession
+or opened an RTC socket. Excel registered a reader in the editor table.
+Word and PowerPoint did not register a client. The windows still showed
+their original values three seconds after a separate .NET save. A two-host
+automated test covers a registered reader and revocation. A server hint
+cannot reach a window that never connects.
+
+In a separate Read grant test, PowerPoint reported `ReadOnly=false` and
+`AutoSaveOn=true`. A local edit appeared on the slide. Five seconds after
+`Save` returned, PowerPoint still reported `Saved=false`. The server had
+no editor or schema lease for that user and the file remained at version 1.
+The desktop flags alone do not establish write access or a successful save.
 
 ## Office collaboration
 
 The [Office Collaboration Service](package-integration.md#office-collaboration)
 is enabled by default for eligible Excel and PowerPoint files. Word uses
 MS-FSSHTTP and RTC by default. Word OCS requires `EnableWordCollaboration = true`
-as well as `EnableOfficeCollaboration = true`. RTC handles presence and client
-notifications. A channel 4 report with a valid `Id` and `OnBehalfOfOcs=true`
-requires write access. It does not publish a file or advance the room revision.
+as well as `EnableOfficeCollaboration = true`. RTC carries presence, client
+notifications and file refresh hints. A channel 4 report with a valid `Id`
+and `OnBehalfOfOcs=true` requires write access. It does not publish a file
+or advance the room revision.
 
 On Snowfall, Windows Office 16.0.20625.20254 used a local HTTPS host with
 in-memory storage and two test identities. Two Word processes saved and
@@ -334,10 +421,160 @@ open confirmed that result. In another run a fresh Excel process recovered
 pending edits after a restart and published them. Earlier checks also
 compared saved values in the browser editor and a downloaded workbook.
 
-Two earlier pairs of Excel processes crashed during startup. All four Windows
-reports identified `mso20win32client.dll`, exception `0x01483052` at offset
-`0x24a690`. No crash dump was available. Repeating the overlapping launches
-and reopens on the same Office build succeeded. The cause remains unknown.
+#### Excel cell edits from other writers
+
+On 2026-12-30 desktop Excel on Raindance displayed three consecutive edits
+to B2 from the browser's formula bar. Excel saved C3 and the browser showed
+that edit. Two more browser autosaves changed E5 and two .NET saves changed
+B2. The two hosts shared PostgreSQL and Redis. All eight edits used the
+same OCS session. AutoSave stayed on. Reopening as another user showed
+the final values from all three writers.
+
+In another two-host check, two Excel windows exchanged edits in C3 and D4.
+Both displayed a browser edit, a .NET edit and another browser edit in B2
+while retaining both native edits. A separate .NET client using HTTP saved
+three changes, then two more after a desktop edit. Excel displayed all five.
+In a longer run 70 .NET saves alternated between the two hosts. Excel showed
+the latest value at each check and retained a native edit made after save 35.
+
+With eight notifications suppressed, the next notification brought the
+window up to date. In another trial the test host held Excel's next
+`GET_REVISION` while a .NET session saved 68 changes without notifications.
+Returning a full workbook after 64 changes made Excel reopen and miss the
+next edit. Keeping the changed part names for the active Excel stream let
+the same window catch up from revision 2 to 70 and display revision 71.
+The test checked the values again after reopening as another user.
+
+In another run the same window displayed a number, both Boolean values, a
+cleared cell and text with surrounding spaces and XML characters. A four-cell
+save changed A3 from 1 to 4. Excel recalculated B3 from 2 to 5. The host
+checks [which edits it can send](office-protocol-profiles.md#excel-cell-edits-from-other-writers)
+before committing the file and the matching OCS revision.
+
+An open copy still needs a native merge base. A workbook first edited by
+the .NET client lacked Excel's runtime pointer. Excel reloaded the first
+browser change but kept the old value after a second, even with 70 seconds
+between saves. Its diagnostics recorded `VerifyRevisionPtr` and
+`ReloadAllowed=false`. When desktop Excel first edited and saved a similar
+workbook, it displayed three successive browser saves on one and two hosts.
+Reopening showed the native and browser values.
+
+In the case without a pointer, a pending coauthor transition could also
+make Excel poll repeatedly after the second writer left. In six seconds
+Excel called `IsOnlyClient` 94 times after a browser save, 85 times after an
+in-process .NET save and 121 times after a .NET HTTP save. After the
+[transition checks](office-protocol-profiles.md#excel-cell-edits-from-other-writers),
+the corresponding runs each recorded one call in six seconds. This stopped
+the repeated requests. The second value still required reopening.
+
+#### Overlapping Excel opens
+
+Two earlier pairs crashed between `JOIN_SESSION` and the first `GET_REVISION`.
+All four Windows reports named `mso20win32client.dll`, exception `0x01483052`
+at offset `0x24a690`. The original reports had no dumps.
+
+On 2026-12-29, 50 pairs of fresh Excel processes on Raindance opened
+synthetic workbooks under one Windows profile. Each pair used two loopback
+HTTPS origins and separate test users except for the identical URL control.
+One host used in-memory RTC. Two hosts shared PostgreSQL and Redis. The
+test synchronized `Workbooks.Open` calls, recorded the request and response
+order on both hosts and monitored 47 pairs for native exceptions. One pair
+at each nonzero delay ran without a debugger. The three delays below are
+the requested gaps. Simultaneous calls started within 2.1 ms of each other.
+
+| Setup | Pairs | Result |
+| --- | ---: | --- |
+| Two hosts, same new file, simultaneous, hints enabled | 9 | Six pairs exchanged both cell edits and saved. Two pairs lost one process each. One test driver hit a file-sharing error after both opens. |
+| Two hosts, simultaneous reopen of an existing file | 2 | Both joined in each pair. The pair that edited also saved both edits. |
+| Two hosts, 50 / 250 / 1,000 ms gaps | 2 / 3 / 2 | Six pairs exchanged and saved both edits. One driver failed after the 250 ms pair displayed both edits. Repeating that gap succeeded. |
+| Two hosts, simultaneous, hints suppressed | 1 | Both edits converged and saved. |
+| One host, simultaneous, normal discovery | 6 | One process crashed with hints enabled. Five pairs opened with hints suppressed. Two of those pairs also edited and saved. |
+| One host, OCS disabled / RTC disabled / both disabled | 2 / 2 / 4 | All opened. With both off, all eight windows opened read-only. |
+| Separate resources with identical initial workbook bytes | 5 | All opened, four pairs across hosts and one on a single host. |
+| Identical URL and user on one host | 1 | One open failed with COM error `0x800A03EC`. Neither process raised the native exception. |
+| One host, second initial file POST held for 180 ms | 3 | All opened. One pair logged the duplicate identity error and recovered. |
+| Diagnostic host omitted `ResourceID` on the initial reply / on all small file and SOAP replies | 4 / 4 | All opened. None of the eight pairs logged the duplicate identity error. |
+
+Three filtered dumps matched the original exception, module and offset.
+Each retained the exception, control registers and module names and bounds.
+The traces recorded operation names, times, sizes and header flags.
+They excluded request bodies, URLs, credentials and document contents.
+Times in the last two columns are milliseconds from process A's
+`Workbooks.Open` call. A and B identify the two Excel processes.
+
+| UTC fault time | Failing process and last HTTP activity | Other process |
+| --- | --- | --- |
+| 15:47:04.468377 | A. Two OPTIONS, file response at 222.5, `Properties` requested at 329.6, fault at 331.7 before the response at 350.9. | RTC connected at 329.5 and sent channel 14. Join at 437.7, first revision request at 699.6. |
+| 15:55:17.456584 | B. Three OPTIONS, file response at 490.4, `IsOnlyClient` requested at 545.4, fault at 549.7 before the response at 567.3. | Join at 727.3, RTC connected at 747.3, first revision request at 1,465.1. |
+| 15:58:23.123698 | A. Two OPTIONS, file response at 265.4, `IsOnlyClient` returned at 415.1, fault at 426.7 before the `Properties` response at 434.1. | RTC connected at 496.8, join at 638.0, first revision request at 1,475.5. |
+
+The OPTIONS responses advertised `X-MSFSSHTTP: 1.5`, `MS-Storage: 1`,
+`MS-Author-Via: DAV` and `X-MSNSERVER: CellBridge`. Each initial coauthor,
+schema lock, cell and editor-table request returned HTTP 200 with
+`Cache-Control: private, no-store`. No failing process received a `Properties`
+response or connected to RTC or OCS before its fault. No pair had committed
+a revision or sent a publication hint. Only the surviving clients received
+`revStream` joins.
+
+All three failing threads logged `DocumentIdentityAlreadyExists` in the
+Office document revision graph and CSI error `12.0.42 [8uqd2]`. Two explicitly
+reported that another process had the namespace open. Successful runs also
+logged this conflict. The evidence points to contention in the shared Office
+cache when multiple URLs identify one file. It does not explain why Excel
+occasionally fails to recover, or prove that the earlier four crashes took
+the same path. Neither an OCS response nor an RTC message was necessary to
+reproduce the fault.
+
+Use the [same public origin](multi-host-rtc.md) on every host and separate
+Windows profiles for independent users. Excel requested `UseResourceID=true`.
+The server keeps the stable ID, normal response order and existing admission
+limits. Suppressing identity or delaying a response would weaken document
+resolution or slow every open without establishing a reliable fix.
+
+On 2026-12-30 another 36 pairs ran under the same Windows profile with
+filtered exception monitoring. The controls used the same initial workbook
+bytes. The two test users normally opened different loopback host names.
+Both same-user controls used `localhost`. Simultaneous calls started within
+2.6 ms. All ten pairs that reached the edit check displayed both edits.
+
+| Setup | Pairs | Result |
+| --- | ---: | --- |
+| Same resource, simultaneous, one host | 10 | Nine opened. One open returned COM error `0x800A03EC`. |
+| Same resource, simultaneous, two hosts | 10 | Eight opened. One returned the same COM error. One process crashed. |
+| Same resource, 200 ms requested gap | 4 | Three opened. One returned the COM error at an actual gap of 192 ms. |
+| Same resource, 900 ms requested gap | 2 | Both opened and saved both edits. |
+| One host with OCS disabled | 2 | Both opened. |
+| Separate resources, simultaneous | 4 | All opened, two on one host and two across hosts. |
+| Identical URL and user, simultaneous | 2 | One process in each pair returned the COM error. |
+| Same host name and user, different ports | 2 | Both opened. |
+
+The new dump matched `mso20win32client.dll`, `0x01483052` and offset
+`0x24a690`. This time the fault fell between a successful join and the
+first revision request by the failing process. Times below are milliseconds
+from A's `Workbooks.Open` at 07:12:13.363182 UTC.
+
+| Event | A | B |
+| --- | ---: | ---: |
+| Two OPTIONS responses | 146.4, 146.8 | 152.7, 153.7 |
+| First file response | 229.7 | 255.3 |
+| RTC connection admitted | 404.5 | 435.8 |
+| Initial RTC input channels | 14, 1, 1 | 14, 1, 1 |
+| OCS `JOIN_SESSION` request | 660.3 | 693.6 |
+| OCS join response | 693.3 | 704.4 |
+| RTC `presenceUpdated` sent | 926.6 | 910.3 |
+| `GetSharingInformation` response | 952.2, HTTP 501 | 948.5, HTTP 404 |
+| Native exception | 1,094.1 | None |
+| First `GET_REVISION` request and response | None | 1,093.7, 1,127.2 |
+
+Both joins selected `revStream` with the requested endpoint, no required
+headers, no host blobs and no ZIP mode. A saw one participant and B saw
+two. Neither received a publication hint. At 07:12:14.447 UTC A's faulting
+thread logged two `DocumentIdentityAlreadyExists` events, a namespace open
+in another process and `12.0.42 [8uqd2]` during a local Office cache operation.
+The exception followed about 10 ms later. B had sent its revision request
+but had received no response. Successful opens used the same discovery,
+join and sharing responses. The timing and cache errors link the failure
+to overlapping opens. They do not prove which client operation causes it.
 
 ### PowerPoint
 
@@ -423,23 +660,14 @@ test coverage. It is not an exhaustive Office conformance audit.
 | --- | --- |
 | Participant names | Native Windows Excel cursor labels and the Word coauthor gallery resolved names in a same-account, two-desktop test after fixing EditorsTable storage-index mappings. Distinct-account labels and mobile clients remain unqualified. |
 | OCS | Excel needs a native package update to publish pending operations. Word OCS is opt-in and covers a subset of DOCX. Native read-only participation depends on the client. |
-| Publication notifications | Missing integration: the RTC hub relays client notifications, but persisted file publication does not generate a server notification. |
+| Publication notifications | [Server hints](#file-publication-notifications) triggered file queries on one Windows build. Other builds, disconnected readers and native merge prompts limit automatic refresh. |
 | Multiple RTC hosts | Native clients used two hosts on one Windows machine. Cross-machine failover and other Office builds need coverage. See [multi-host RTC](multi-host-rtc.md). |
-| Ticket renewal and reconnect | RTC tickets last 20 minutes. Native Word proactively renewed tickets in a short-lifetime test. Recovery after missed renewal, disconnect and presence loss needs coverage. |
-| Startup | Bounded admission queues absorb opening bursts. Reliable cold startup across all three apps needs broader coverage. |
+| Ticket renewal and reconnect | RTC tickets last 20 minutes. Native Word proactively renewed tickets in a short-lifetime test. [All three apps reconnected](#file-publication-notifications) after a brief interruption. Recovery after missed renewal, longer outages and presence loss needs coverage. |
+| Startup | [Overlapping Excel opens](#overlapping-excel-opens) can fail in the local Office revision cache. Other builds and separate Windows profiles need coverage. |
 | Typing and latency | Desktop tests verified saved edits and selection changes. Attempts to reproduce character-by-character delivery before a save have been unsuccessful. The [paired capture procedure](capture-kit.md#compare-typing-before-commit) compares the same Office build on both hosts. End-to-end latency remains unmeasured. |
 | Conflicting/offline edits | Word recovered paragraph edits and Excel retried a same-cell conflict. Same-text and same-object conflicts, undo and longer outages need coverage. |
 | Native sharing | CellBridge implements read-only `GetSharingInformation` and a Word Share dialog for copying the document URL and viewing existing access. Hosts can supply recipient names for existing grants. Native Office grant changes, email invitations and anonymous links are unimplemented. See [protocol profiles](office-protocol-profiles.md#native-sharing). |
 | WOPI integration | A host adapter must use indexed APIs, supply a production conditional revision destination and qualify OOS framing. CSPP Plus coauthor locks, chunk operations and sequence operations are not implemented by the RTC hub. |
-
-Reference traffic includes server-originated channel-4 `updateNotification` envelopes
-with `ChangeToken`, `SyncToken`, `SubscriptionId` and source-app fields. The retained
-Excel Core example is capture `worktree-20261030T222911Z-live-b04ed797`, flow
-`cde15950-5a61-4b55-bb07-4557a988476f`, frame `00000056.json` in the private evidence
-dataset. This establishes a payload shape, but does not establish token generation,
-subscription identity or a controlled correlation with a persisted package revision.
-The publication integration remains blocked on that evidence. Relayed client
-notifications and subscription acknowledgements do not establish this contract.
 
 ## Automated checks
 

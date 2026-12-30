@@ -41,8 +41,11 @@ public sealed class RestoreFencingTests
         Assert.True((await provider.Documents.UpdateDeliveryAsync(new DocumentDeliveryCommand.Bind(state.ResourceId,
             state.LifecycleGeneration, state.StateVersion, new(Guid.NewGuid(), "external-id", "etag", 1)))).Applied);
         var lost = new CellBridgeDocumentService(new(new LostReply(provider.Documents), provider.Content));
+        var notifications = new List<OfficeFilePublication>();
+        lost.FilePublished += notifications.Add;
         var result = await lost.RestoreRevisionAsync(state.ResourceId, 1, 1, "lost-reply", TestActor.Value);
         Assert.True(result.IsReplay);
+        Assert.Equal(result.Revision.RevisionNumber, Assert.Single(notifications).RevisionNumber);
         var current = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
         Assert.Equal(2, current.Counters.Revisions); Assert.Equal(1, current.Counters.RestoreReceipts);
         var pending = (await provider.Documents.ReadNextDeliveryAsync(state.ResourceId))!.Revision;

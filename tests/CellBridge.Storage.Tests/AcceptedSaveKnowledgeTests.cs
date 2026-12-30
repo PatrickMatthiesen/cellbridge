@@ -30,6 +30,8 @@ public sealed class AcceptedSaveKnowledgeTests
             };
         }
         var service = new CellBridgeDocumentService(new(repository, provider.Content, provider.Limits));
+        var notifications = new List<OfficeFilePublication>();
+        service.FilePublished += notifications.Add;
 
         var saved = await SaveAsync(service, head, request, cancellation.Token);
 
@@ -41,9 +43,13 @@ public sealed class AcceptedSaveKnowledgeTests
         Assert.Equal(loseAcknowledgement, accepted.IsReplay);
         Assert.Equal(cancel, saved.IsCancelled);
         Assert.Equal(0, repository.PartitionReads);
+        var publication = Assert.Single(notifications);
+        Assert.Equal(accepted.ContentVersion, publication.ContentVersion);
+        Assert.Equal(accepted.Package.RevisionNumber, publication.RevisionNumber);
 
         var replay = await SaveAsync(service, head, request);
 
+        Assert.Single(notifications);
         Assert.Equal(accepted with { IsReplay = true }, Assert.Single(replay.AcceptedSaves));
         Assert.Equal(0, repository.PartitionReads);
     }
@@ -67,12 +73,16 @@ public sealed class AcceptedSaveKnowledgeTests
         if (loseAcknowledgement)
             repository.AfterPublish = () => throw new StorageUnavailableException("Lost replay acknowledgement.");
         var service = new CellBridgeDocumentService(new(repository, provider.Content, provider.Limits));
+        var notifications = new List<OfficeFilePublication>();
+        winnerService.FilePublished += notifications.Add;
+        service.FilePublished += _ => Assert.Fail("Only the committed root should generate a refresh hint.");
 
         var replay = await SaveAsync(service, head, request);
 
         var committed = (await provider.Documents.ReadPartitionAsync(head.ResourceId, new(0)))!.Partition;
         var accepted = Assert.Single(replay.AcceptedSaves);
         Assert.True(accepted.IsReplay);
+        Assert.Equal(accepted.ContentVersion, Assert.Single(notifications).ContentVersion);
         Assert.Equal(committed.StorageIndex, accepted.Package.Root.StorageIndex);
         Assert.Equal(committed.Knowledge, accepted.FileKnowledge);
         Assert.Equal(loseAcknowledgement ? 1 : 0, repository.PartitionReads);

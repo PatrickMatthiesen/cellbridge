@@ -381,7 +381,10 @@ public sealed class FssHttpLockCoordinator
                     var result = ApplySchemaLock(CopyRequest(request, "SchemaLockRequestType", "GetLock"), response, instant);
                     if (result is not (LockOperationResult.Granted or LockOperationResult.Refreshed))
                         return result;
-                    JoinCoauthor(clientText, timeout);
+                    // A browser commit holds the shared lock for one save. Its
+                    // refresh marker belongs to the committed file revision.
+                    // Preserve any pending transition between Office clients.
+                    JoinCoauthor(clientText, timeout, requireTransition: !request.IsBrowserCoauthor);
                     response.SubResponseDataAttributes["LockType"] = "SchemaLock";
                     SetCoauthStatus(response, includeTransition: true);
                     return result;
@@ -663,11 +666,11 @@ public sealed class FssHttpLockCoordinator
         return true;
     }
 
-    private void JoinCoauthor(string client, int timeout)
+    private void JoinCoauthor(string client, int timeout, bool requireTransition = true)
     {
         RemoveDeletedCoauthorParticipant(client, _schemaLockId, _actor!.Subject);
         int previous = _coauthors.Count;
-        if (_coauthors.Add(client) && previous == 1) _transitionPending = true;
+        if (_coauthors.Add(client) && previous == 1 && requireTransition) _transitionPending = true;
         if (Guid.TryParse(client, out var id))
             _document.JoinEditingSession(id, timeout, asEditor: true, userName: _actor!.Login, owner: _actor);
     }

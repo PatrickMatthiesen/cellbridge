@@ -6,6 +6,14 @@ namespace CellBridge.AspNetCore;
 
 internal sealed record OfficeCollaborationAdmission(CellBridgeActor Actor, CollaborationControl Control);
 
+// Only scalar, committed file metadata crosses into the transient RTC queue.
+internal readonly record struct OfficeFilePublication(Guid ResourceId, long LifecycleGeneration,
+    uint ContentVersion, ulong RevisionNumber, Guid Id)
+{
+    internal bool IsValid => ResourceId != Guid.Empty && LifecycleGeneration > 0 &&
+        ContentVersion > 0 && RevisionNumber > 0 && Id != Guid.Empty;
+}
+
 internal sealed record OfficeCollaborationScope(Guid Resource, long Generation, uint ContentVersion,
     DocumentAuthorizationBinding? Policy, string Path, DateTimeOffset Expires, CollaborationChange Change,
     Func<ulong, ValueTask<bool>> PrepareResponseAsync)
@@ -15,10 +23,28 @@ internal sealed record OfficeCollaborationScope(Guid Resource, long Generation, 
         head.Security.AuthorizationPolicy == Policy && now < Expires;
 }
 
+internal interface IExcelCollaborationPublisher
+{
+    ValueTask<ExcelCollaborationEdit?> PrepareAsync(DocumentControlRead control, Guid writer,
+        ValidatedZipIndex previous, ValidatedZipIndex candidate, Func<ChunkMapStream> openWorkbook,
+        CancellationToken cancellationToken);
+}
+
+// A verified full OCS read can confirm the active editor even when the file
+// lacks Excel's merge base. In that case the publication replaces the room.
+internal sealed record ExcelCollaborationEdit(Guid ActiveExcelWriter, CollaborationChange? Change = null,
+    IDisposable? Parts = null) : IDisposable
+{
+    public void Dispose() => Parts?.Dispose();
+}
+
 public sealed partial class CellBridgeDocumentService
 {
+    internal event Action<OfficeFilePublication>? FilePublished;
+    internal IExcelCollaborationPublisher? ExcelCollaboration { get; set; }
+
     // The repository compares the room cursor under the same guard as the document head.
-    private ValueTask<PublicationResult> PublishWithCollaborationFenceAsync(DocumentHead head, CellBridgeActor actor,
+    private async ValueTask<PublicationResult> PublishWithCollaborationFenceAsync(DocumentHead head, CellBridgeActor actor,
         DocumentStagingContent staging, PreparedDocumentPublication publication, CancellationToken cancellationToken)
     {
         if (actor.CollaborationScope is { } scope)
@@ -26,19 +52,44 @@ public sealed partial class CellBridgeDocumentService
             // Staging may outlive the ticket. Check the original room version here,
             // before publication, so receipt recovery can still read the new version.
             if (!scope.Permits(head, _authorizationTime.GetUtcNow()))
-                return ValueTask.FromResult(new PublicationResult(PublicationStatus.ProtocolError, head)
+                return new(PublicationStatus.ProtocolError, head)
                 {
                     ErrorCode = "AccessDenied",
-                });
+                };
             if (head.ContentVersion != scope.ContentVersion)
-                return ValueTask.FromResult(new PublicationResult(PublicationStatus.ProtocolError, head)
+                return new(PublicationStatus.ProtocolError, head)
                 {
                     ErrorCode = "CoherencyFailure",
                     ErrorMessage = "The selected collaboration version changed.",
-                });
+                };
             publication = publication with { Collaboration = scope.Change };
         }
-        return staging.PublishAsync(publication, cancellationToken);
+        var result = await staging.PublishAsync(publication, cancellationToken).ConfigureAwait(false);
+        NotifyFilePublished(publication, result);
+        return result;
+    }
+
+    internal void NotifyFilePublished(PreparedDocumentPublication publication, PublicationResult result)
+    {
+        // Wait for the repository to release its transaction and guard before queuing the hint.
+        if (result.Status != PublicationStatus.Accepted) return;
+        var current = result.Current;
+        NotifyFilePublished(publication, current.Package, current.ContentVersion, current.LatestRevisionNumber);
+    }
+
+    private void NotifyFilePublished(PreparedDocumentPublication publication, DocumentPackage committed,
+        uint contentVersion, ulong revisionNumber)
+    {
+        // Metadata revisions keep the file version. Unchanged uploads only record a receipt.
+        // On a lost acknowledgement, a concurrent copy of the same operation can own the
+        // receipt. Only the attempt that prepared the committed file root should notify.
+        if (FilePublished is not { } enqueue || publication.Revision is not { } prepared ||
+            prepared.ContentVersion <= publication.Fence.PreparedContentVersion ||
+            committed.ResourceId != publication.ResourceId || committed.LifecycleGeneration != publication.Fence.LifecycleGeneration ||
+            prepared.Package.Root != committed.Root)
+            return;
+
+        enqueue(new(committed.ResourceId, committed.LifecycleGeneration, contentVersion, revisionNumber, Guid.NewGuid()));
     }
 
     internal bool SupportsOfficeCollaboration(DocumentHead head) =>

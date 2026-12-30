@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
@@ -30,12 +31,46 @@ internal sealed record OfficeRealTimeBackplaneSnapshotResult(OfficeRealTimeBackp
     OfficeRealTimeBackplaneSnapshot? Snapshot);
 
 internal sealed record OfficeRealTimeBackplaneEvent(long Sequence, string EventId,
-    string Epoch, DateTimeOffset CreatedUtc, long RedisTimeMilliseconds, string Kind, string ClientKey, OfficeRealTimeBackplaneMember Sender,
+    string Epoch, DateTimeOffset CreatedUtc, long RedisTimeMilliseconds, string Kind, string ClientKey,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] OfficeRealTimeBackplaneMember? Sender,
     string Method, string PayloadJson)
 {
+    private const string PublicationKind = "publication";
+    private const string ExcelCoauthorJoinedKind = "excelCoauthorJoined";
+
+    internal bool IsServerNotification => Kind is PublicationKind or ExcelCoauthorJoinedKind;
+
+    internal static OfficeRealTimeBackplaneEvent CreateServerNotification(OfficeRealTimeServerNotification notification)
+    {
+        string kind = notification.Kind switch
+        {
+            OfficeRealTimeServerNotificationKind.FilePublication => PublicationKind,
+            OfficeRealTimeServerNotificationKind.ExcelCoauthorJoined => ExcelCoauthorJoinedKind,
+            _ => throw new InvalidOperationException("Unknown Office RTC server notification."),
+        };
+        // Keep the typed payload opaque to Lua cjson, which rounds 64-bit numbers.
+        return new(0, notification.Id.ToString("N"), "", DateTimeOffset.UtcNow, 0, kind, "", null,
+            OfficeRealTimeServerNotification.Method, notification.SerializePayload());
+    }
+
+    internal bool TryReadServerNotification(OfficeRealTimeRoomKey room, out OfficeRealTimeServerNotification notification)
+    {
+        notification = default;
+        if (Sender is not null || ClientKey != "" || Method != OfficeRealTimeServerNotification.Method ||
+            PayloadJson is null) return false;
+        OfficeRealTimeServerNotificationKind kind = Kind switch
+        {
+            PublicationKind => OfficeRealTimeServerNotificationKind.FilePublication,
+            ExcelCoauthorJoinedKind => OfficeRealTimeServerNotificationKind.ExcelCoauthorJoined,
+            _ => default,
+        };
+        return OfficeRealTimeServerNotification.TryRead(kind, PayloadJson, out notification) &&
+            notification.Room == room && notification.Id.ToString("N") == EventId;
+    }
+
     // Out-of-band size of the exact stored UTF-8 JSON, including identity metadata.
     // It must never be taken from a serialized event field or recomputed with a different encoder.
-    [System.Text.Json.Serialization.JsonIgnore]
+    [JsonIgnore]
     public int EncodedBytes { get; init; }
 }
 
@@ -80,6 +115,9 @@ internal interface IOfficeRealTimeBackplane : IAsyncDisposable
 
     Task<OfficeRealTimeBackplaneMutationResult> MutateAsync(OfficeRealTimeBackplaneMember member,
         string epoch, string eventId, string kind, string clientKey, string method, string payloadJson,
+        CancellationToken cancellationToken);
+
+    Task<OfficeRealTimeBackplaneMutationResult> PublishServerNotificationAsync(OfficeRealTimeServerNotification notification,
         CancellationToken cancellationToken);
 
     Task<OfficeRealTimeBackplaneHeartbeatResult> HeartbeatAsync(

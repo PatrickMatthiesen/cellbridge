@@ -194,10 +194,15 @@ Confirm the CLI sent `PutChanges` and record any channel 3 notifications
 and their `FullSaveId` or `SavRev` fields. Record if no matching notification
 appeared. [Capture workflow](capture-kit.md)
 
-CLI and MCP saves publish a replacement workbook and send an RTC
-persisted-content hint when connected. They omit Excel's prior runtime revision
-pointer because neither writer produces Excel's separate revision stream.
-Open desktop Excel can show **Refresh Recommended** after a peer save. Reopen
+CLI and MCP saves publish the edited workbook. The server sends an
+[RTC hint](interoperability.md#file-publication-notifications) to connected
+Office clients even when the writer has no RTC connection. For an open Excel
+session with a matching native revision pointer, the host can also publish
+[cell edits through OCS](office-protocol-profiles.md#excel-cell-edits-from-other-writers).
+To check consecutive saves, start with a workbook edited and saved by desktop
+Excel. Keep the same Excel window open and change the cell twice.
+
+If Excel shows **Refresh Recommended**, reopen
 to load the committed workbook before making more edits. If Excel already has
 unsaved edits, keep its unmerged copy before closing the merge conflict pane.
 
@@ -222,11 +227,10 @@ The package writer emits only the saved workbook root. MS-FSSHTTPD defines
 the primary content root and leaves other streams to the client.
 [MS-FSSHTTPD Cell Properties](https://learn.microsoft.com/en-us/openspecs/sharepoint_protocols/ms-fsshttpd/62ba389e-e8f4-4a03-b00b-42d75bec605c)
 
-The captures lack the rules for generating and advancing the second root
-across writers and saves. The channel 3 `FullSaveId` events did not establish
-a mapping to the revision UID. MS-XLSX requires other writers to omit Excel's
-runtime pointer. CellBridge keeps the refresh behavior above until it can
-verify a native live merge across consecutive peer saves.
+The captures do not establish how to advance the second file root or map
+a channel 3 `FullSaveId` to a revision UID. The server supplies a separate
+OCS dictionary for supported edits. The package writer still omits Excel's
+runtime pointer as required by MS-XLSX.
 [MS-XLSX revision pointer definition](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/5082e3cf-b020-4599-b656-3b4207f0470d)
 
 ## Run protocol simulations and watch a session

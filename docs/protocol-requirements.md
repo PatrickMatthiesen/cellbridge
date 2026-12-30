@@ -199,9 +199,14 @@ readers as coauthors. `AmIAlone` returns false while a transition remains pendin
 this is a compatibility interpretation of notification behavior, not a literal
 extra rule in the [AmIAlone operation][Oalone]. The separate MS-SHDACCWS
 `IsOnlyClient` returns false while the persisted native transition is pending.
-Publishing a browser save records a refresh hint on the sole active native
-coauthor lease if no native transition is pending. The hint is visible before
-the browser sends its real-time notification and releases its schema lease.
+An Excel writer's verified full OCS read can also confirm the transition
+when the other writer commits a supported cell edit and both leases still
+match. See [Excel cell edits](office-protocol-profiles.md#excel-cell-edits-from-other-writers).
+The browser's temporary Excel coauthor does not start a native transition.
+When a browser save has no OCS edit, the commit records a refresh hint on
+the sole active native coauthor lease if no native transition is pending.
+The hint is visible before the server queues the file notification and the
+browser releases its schema lease.
 While that lease is the sole active coauthor, `IsOnlyClient` returns false for
 its owner. A matching `GetCoauthoringStatus` clears the hint for that client and
 schema ID. A status request whose batch saw an older file revision leaves the

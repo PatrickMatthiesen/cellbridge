@@ -86,10 +86,10 @@ public sealed class McpRealTimeTests
         AssertWriteStatus(write, "Success");
         JsonElement update;
         do { update = await ReadNotificationAsync(notifications, "updateNotification"); }
-        while (update[0].GetInt32() != 14);
+        while (update[0].GetInt32() != 4);
         using var payload = JsonDocument.Parse(update[1].GetString()!);
-        Assert.Equal("PersistedContentUpdate",
-            Assert.Single(payload.RootElement.GetProperty("etts").EnumerateArray()).GetString());
+        Assert.Equal((document.ContentVersion + 1).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            payload.RootElement.GetProperty("ChangeToken").GetString());
         Assert.NotEqual(initialRevision, await workbook.SyncAsync(deadline.Token));
         Assert.Equal("42", Assert.Single(workbook.ReadRange(1, "A1")).Value.RawValue);
         await SuccessAsync(mcp, "close_workbook", new { workbookHandle = handle });

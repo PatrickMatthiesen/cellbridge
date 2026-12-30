@@ -55,7 +55,7 @@ Hosts provide their own customer lifecycle and user interface.
 | Revision history | Native Word, Excel and PowerPoint version listing, historical open and restore tested on Microsoft 365 16.0.20527. Authorized SOAP and reusable APIs use the same history. Hosts can opt in to [retaining recent revisions](docs/revision-history.md#retention-and-upgrades). |
 | Incremental transfers | Reuse stored file parts and send parts the client does not already have. |
 | Coauthoring | Two Windows desktops exchanged saved Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See [client coverage](docs/interoperability.md#client-coverage). |
-| Office RTC | The relay is enabled by default for stored grants and immutable versioned policies. It carries presence, typing and notifications. Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. |
+| Office RTC | Enabled by default for stored grants and immutable versioned policies. It carries presence, typing and client notifications. The server also [signals committed file changes](docs/interoperability.md#file-publication-notifications). Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. |
 | Office collaboration | OCS is on by default for eligible `.xlsx` and `.pptx` files. Word uses MS-FSSHTTP and RTC by default. Set `EnableWordCollaboration = true` to offer `ocsb2` for single-section `.docx` files with supported text and direct formatting. PostgreSQL and SQL Server store pending edits separately from published files. See [configuration and recovery](docs/package-integration.md#office-collaboration) and [desktop evidence](docs/interoperability.md#office-collaboration). |
 | Programmatic Office editing | The .NET client, CellBridge CLI and opt-in MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md), [MCP Office tools](docs/mcp-workbooks.md) and [migration plan](docs/document-client-migration.md). The .NET client also supports [macro-enabled Office files](docs/macro-enabled-office.md). |
 
@@ -161,10 +161,14 @@ Press Tab from the top of the page to reach the **Skip to document**,
 to reach the ribbon. Escape closes an open ribbon menu and returns focus to
 its button. With menus closed, Escape can return focus to the editor.
 
-A browser save takes a shared lock for the duration of the write. When
-Office real-time notifications are available, the browser editor tells
-connected desktop clients that a new revision is available. If an open
-desktop file still shows the old content, use **Save** to sync changes.
+A browser save takes a shared lock for the duration of the write. When RTC
+is enabled, the server asks connected Office clients to refresh after commit.
+With OCS enabled, an open Excel workbook can also [merge consecutive cell
+edits](docs/interoperability.md#excel-cell-edits-from-other-writers) if it has
+an Excel revision pointer. A workbook first saved by another editor can lack
+that pointer. If Excel shows **Refresh Recommended**, preserve any unsaved
+edits before reopening the workbook. Read-only windows may need to reopen
+to see a change.
 
 A visible editor checks for saved changes over its live connection and refreshes
 automatically when idle. During quiet periods the host checks about every four

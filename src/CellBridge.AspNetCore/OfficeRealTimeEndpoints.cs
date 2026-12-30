@@ -30,6 +30,7 @@ internal static class OfficeRealTimeEndpoints
             services.AddSingleton<OfficeRealTimeSessionStore>();
             services.AddSingleton<IOfficeRealTimeSessionStore>(provider => provider.GetRequiredService<OfficeRealTimeSessionStore>());
         }
+        services.AddHostedService<OfficePublicationDispatcher>();
         services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, OfficeRealTimeAuthenticationHandler>(
             OfficeRealTimeRequest.AuthenticationScheme, _ => { });
         services.AddSingleton<OfficeClassicSignalR>();

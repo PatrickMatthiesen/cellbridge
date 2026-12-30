@@ -8,7 +8,12 @@ using CellBridge.Storage.Abstractions;
 namespace CellBridge.AspNetCore;
 
 public sealed record IndexedPreparedSave(FsshttpbResponse Response, PreparedDocumentPublication? Publication = null,
-    string? ErrorCode = null);
+    string? ErrorCode = null)
+{
+    // The executing request owns the staged elements until publication. Open only
+    // the changed ZIP entries needed to describe this edit to active Excel peers.
+    internal Func<ChunkMapStream>? OpenWorkbook { get; init; }
+}
 
 /// <summary>Trusted host write identity, supplied by whole-file and restore entry points.</summary>
 public sealed record DocumentWriteContext(SaveOperationIdentity Operation, string Digest, string? HostLockToken = null)
@@ -344,6 +349,7 @@ public static class IndexedPartitionSavePreparer
             var effectiveBindings = bindings.ToImmutable();
             DocumentPackage? packageDescriptor = null;
             ValidatedZipIndex? zipIndex = null;
+            Func<ChunkMapStream>? openWorkbook = null;
             if (before.Kind == 0)
             {
                 using var materializationTiming = CellBridgeMetrics.Measure(CellBridgePhase.PackageMaterialization);
@@ -441,6 +447,9 @@ public static class IndexedPartitionSavePreparer
                         zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
                             chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex,
                             cancellationToken, collectCollaborationIds, head.Package);
+                        if (collectCollaborationIds && preparation.CurrentZipIndex is not null &&
+                            head.Path.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase))
+                            openWorkbook = () => new ChunkMapStream(chunkMap, content, limits.MaxObjectBytes, inMemoryElements);
                         await using var preserved = await PreservedMacroFile.PrepareAsync(preparation, chunkStream,
                             zipIndex.MacroPackage, head.Package.PackageDigest != packageDigest, source, content, limits, cancellationToken,
                             candidateIndex: zipIndex);
@@ -700,7 +709,7 @@ public static class IndexedPartitionSavePreparer
                 CounterChange = new() { GraphElements = newlyStored.Length, GraphBytes = newlyStored.Sum(element => element.Payload.Length) },
                 DeliveryOperationId = before.Kind == 0 ? Guid.NewGuid() : null,
                 ZipIndex = zipIndex,
-            });
+            }) { OpenWorkbook = openWorkbook };
         }
         catch (MissingReferencedElementException error)
         { return Reject(operation.RequestId, CellErrorCode.ReferencedDataElementNotFound, error.Message); }

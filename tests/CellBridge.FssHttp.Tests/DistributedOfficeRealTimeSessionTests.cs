@@ -357,14 +357,14 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         return new(ticket, context, member);
     }
 
-    private static async Task PollRoom(DistributedOfficeRealTimeSessionStore store, Guid resource)
+    private static async Task PollRoom(DistributedOfficeRealTimeSessionStore store, Guid resource, bool succeeds = true)
     {
         var roomsField = typeof(DistributedOfficeRealTimeSessionStore).GetField("_rooms", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var rooms = (System.Collections.IDictionary)roomsField.GetValue(store)!;
         object localRoom = rooms[new OfficeRealTimeRoomKey(resource, 1)]!;
         var method = typeof(DistributedOfficeRealTimeSessionStore).GetMethod("ProcessEventsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var work = (Task<bool>)method.Invoke(store, [localRoom, CancellationToken.None])!;
-        Assert.True(await work);
+        Assert.Equal(succeeds, await work);
     }
 
     private sealed record Connected(OfficeRealTimeTicket Ticket, FakeHubCallerContext Context,
@@ -472,6 +472,25 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
             return Task.FromResult(new OfficeRealTimeBackplaneMutationResult(OfficeRealTimeBackplaneStatus.Ok,
                 Epoch, sequence, now.ToUnixTimeMilliseconds()));
         }
+
+        public Task<OfficeRealTimeBackplaneMutationResult> PublishServerNotificationAsync(OfficeRealTimeServerNotification notification,
+            CancellationToken cancellationToken)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (!notification.IsValid)
+                return Task.FromResult(new OfficeRealTimeBackplaneMutationResult(OfficeRealTimeBackplaneStatus.Denied, null, 0, now));
+            if (!_members.Values.Any(member => member.Room == notification.Room))
+                return Task.FromResult(new OfficeRealTimeBackplaneMutationResult(OfficeRealTimeBackplaneStatus.Missing, null, 0, now));
+            AppendServerNotification(OfficeRealTimeBackplaneEvent.CreateServerNotification(notification));
+            return Task.FromResult(new OfficeRealTimeBackplaneMutationResult(OfficeRealTimeBackplaneStatus.Ok, Epoch, _sequence, now));
+        }
+
+        internal void AppendServerNotification(OfficeRealTimeBackplaneEvent item) => _events.Add(item with
+        {
+            Sequence = ++_sequence,
+            Epoch = Epoch,
+            RedisTimeMilliseconds = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        });
 
         public Task<OfficeRealTimeBackplaneHeartbeatResult> HeartbeatAsync(
             IReadOnlyList<OfficeRealTimeBackplaneMember> members, CancellationToken cancellationToken) =>

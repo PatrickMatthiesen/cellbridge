@@ -36,6 +36,7 @@ internal sealed class OfficeRealTimeConnection(string connectionId, Cancellation
 
 internal interface IOfficeRealTimeSessionStore
 {
+    Task PublishServerNotificationAsync(OfficeRealTimeServerNotification notification, CancellationToken cancellationToken);
     Task<bool> ConnectAsync(OfficeRealTimeTicket ticket, OfficeRealTimeConnection connection, CancellationToken cancellationToken);
     Task<bool> RenewTicketAsync(OfficeRealTimeTicket currentTicket, OfficeRealTimeTicket renewedTicket,
         string connectionId, CancellationToken cancellationToken);

@@ -324,6 +324,27 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
             [channel, payload], (_, _) => Task.FromResult(true), cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task PublishServerNotificationAsync(OfficeRealTimeServerNotification notification,
+        CancellationToken cancellationToken)
+    {
+        if (!notification.IsValid) return;
+        Room? room;
+        lock (_sync)
+        {
+            if (!_rooms.TryGetValue(new(notification.Room.ResourceId, notification.Room.LifecycleGeneration), out room) ||
+                room.Connections.Count == 0) return;
+            room.Leases++;
+        }
+        if (!await EnterRoomAsync(room, cancellationToken).ConfigureAwait(false)) return;
+        try
+        {
+            await DeliverAsync(room, OfficeRealTimeServerNotification.Method, notification.Arguments(), null,
+                cancellationToken, requireOwnedRecipient: true)
+                .ConfigureAwait(false);
+        }
+        finally { ExitRoom(room); }
+    }
+
     public async Task DisconnectAsync(string connectionId, CancellationToken cancellationToken)
     {
         using var operationDeadline = CreateDeadline(cancellationToken);
@@ -441,7 +462,7 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
 
     private async Task<bool> DeliverAsync(Room room, string method, object?[] args, string? excludedConnectionId,
         CancellationToken cancellationToken, DocumentAccess senderAccess = DocumentAccess.Read,
-        Queue<string>? pendingDepartures = null)
+        Queue<string>? pendingDepartures = null, bool requireOwnedRecipient = false)
     {
         Connection? sender = null;
         lock (_sync)
@@ -481,7 +502,7 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
                     var checks = new OfficeRealTimeTicketCheck[count + offset];
                     if (sender is not null) checks[0] = new(sender.Ticket, senderAccess, true);
                     for (int i = 0; i < count; i++)
-                        checks[offset + i] = new(recipients[start + i].Ticket, DocumentAccess.Read, false);
+                        checks[offset + i] = new(recipients[start + i].Ticket, DocumentAccess.Read, requireOwnedRecipient);
                     var allowed = await authorizer.AuthorizeTogetherAsync(checks, cancellationToken).ConfigureAwait(false);
                     if (allowed.Length != checks.Length) throw new OfficeRealTimeBusyException();
                     if (sender is not null && (!allowed[0] || IsExpired(sender.Ticket)))
@@ -495,7 +516,7 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
                     for (int i = 0; i < count; i++)
                     {
                         var recipient = recipients[start + i];
-                        if (!allowed[offset + i] || IsExpired(recipient.Ticket))
+                        if (!allowed[offset + i] || IsExpired(recipient.Ticket) || recipient.Context.ConnectionAborted.IsCancellationRequested)
                         {
                             RemoveDenied(recipient, ref departures);
                             continue;
@@ -525,6 +546,7 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
             }
             if (pendingDepartures is not { Count: > 0 }) return delivered;
             sender = null;
+            requireOwnedRecipient = false;
             method = "presenceUpdated";
         }
     }

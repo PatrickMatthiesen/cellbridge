@@ -414,6 +414,10 @@ participation lease expires.
 
 When Office RTC is enabled and supported by the configured authorization
 mode, MCP clients can participate through the in-process RTC connector.
+The server signals a committed file change to connected Office readers
+even if the MCP writer has no RTC connection. With OCS enabled an open
+desktop workbook can also [merge supported cell changes](office-protocol-profiles.md#excel-cell-edits-from-other-writers).
+Excel may still ask to reopen a workbook without a native revision pointer.
 In a multi-host deployment, Redis coordinates RTC events across instances.
 MCP affinity still applies to document tools even when Redis distributes RTC.
 See [multi-host RTC](multi-host-rtc.md).

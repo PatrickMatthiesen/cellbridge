@@ -105,6 +105,7 @@ public sealed class SharedDocumentLocks(CellBridgeDocumentService service)
         if (!service.Access(actor, current.Head).HasFlag(DocumentAccess.Write)) return false;
         var result = await service.Provider.Documents.PublishAsync(publication with
             { Admission = service.Admission(actor, current.Head) }, cancellationToken);
+        service.NotifyFilePublished(publication, result);
         return result.Status is PublicationStatus.Accepted or PublicationStatus.Replay;
     }
 }

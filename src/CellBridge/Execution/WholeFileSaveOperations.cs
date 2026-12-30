@@ -225,8 +225,10 @@ public sealed partial class CellBridgeDocumentService
         try { result = await PublishWithCollaborationFenceAsync(before.Head, actor, stagingContent, publication, cancellationToken); }
         catch (Exception error) when (error is StorageUnavailableException || error is OperationCanceledException && cancellationToken.IsCancellationRequested)
         {
-            if (await ReplayAsync(CancellationToken.None) is { } accepted) return accepted;
-            throw;
+            if (await ReplayAsync(CancellationToken.None) is not { } accepted) throw;
+            NotifyFilePublished(publication, accepted.Revision.Package, accepted.Revision.ContentVersion,
+                accepted.Revision.RevisionNumber);
+            return accepted;
         }
         if (result.Status == PublicationStatus.Replay)
             return await ReplayAsync(cancellationToken) ?? throw new StorageCorruptionException("An accepted whole-file receipt is missing.");

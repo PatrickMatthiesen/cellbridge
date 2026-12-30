@@ -63,9 +63,12 @@ internal sealed partial class OcsRoom
         return new(OcsHostVersion.Encode(serial), saved, [saved]);
     }
 
+    private bool IsOverlay(long? from) =>
+        from == Sequence || from.HasValue && history.Count > 0 && from >= history.First().Key - 1;
+
     internal List<OcsItem> Select(long? from, out bool overlay)
     {
-        overlay = from == Sequence || from.HasValue && history.Count > 0 && from >= history.First().Key - 1;
+        overlay = IsOverlay(from);
         if (!overlay)
         {
             var full = new List<OcsItem>(Main.Count + Alternate.Count);
@@ -199,6 +202,9 @@ internal sealed partial class OcsRoom
                 indexSavedRevision = revisions?.Saved;
             if (publishedVersion.HasValue || Presentation is not null)
             {
+                // A native checkpoint supersedes the earlier open-workbook
+                // baseline. A later projection must observe its own save pointer.
+                excelBase = null;
                 ContentVersion = publishedVersion ?? ContentVersion;
                 MarkPublishedSequence(wasPending, pointer, update.Changes);
 
@@ -227,15 +233,7 @@ internal sealed partial class OcsRoom
             var workbook = publishedVersion.HasValue && Format == OcsFormats.Excel
                 ? changedKeys.Where(IsWorkbookPart).Select(key => Main.GetValueOrDefault(key)).ToArray()
                 : null;
-            var next = new Delta(Sequence, changedKeys, lastRevision, workbook);
-            history.Add(Sequence, next);
-            Record($"h:{Sequence}", next);
-            while (history.Count > MaxHistory || history.Values.Sum(d => d.ChangedKeys.Length) > MaxHistoryKeys)
-            {
-                var oldest = history.First().Key;
-                history.Remove(oldest);
-                Remove($"h:{oldest}");
-            }
+            RecordDelta(changedKeys, workbook);
             RecordSession();
         }
 
@@ -286,5 +284,21 @@ internal sealed partial class OcsRoom
             if (i != values.Length) return false;
         }
         return version == ContentVersion;
+    }
+
+    private void RecordDelta(string[] changedKeys, OcsValue?[]? workbook = null)
+    {
+        var next = new Delta(Sequence, changedKeys, lastRevision, workbook);
+        history.Add(Sequence, next);
+        Record($"h:{Sequence}", next);
+        // Keep the names for every projected stream while Excel can merge it.
+        // A full dictionary would replace the open workbook's native pointer.
+        int limit = excelBase.HasValue ? OcsExcelRevisionParts.MaxStreams : MaxHistory;
+        while (history.Count > limit || history.Values.Sum(d => d.ChangedKeys.Length) > MaxHistoryKeys)
+        {
+            var oldest = history.First().Key;
+            history.Remove(oldest);
+            Remove($"h:{oldest}");
+        }
     }
 }

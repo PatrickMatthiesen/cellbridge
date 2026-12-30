@@ -133,6 +133,19 @@ internal sealed class WordPackage : IDisposable
             out var value) && value is > 0 and < 0x80000000 ? id.ToUpperInvariant() : null;
     }
 
+    internal static void MarkTextChanged(XElement paragraph)
+    {
+        // MS-DOCX 2.6.2.4. Word can skip a same-length edit when the paragraph
+        // and text identifiers still match its local copy.
+        if (StableId(paragraph) is null) return;
+        var name = ParagraphId.Namespace + "textId";
+        var previous = (string?)paragraph.Attribute(name);
+        string version;
+        do { version = Random.Shared.Next(1, int.MaxValue).ToString("X8", CultureInfo.InvariantCulture); }
+        while (version == "77777777" || string.Equals(version, previous, StringComparison.OrdinalIgnoreCase));
+        paragraph.SetAttributeValue(name, version);
+    }
+
     internal IEnumerable<XElement> TextElements(string text)
     {
         var offset = 0;

@@ -93,6 +93,8 @@ public static class CellBridgeEndpoints
             {
                 var service = ActivatorUtilities.CreateInstance<CellBridgeDocumentService>(sp);
                 service.OfficeCollaborationOptions = options;
+                if (options.EnableOfficeRealTime)
+                    service.ExcelCollaboration = ActivatorUtilities.CreateInstance<OcsExcelPublisher>(sp);
                 return service;
             });
         }

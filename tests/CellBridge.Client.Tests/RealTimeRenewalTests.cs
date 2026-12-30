@@ -22,7 +22,7 @@ namespace CellBridge.Client.Tests;
 public sealed class RealTimeRenewalTests
 {
     [Fact]
-    public async Task NotificationFailurePreservesTheConfirmedOfficeSave()
+    public async Task ConfirmedOfficeSaveDoesNotSendADuplicateClientNotification()
     {
         var origin = new Uri("http://localhost");
         var document = new Uri(origin, "/rtc-save-notification.pptx");
@@ -32,7 +32,7 @@ public sealed class RealTimeRenewalTests
             .CreateAsync(document.AbsolutePath, OfficeDocumentTemplates.CreatePowerPointPresentation(), actor);
         var processor = app.Services.GetRequiredService<CellBridgeRequestProcessor>();
         var authority = origin.GetLeftPart(UriPartial.Authority);
-        var channel = new DisconnectableChannel(new InvalidOperationException("The connector cannot send updates."));
+        var channel = new DisconnectableChannel();
         var transport = new InProcessCellBridgeTransport(processor, authority, actor, connector: new TestConnector(channel));
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -44,7 +44,7 @@ public sealed class RealTimeRenewalTests
 
         var saved = await session.ApplyAsync(new PowerPointAddSlide(template), original, timeout.Token);
 
-        Assert.Equal(1, channel.NotificationAttempts);
+        Assert.Equal(0, channel.NotificationAttempts);
         Assert.Equal(OfficeWriteStatus.Success, saved.Status);
         Assert.NotEqual(original, saved.Revision);
         Assert.Equal(saved.Revision, session.Revision);
@@ -450,7 +450,7 @@ public sealed class RealTimeRenewalTests
             CancellationToken cancellationToken = default) => Task.FromResult<ICellBridgeRealTimeChannel?>(channel);
     }
 
-    private sealed class DisconnectableChannel(Exception? notificationError = null) : ICellBridgeRealTimeChannel
+    private sealed class DisconnectableChannel : ICellBridgeRealTimeChannel
     {
         private readonly Channel<string> _notifications = Channel.CreateUnbounded<string>();
         public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -467,7 +467,7 @@ public sealed class RealTimeRenewalTests
         public Task SendUpdateNotificationAsync(int channel, string payload, CancellationToken cancellationToken = default)
         {
             NotificationAttempts++;
-            throw notificationError ?? new IOException("The test connection is closed.");
+            throw new IOException("The test connection is closed.");
         }
 
         public ValueTask DisposeAsync()

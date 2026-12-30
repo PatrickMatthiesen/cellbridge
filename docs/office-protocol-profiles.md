@@ -18,7 +18,7 @@ SharePoint Online tenant or Office Online Server.
 | SOAP envelope | Carries typed file, lock, identity and history operations. | MS-FSSHTTP runs at `/_vti_bin/cellstorage.svc` for native Office. The captured OneDrive exchanges use SOAP 1.1. CellBridge accepts SOAP 1.1 and 1.2 and preserves the namespace and media type in its response. |
 | FSSHTTP request/response version | Versions the outer request collection. | `RequestVersion` and `ResponseVersion` are distinct from both SOAP's version and the HTTP discovery value. |
 | FSSHTTPB | Synchronizes file graphs, application metadata and editor information. | CellBridge accepts request versions 12, 13 and 14 with minimum 11, using its implemented common subset. The HTTP processor writes the `SharePoint13_11` response profile. |
-| RTC | Transfers transient typing, presence and notifications. | The observed service uses SignalR over a WebSocket. CellBridge's relay is enabled by default and implements a bounded observed subset. Multiple hosts require explicit Redis coordination. RTC does not publish file revisions. |
+| RTC | Transfers transient typing, presence and notifications. | CellBridge uses SignalR over a WebSocket. RTC is enabled by default. After a file commit the server sends a refresh hint. Multiple hosts require Redis coordination. |
 | OCS | Maintains an active collaboration session and checkpoints edits to the host. | Eligible Excel `revStream` and PowerPoint `ppt.wire-ooxml` sessions are enabled by default. Word `ocsb2` requires an explicit opt-in. The document repository stores pending edits. |
 | WOPI | Connects an Office client/service to a host's file, identity and lock operations. | CellBridge supplies execution and shared-authority integration APIs, rather than WOPI HTTP endpoints. |
 
@@ -152,6 +152,8 @@ A bounded parser recognizes path and suffix alternatives in Excel's
 `ExclusionFilter.KeyRegex`. An unfamiliar expression disables that
 optimization. The server never executes client-supplied regular expressions.
 
+#### Excel updates
+
 Excel negotiates `revStream`. The `main/` keys refer to workbook ZIP
 members. The `alt/` keys hold the live revision stream. CellBridge checks
 the uploaded bytes and ZIP attributes without interpreting worksheet
@@ -173,6 +175,55 @@ previous workbook cannot advance the saved revision, even if the index
 or other package parts change. CellBridge does not reconstruct worksheets
 from revision streams.
 
+#### Excel cell edits from other writers
+
+With RTC and OCS enabled, a second writer joining an `.xlsx` file can
+wake the first writer through `updateNotification(1, "")`. Excel can then
+join OCS and request the current workbook. A browser save participates as
+a coauthor only for the write. It leaves an existing Office transition
+alone. Without a live merge the browser still uses the per-lease refresh
+marker. An Office client can acknowledge that marker with a status query
+for the current file revision.
+
+For a file `PutChanges`, the server compares the two validated ZIP indexes.
+It checks the package and workbook relationships, reads the changed
+worksheet XML and checks any changes to the shared string table. An
+unlisted worksheet cannot supply edits even if it copies a listed sheet's
+UID. The limit is 128 literal cell changes in ten changed parts with at
+most 4 MiB of XML including metadata across both versions. Supported values
+are numbers, Booleans, plain inline text and clears. An edit can invalidate
+cached formula results. Changing a formula, formatting, relationships or
+shared string contents falls back to ordinary file publication.
+
+The room needs a writer who fetched the full dictionary under the matching
+editor and schema lease. The server checks the response size before recording
+that read. Repeated reads of the same workbook and ordinary revision polls
+do not record another merge base. For an initial edit or a pending transition,
+the server allows up to three short waits totaling 525 ms for that first read,
+outside the document and room locks. When those two writers are the only
+coauthors, the verified read lets the file commit finish their pending
+transition. A join alone or another user's client ID cannot do this. This
+also applies to a literal edit without a native pointer in an empty revision
+stream. The server then publishes the file without creating a stream.
+
+To merge the edit, the open workbook needs Excel's native revision pointer and the
+changed sheets need stable UIDs. The server appends an `alt/` revision stream
+only when the directory and prior save pointer agree. Each change has a new
+revision number and UID, the worksheet UID and the new literal value. The
+index keeps Excel's last `savedRev`. The server stops appending at 128 streams.
+
+The repository compares the room cursor and commits the file and revision
+stream together. Existing clients receive the added stream and updated
+index, relationships and content types. A full read takes `main/` from the
+committed file. The server never inserts the stream into the downloaded
+workbook. The writer omits the [Excel runtime pointer](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/5082e3cf-b020-4599-b656-3b4207f0470d).
+A client that opened the newer file without the original pointer cannot
+share the earlier merge base. A subsequent unsupported edit closes the
+old room. Pending native edits still block a competing file save.
+See the [desktop results](interoperability.md#excel-cell-edits-from-other-writers).
+
+#### PowerPoint updates
+
 PowerPoint offers `ppt.wire-ooxml.2.0` and `ppt.wire-ooxml.1.0`. It
 uses bare package paths and can append a 16-byte merge hash to the ZIP
 attributes. For accepted updates, PowerPoint expects `AppResponse` to
@@ -191,6 +242,8 @@ CellBridge combines the saved declarations and the upload, removes
 deleted overrides and restores supported part types
 such as `ppt/revisionInfo.xml`. Conflicting or unknown required types
 fail the save. See Microsoft's [PowerPoint revision information](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-pptx/ca43e072-32cf-47db-99e2-f751fa624118).
+
+#### Word updates
 
 By default Word uses MS-FSSHTTP and RTC. The host skips the Word catalog
 and binary conversion. With both `EnableOfficeCollaboration` and
@@ -273,9 +326,21 @@ grants, RTC is enabled by default. So is OCS for Excel and PowerPoint. Use
 `EnableOfficeRealTime = false` to disable RTC or `EnableOfficeCollaboration = false`
 to disable OCS for all formats, including an opted-in Word host.
 
-Excel's RTC channel 4 accepts a receive-latency report. With OCS enabled,
-it also accepts an `OnBehalfOfOcs` save report from a writer. File publication
-uses the document repository. See [multi-host RTC](multi-host-rtc.md).
+The direction of an RTC channel 4 message matters. A client can report
+receive latency with `Id` and `TD`. With OCS enabled a writer can also send
+`Id` and `OnBehalfOfOcs=true`. The hub handles both reports locally.
+
+After the repository commits a new file version, the server can send
+`updateNotification(4, payload)`. The second argument is a JSON string.
+`Id` is a fresh event GUID in braces. `ChangeToken` and `SyncToken` are the
+decimal strings for CellBridge's content version and revision number.
+They can differ after a metadata revision. Neither value grants access.
+Clients cannot send this envelope through `SendUpdateNotification`.
+Office still fetches the changes through its document protocols.
+The Excel coauthor arrival on channel 1 is separate. It carries an empty
+string and can precede a save. Only a file commit generates the channel 4 hint.
+See [desktop observations](interoperability.md#file-publication-notifications)
+and [multi-host RTC](multi-host-rtc.md#file-publications).
 
 ## Native sharing
 

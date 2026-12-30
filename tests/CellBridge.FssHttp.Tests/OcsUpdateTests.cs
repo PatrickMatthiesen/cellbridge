@@ -35,6 +35,7 @@ public sealed partial class OcsEndpointTests
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
         await fixture.SetEditorAccessAsync(DocumentAccess.Read | DocumentAccess.Write);
+        var publications = new OfficeFilePublicationProbe(fixture.Documents);
         using var owner = fixture.Client("writer");
         using var editor = fixture.Client("editor");
         using var ocs = fixture.Client();
@@ -68,11 +69,16 @@ public sealed partial class OcsEndpointTests
         var savedWorkbook = CreateSavedWorkbookPart();
         var checkpointParts = new[] { CreateRevisionIndex(saved: true), CreateWorksheetPart(), savedWorkbook };
         await StageAsync(ocs, ticket, writer, checkpointParts);
+        Assert.Empty(publications.Observed);
         var save = UpdateControl(liveRevision, clientId, clockPrefix, 2, "checkpoint", checkpointParts);
         var saved = await AcceptUpdateAsync(ocs, ticket, writer, save);
         var savedRevision = AssertNextRevision(liveRevision, saved);
         Assert.True(JsonElement.DeepEquals(savedRevision, SavedRevision(saved)));
         AssertNoUpdateContent(saved);
+        var committed = await fixture.Documents.GetDocumentMetadataAsync(fixture.Head.ResourceId, TestActor.Value);
+        Assert.Equal(fixture.Head.ContentVersion + 1, committed.ContentVersion);
+        Assert.Equal(fixture.Head.LatestRevisionNumber + 1, committed.LatestRevisionNumber);
+        publications.AssertSingle(committed);
 
         var (savedOverlay, savedBlobs) = await GetRevisionAsync(ocs, peerTicket, peer, PollControl(liveRevision));
         AssertOverlay(savedRevision, savedOverlay, checkpointParts);
@@ -113,6 +119,7 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(HttpStatusCode.OK, afterDownload.StatusCode);
         Assert.Equal(tag, afterDownload.Headers.ETag);
         Assert.Equal(workbook, await afterDownload.Content.ReadAsByteArrayAsync());
+        publications.AssertSingle(committed);
     }
 
     [Fact]

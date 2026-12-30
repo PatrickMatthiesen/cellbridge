@@ -320,6 +320,7 @@ internal sealed partial class OcsRoom
     {
         internal HostTransition? Transition { get; set; }
         internal Renewal? Retry { get; set; }
+        internal ExcelBaseline? Baseline { get; set; }
         internal Dictionary<string, OcsBlob> Staged { get; } = new(StringComparer.Ordinal);
         internal Dictionary<(Guid Client, Guid Prefix), long> Clocks { get; } = [];
         internal Dictionary<int, Receipt> ReceiptSlots { get; } = [];
@@ -411,6 +412,7 @@ internal sealed partial class OcsRoom
         if (!keepManifest) ReleaseManifest();
         pendingSince = lastWordEdit = null;
         history.Clear();
+        excelBase = null;
         lastRevision = indexSavedRevision = null;
         Sequence = HostSequence = 0;
         Id = "";
