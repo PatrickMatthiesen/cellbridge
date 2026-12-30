@@ -470,9 +470,9 @@ under Native AOT.
 ### Office collaboration
 
 `CellBridgeOptions.EnableOfficeCollaboration` enables the Office Collaboration
-Service (OCS) by default for eligible `.xlsx` and `.pptx` files. Word uses
-MS-FSSHTTP and RTC by default. CellBridge skips Word OCS discovery, including
-the conversion between DOCX and the binary Word streams.
+Service (OCS) by default for eligible `.docx`, `.xlsx` and `.pptx` files.
+Disabling OCS skips the Word catalog and binary conversion. MS-FSSHTTP
+and RTC remain available.
 
 The built-in in-memory, PostgreSQL and SQL Server document repositories implement
 `ICollaborationRepository`. Custom repositories need that interface for OCS
@@ -492,13 +492,9 @@ builder.Services.AddCellBridge(provider, requireDurability: true, configure: opt
 });
 ```
 
-To offer Word `ocsb2`, set `options.EnableWordCollaboration = true`,
-`Protocol:EnableWordCollaboration=true` in WebDemo, or
-`Parameters:EnableWordCollaboration=true` in AppHost. This option defaults
-to `false` and requires `EnableOfficeCollaboration` on every replica.
-Finish pending saves before turning either option off. Disabling a format
-rejects further OCS requests for it, including requests with older tickets.
-It preserves pending edits.
+Finish pending saves before disabling OCS on all replicas. Disabling OCS
+rejects further requests, including those with older tickets, and preserves
+pending edits.
 
 To disable all OCS formats, set `EnableOfficeCollaboration = false` in the options,
 `Protocol:EnableOfficeCollaboration=false` in WebDemo, or

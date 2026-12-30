@@ -94,11 +94,12 @@ internal sealed partial class OcsWordXml
     {
         ct.ThrowIfCancellationRequested();
         var reservedIds = Validate(edited, ct);
-        if (section == edited.Section && IsUnchanged(edited.Paragraphs, ct))
+        var unchangedPrefix = section == edited.Section ? CountUnchangedPrefix(edited.Paragraphs, ct) : 0;
+        if (unchangedPrefix == paragraphs.Length)
             return false;
 
         var matches = MatchParagraphs(edited.Paragraphs, ct);
-        var placements = PlaceParagraphs(edited.Paragraphs, matches, reservedIds, ct);
+        var placements = PlaceParagraphs(edited.Paragraphs, matches, reservedIds, unchangedPrefix, ct);
         // Preflight the UTF-8 byte limit while leaving the caller's forward-only stream untouched.
         if (preflight)
             WriteDocument(edited, placements, Stream.Null, ct);
@@ -106,10 +107,10 @@ internal sealed partial class OcsWordXml
         return true;
     }
 
-    private bool IsUnchanged(OcsWordParagraph[] edited, CancellationToken ct)
+    private int CountUnchangedPrefix(OcsWordParagraph[] edited, CancellationToken ct)
     {
         if (edited.Length != paragraphs.Length)
-            return false;
+            return 0;
         for (var i = 0; i < edited.Length; i++)
         {
             ct.ThrowIfCancellationRequested();
@@ -118,9 +119,9 @@ internal sealed partial class OcsWordXml
             if ((incoming.ParagraphId != 0 && incoming.ParagraphId != sourceIds[i]) ||
                 ResolveTextId(incoming, original) != ResolveTextId(original, null) ||
                 !ParagraphComparer.Instance.Equals(incoming, original))
-                return false;
+                return i;
         }
-        return true;
+        return edited.Length;
     }
 
     private static HashSet<uint> Validate(OcsWordDocument document, CancellationToken ct)
@@ -181,19 +182,26 @@ internal sealed partial class OcsWordXml
     {
         var matches = new int[edited.Length];
         Array.Fill(matches, -1);
-        var used = new bool[paragraphs.Length];
-        var byId = new Dictionary<uint, int>(paragraphs.Length);
-        for (var i = 0; i < sourceIds.Length; i++)
-            byId.Add(sourceIds[i], i);
+        Dictionary<uint, int>? byId = null;
+        var hasUnidentified = false;
         for (var i = 0; i < edited.Length; i++)
         {
             ct.ThrowIfCancellationRequested();
-            if (byId.TryGetValue(edited[i].ParagraphId, out var original))
-            {
+            var id = edited[i].ParagraphId;
+            if (id == 0)
+                hasUnidentified = true;
+            else if (i < sourceIds.Length && id == sourceIds[i])
+                matches[i] = i;
+            else if ((byId ??= IndexSourceIds()).TryGetValue(id, out var original))
                 matches[i] = original;
-                used[original] = true;
-            }
         }
+        if (!hasUnidentified)
+            return matches;
+
+        var used = new bool[paragraphs.Length];
+        foreach (var original in matches)
+            if (original >= 0)
+                used[original] = true;
 
         var comparer = ParagraphComparer.Instance;
         var start = 0;
@@ -243,6 +251,17 @@ internal sealed partial class OcsWordXml
         }
         return matches;
 
+        Dictionary<uint, int> IndexSourceIds()
+        {
+            var index = new Dictionary<uint, int>(sourceIds.Length);
+            for (var i = 0; i < sourceIds.Length; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                index.Add(sourceIds[i], i);
+            }
+            return index;
+        }
+
         bool MatchAt(int original, int index)
         {
             if (matches[index] >= 0)
@@ -256,34 +275,47 @@ internal sealed partial class OcsWordXml
 
         void MatchCandidates(ParagraphComparer keyComparer)
         {
-            var candidates = new Dictionary<OcsWordParagraph, Queue<int>>(keyComparer);
-            for (var i = start; i < oldEnd; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (used[i])
-                    continue;
-                var model = paragraphs[i].Model;
-                if (!candidates.TryGetValue(model, out var positions))
-                    candidates.Add(model, positions = new());
-                positions.Enqueue(i);
-            }
+            if (start == oldEnd)
+                return;
+
+            Dictionary<OcsWordParagraph, Queue<int>>? candidates = null;
+            var pending = 0;
             for (var i = start; i < newEnd; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                if (matches[i] < 0 && edited[i].ParagraphId == 0 && candidates.TryGetValue(edited[i], out var positions) &&
-                    positions.TryDequeue(out var position))
+                if (matches[i] >= 0 || edited[i].ParagraphId != 0)
+                    continue;
+                candidates ??= new(keyComparer);
+                var model = edited[i];
+                if (!candidates.TryGetValue(model, out var positions))
+                    candidates.Add(model, positions = new());
+                positions.Enqueue(i);
+                pending++;
+            }
+            if (candidates is null)
+                return;
+
+            // Pair each key's source and edited paragraphs in their original order.
+            for (var i = start; i < oldEnd && pending != 0; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!used[i] && candidates.TryGetValue(paragraphs[i].Model, out var positions) &&
+                    positions.TryDequeue(out var index))
                 {
-                    matches[i] = position;
-                    used[position] = true;
+                    matches[index] = i;
+                    used[i] = true;
+                    pending--;
                 }
             }
         }
     }
 
     private Placement[] PlaceParagraphs(OcsWordParagraph[] edited, int[] matches, HashSet<uint> reservedIds,
-        CancellationToken ct)
+        int unchangedPrefix, CancellationToken ct)
     {
         var placements = new Placement[edited.Length];
+        var hasMissingId = false;
+        var hasImplicitCopy = false;
         for (var i = 0; i < edited.Length; i++)
         {
             ct.ThrowIfCancellationRequested();
@@ -292,21 +324,29 @@ internal sealed partial class OcsWordXml
             if (edited[i].ParagraphId == 0 && id != 0)
                 reservedIds.Add(id);
             var textId = ResolveTextId(edited[i], original);
-            var copy = original is not null && textId == ResolveTextId(original, null) &&
-                ParagraphComparer.Instance.Equals(original, edited[i]);
-            placements[i] = new(matches[i], id, textId, copy);
+            var copyContent = original is not null && (i < unchangedPrefix && matches[i] == i ||
+                ParagraphComparer.Instance.Equals(original, edited[i]));
+            var copy = copyContent && textId == ResolveTextId(original!, null);
+            hasMissingId |= id == 0;
+            hasImplicitCopy |= copy && original is { ParagraphId: 0 };
+            placements[i] = new(matches[i], id, textId, copy, copyContent);
         }
-        uint nextId = 1;
-        for (var i = 0; i < placements.Length; i++)
+        if (hasMissingId)
         {
-            ct.ThrowIfCancellationRequested();
-            if (placements[i].ParagraphId == 0)
+            uint nextId = 1;
+            for (var i = 0; i < placements.Length; i++)
             {
-                var id = NextId(reservedIds, ref nextId);
-                reservedIds.Add(id);
-                placements[i] = placements[i] with { ParagraphId = id };
+                ct.ThrowIfCancellationRequested();
+                if (placements[i].ParagraphId == 0)
+                {
+                    var id = NextId(reservedIds, ref nextId);
+                    reservedIds.Add(id);
+                    placements[i] = placements[i] with { ParagraphId = id };
+                }
             }
         }
+        if (!hasImplicitCopy)
+            return placements;
 
         // The binary writer recreates absent IDs in ascending order, skipping explicit IDs.
         // Keep an absent ID only when recreating it will still produce the intended identity.
@@ -344,7 +384,8 @@ internal sealed partial class OcsWordXml
     private sealed record Paragraph(OcsWordParagraph Model, int LeadingStart, Range Element, Range Content,
         Prefixes Prefixes, Attribute[] Attributes, Properties Properties, Run[] Runs);
     private readonly record struct Prefixes(string Word, string Identity, string Compatibility);
-    private readonly record struct Placement(int SourceIndex, uint ParagraphId, uint TextId, bool CopyOriginal);
+    private readonly record struct Placement(int SourceIndex, uint ParagraphId, uint TextId, bool CopyOriginal,
+        bool CopyContent);
     private sealed record Run(OcsWordRun Model, Range Element, Range Properties, string Prefix, Attribute[] Attributes);
     private sealed record Attribute(string Prefix, string Name, string Namespace, string Value);
     private readonly record struct Properties(Range Element, Range Style, Range Alignment, Range Mark,

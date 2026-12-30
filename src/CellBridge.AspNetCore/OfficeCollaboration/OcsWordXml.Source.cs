@@ -118,7 +118,7 @@ internal sealed partial class OcsWordXml
             return pages[index / PageSize][index % PageSize];
         }
 
-        internal void Copy(Range range, Action<char[], int, int> write, CancellationToken ct)
+        internal void Copy(Range range, XmlWriter xml, CancellationToken ct)
         {
             char[]? pair = null;
             for (var position = range.Start; position < range.End;)
@@ -130,15 +130,15 @@ internal sealed partial class OcsWordXml
                 if (position + count < range.End && char.IsHighSurrogate(page[inPage + count - 1]))
                 {
                     if (count > 1)
-                        write(page, inPage, count - 1);
+                        xml.WriteRaw(page, inPage, count - 1);
                     pair ??= new char[2];
                     pair[0] = page[inPage + count - 1];
                     pair[1] = At(position + count);
-                    write(pair, 0, pair.Length);
+                    xml.WriteRaw(pair, 0, pair.Length);
                     position++;
                 }
                 else
-                    write(page, inPage, count);
+                    xml.WriteRaw(page, inPage, count);
                 position += count;
             }
         }

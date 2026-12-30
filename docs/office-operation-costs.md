@@ -276,11 +276,12 @@ The reader checks length, ordinal order and the content digest. An
 empty object still needs a matching metadata row.
 
 PowerPoint discovery caches unsupported naming metadata by validated ZIP
-index digest. When `EnableWordCollaboration` is true, discovery parses
+index digest. When `EnableOfficeCollaboration` is true, discovery parses
 the XML and validates the binary layout. The first opener of that version
 uses the saved layout to write the streams once. The cache holds at most
 16 parsed documents covering up to 4 MiB of uncompressed source XML.
-Lookups and insertions discard prepared inputs at least 30 seconds old.
+Word can wait about 30 seconds before joining. The cache keeps prepared
+inputs for up to one minute of reuse before a join requires another read.
 The parsed models and layout indexes add managed memory.
 Discovery releases its scratch pages and rents no room pages.
 

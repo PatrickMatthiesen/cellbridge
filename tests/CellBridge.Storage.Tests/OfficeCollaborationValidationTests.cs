@@ -147,20 +147,23 @@ public sealed class OfficeCollaborationValidationTests(ITestOutputHelper output)
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task PowerPointCollectsCompressedIdsAndWordSkipsThem(bool enableWordCollaboration)
+    public async Task PowerPointCollectsCompressedIdsOnlyWithCollaborationAndWordAlwaysSkipsThem(bool enabled)
     {
         var provider = StorageTestDocuments.Memory();
         var service = new CellBridgeDocumentService(provider)
         {
-            OfficeCollaborationOptions = new() { EnableWordCollaboration = enableWordCollaboration },
+            OfficeCollaborationOptions = new() { EnableOfficeCollaboration = enabled },
         };
         var word = Assert.IsType<DocumentHead>(await service.CreateAsync("/document.docx", MinimalDocx.Create(), TestActor.Value));
-        var slides = await service.CreateAsync("/slides.pptx", MinimalPptx.Create(), TestActor.Value);
+        var slides = Assert.IsType<DocumentHead>(await service.CreateAsync("/slides.pptx", MinimalPptx.Create(), TestActor.Value));
         Assert.Null(word.Package.ZipCollaborationIdsSha256);
         var index = Assert.IsType<ValidatedZipIndex>(await provider.Documents.ReadPackageIndexAsync(
             word.ResourceId, word.LifecycleGeneration, word.Package.PackageDigest));
         Assert.All(index.Entries, entry => Assert.Null(entry.CollaborationBlobId));
-        await ReadVerifiedIndexAsync(provider, Assert.IsType<DocumentHead>(slides));
+        if (enabled)
+            await ReadVerifiedIndexAsync(provider, slides);
+        else
+            Assert.Null(slides.Package.ZipCollaborationIdsSha256);
     }
 
     [Fact]
@@ -175,7 +178,10 @@ public sealed class OfficeCollaborationValidationTests(ITestOutputHelper output)
         var head = Assert.IsType<DocumentHead>(created.Current);
         await ReadVerifiedIndexAsync(provider, head);
 
-        var service = new CellBridgeDocumentService(provider) { OfficeCollaborationOptions = new() };
+        var service = new CellBridgeDocumentService(provider)
+        {
+            OfficeCollaborationOptions = new() { EnableOfficeCollaboration = false },
+        };
         var replacement = MinimalDocx.Create("Saved after disabling Word OCS");
         var request = await StorageTestDocuments.SaveRequestAsync(service, head, replacement);
         var saved = await service.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, request,

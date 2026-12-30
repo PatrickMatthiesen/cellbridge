@@ -101,9 +101,9 @@ internal sealed partial class OcsWordXml
         var prefix = sectionMarkup?.Prefix ?? "w";
         xml.WriteStartElement(prefix, "sectPr", word);
         WriteAttributes(xml, sectionMarkup?.Attributes);
-        source.Copy(sectionMarkup?.Type ?? default, xml.WriteRaw, ct);
+        source.Copy(sectionMarkup?.Type ?? default, xml, ct);
         if ((value.Width, value.Height, value.Landscape) == (section.Width, section.Height, section.Landscape))
-            source.Copy(sectionMarkup?.Size ?? default, xml.WriteRaw, ct);
+            source.Copy(sectionMarkup?.Size ?? default, xml, ct);
         else
         {
             xml.WriteStartElement(prefix, "pgSz", word);
@@ -116,7 +116,7 @@ internal sealed partial class OcsWordXml
 
         if ((value.Top, value.Right, value.Bottom, value.Left, value.Header, value.Footer, value.Gutter) ==
             (section.Top, section.Right, section.Bottom, section.Left, section.Header, section.Footer, section.Gutter))
-            source.Copy(sectionMarkup?.Margins ?? default, xml.WriteRaw, ct);
+            source.Copy(sectionMarkup?.Margins ?? default, xml, ct);
         else
         {
             xml.WriteStartElement(prefix, "pgMar", word);
@@ -131,7 +131,7 @@ internal sealed partial class OcsWordXml
         }
 
         if (value.ColumnSpace == section.ColumnSpace)
-            source.Copy(sectionMarkup?.Columns ?? default, xml.WriteRaw, ct);
+            source.Copy(sectionMarkup?.Columns ?? default, xml, ct);
         else
         {
             xml.WriteStartElement(prefix, "cols", word);
@@ -140,7 +140,7 @@ internal sealed partial class OcsWordXml
         }
 
         if (value.LinePitch == section.LinePitch)
-            source.Copy(sectionMarkup?.Grid ?? default, xml.WriteRaw, ct);
+            source.Copy(sectionMarkup?.Grid ?? default, xml, ct);
         else
         {
             xml.WriteStartElement(prefix, "docGrid", word);

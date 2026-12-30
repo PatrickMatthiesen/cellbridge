@@ -13,7 +13,8 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scr
 {
     private const int MaxPreparedDocuments = 16;
     private const int MaxPreparedBytes = 4 * 1024 * 1024;
-    private static readonly TimeSpan PreparedLifetime = TimeSpan.FromSeconds(30);
+    // Desktop Word can wait about 30 seconds between discovery and joining.
+    private static readonly TimeSpan PreparedLifetime = TimeSpan.FromMinutes(1);
     private readonly MemoryCache eligibility = new(new MemoryCacheOptions { SizeLimit = 1024 });
     private readonly Dictionary<DocumentPackage, PreparedDocument> prepared = [];
     private readonly TimeProvider time = clock ?? TimeProvider.System;

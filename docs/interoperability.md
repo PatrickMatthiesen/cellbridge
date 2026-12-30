@@ -350,16 +350,16 @@ The desktop flags alone do not establish write access or a successful save.
 ## Office collaboration
 
 The [Office Collaboration Service](package-integration.md#office-collaboration)
-is enabled by default for eligible Excel and PowerPoint files. Word uses
-MS-FSSHTTP and RTC by default. Word OCS requires `EnableWordCollaboration = true`
-as well as `EnableOfficeCollaboration = true`. RTC carries presence, client
+is enabled by default for eligible Word, Excel and PowerPoint files.
+`EnableOfficeCollaboration = false` disables OCS for all three.
+RTC carries presence, client
 notifications and file refresh hints. A channel 4 report with a valid `Id`
 and `OnBehalfOfOcs=true` requires write access. It does not publish a file
 or advance the room revision.
 
 On Snowfall, Windows Office 16.0.20625.20254 used a local HTTPS host with
 in-memory storage and two test identities. Two Word processes saved and
-exchanged text through MS-FSSHTTP and RTC with the default options. The host
+exchanged text through MS-FSSHTTP and RTC with OCS disabled. The host
 received no Word OCS discovery callbacks. With Word OCS enabled, both
 processes negotiated `ocsb2` and exchanged a plain text edit. A separate
 plain text file contained `w:proofErr` markers, so the host skipped OCS for
@@ -621,9 +621,7 @@ MS-FSSHTTP with RTC. Both changes survived a fresh PowerPoint open.
 
 ### Word
 
-The following checks used Word OCS. On a default host the Word discovery
-request skips the OCS catalog and binary conversion. With Word OCS enabled,
-Word offered `WPMv11`, `WPMv10` and `ocsb2`. CellBridge negotiates `ocsb2`
+With OCS enabled, Word offered `WPMv11`, `WPMv10` and `ocsb2`. CellBridge negotiates `ocsb2`
 for single-section documents with supported text and direct formatting.
 It generates the binary `stg/WordDocument` and `stg/1Table` streams from
 the selected DOCX. The initial revision contains seven binary streams
@@ -671,9 +669,10 @@ MS-FSSHTTP and both writers saw the table. An early save during discovery
 also returned both writers to the host. Fresh Word processes reopened the
 three downloads with the expected changes. Restarting the host produced
 byte-identical downloads from the same databases.
-In a repeat of the formatting test, both Word processes reported the
-document saved while a download still lacked the second writer's edit.
-Another download 15 seconds later included it with both editors still open.
+Word retried the second writer's edit with supported streams after the
+host declined a font substitution request. The immediate download included
+both edits while both writers were still connected. Ordinary pending edits
+can still precede publication of the downloadable file.
 
 ## Remaining collaboration work
 
@@ -683,7 +682,7 @@ test coverage. It is not an exhaustive Office conformance audit.
 | Area | Current gap |
 | --- | --- |
 | Participant names | Native Windows Excel cursor labels and the Word coauthor gallery resolved names in a same-account, two-desktop test after fixing EditorsTable storage-index mappings. Distinct-account labels and mobile clients remain unqualified. |
-| OCS | Excel needs a native package update to publish pending operations. Word OCS is opt-in and covers a subset of DOCX. Native read-only participation depends on the client. |
+| OCS | Excel needs a native package update to publish pending operations. Word OCS covers a subset of DOCX. Native read-only participation depends on the client. |
 | Publication notifications | [Server hints](#file-publication-notifications) triggered file queries on one Windows build. Other builds, disconnected readers and native merge prompts limit automatic refresh. |
 | Multiple RTC hosts | Native clients used two hosts on one Windows machine. Cross-machine failover and other Office builds need coverage. See [multi-host RTC](multi-host-rtc.md). |
 | Ticket renewal and reconnect | RTC tickets last 20 minutes. Native Word proactively renewed tickets in a short-lifetime test. [All three apps reconnected](#file-publication-notifications) after a brief interruption. Recovery after missed renewal, longer outages and presence loss needs coverage. |

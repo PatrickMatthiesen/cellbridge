@@ -159,6 +159,29 @@ public sealed partial class OcsWordXmlTests
     }
 
     [Fact]
+    public void MatchesIdlessDuplicatesByFormattingBeforeTextAndKeepsSourceOrderWithinEachMatch()
+    {
+        const string bold = "<w:p w14:paraId='00000001'><w:r><w:rPr><w:b/></w:rPr><w:t>same</w:t></w:r></w:p>";
+        const string firstPlain = "<w:p w14:paraId='00000002'><w:r><w:t>same</w:t></w:r></w:p>";
+        const string secondPlain = "<w:p w14:paraId='00000003'><w:r><w:t>sa</w:t></w:r><w:r><w:t>me</w:t></w:r></w:p>";
+        var original = Read(DocumentXml(bold + firstPlain + secondPlain));
+        var edited = new OcsWordDocument([
+            new([new("inserted")]) { ParagraphId = 4 },
+            new([new("sa"), new("me")]),
+            new([new("same")]),
+            new([new("same", new(Italic: true))])
+        ]);
+
+        var xml = Write(original, edited);
+
+        Assert.Contains(firstPlain, xml, StringComparison.Ordinal);
+        Assert.Contains(secondPlain, xml, StringComparison.Ordinal);
+        var paragraphs = Read(xml).Document.Paragraphs;
+        Assert.Equal([4u, 2u, 3u, 1u], paragraphs.Select(p => p.ParagraphId));
+        Assert.Equal(new OcsWordStyle(Italic: true), Assert.Single(paragraphs[^1].Runs).Style);
+    }
+
+    [Fact]
     public void IgnoresBinaryAssignedIdsForAnUnchangedUnlabeledParagraph()
     {
         var original = Read(DocumentXml("<w:p/><w:p w14:paraId='00000001' w14:textId='00000009'/>"));

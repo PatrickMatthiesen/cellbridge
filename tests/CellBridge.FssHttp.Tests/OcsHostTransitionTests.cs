@@ -11,17 +11,15 @@ namespace CellBridge.FssHttp.Tests;
 public sealed partial class OcsEndpointTests
 {
     [Theory]
-    [InlineData(true, false, WorkbookPath, 14, true)]
-    [InlineData(false, false, WorkbookPath, 14, false)]
-    [InlineData(true, true, "/shared/document.docx", 14, true)]
-    [InlineData(true, false, "/shared/document.docx", 14, false)]
-    [InlineData(false, true, "/shared/document.docx", 14, false)]
-    [InlineData(true, false, WorkbookPath, 12, false)]
+    [InlineData(true, WorkbookPath, 14, true)]
+    [InlineData(false, WorkbookPath, 14, false)]
+    [InlineData(true, WordPath, 14, true)]
+    [InlineData(false, WordPath, 14, false)]
+    [InlineData(true, WorkbookPath, 12, false)]
     public async Task Returning_to_the_host_requires_an_enabled_file_profile_and_protocol_14(
-        bool enabled, bool wordEnabled, string path, ushort version, bool supported)
+        bool enabled, string path, ushort version, bool supported)
     {
         await using var fixture = await Fixture.StartAsync(enabled, documentPath: path,
-            configure: options => options.EnableWordCollaboration = wordEnabled,
             originalWorkbook: path == WorkbookPath ? MinimalXlsx.Create() : MinimalDocx.Create());
         using var owner = fixture.Client("writer");
         var parts = await ReadHostTransitionAsync(owner, path, version);

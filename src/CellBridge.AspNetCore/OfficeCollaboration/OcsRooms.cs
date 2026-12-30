@@ -348,6 +348,9 @@ internal sealed partial class OcsRoom
 
     internal bool CanWrite(string participant) => members[participant].CanWrite;
 
+    internal bool IsWordTransitionRetry(string participant) =>
+        members[participant].Transition?.Sequence == Sequence;
+
     internal bool ShouldReportWordCheckpoint(string participant, string fingerprint)
     {
         // The initial host file is already Word's merge base. For any later

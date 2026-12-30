@@ -52,16 +52,18 @@ internal static partial class OcsWordBinaryReader
             throw Invalid("invalid FKP range table");
 
         Span<bool> occupied = stackalloc bool[PageSize - 1];
-        Span<bool> recordStarts = stackalloc bool[PageSize - 1];
+        Span<byte> recordRanges = stackalloc byte[PageSize / 2];
         occupied.Clear();
-        recordStarts.Clear();
+        recordRanges.Clear();
+        int firstRange = ranges.Count;
         for (int i = 0; i < count; i++)
         {
             uint next = U32(page, (i + 1) * 4);
             if (next <= start || next > end)
                 throw Invalid("unsorted FKP range");
 
-            int offset = page[offsetsEnd + i * recordIndexStride] * 2;
+            int recordIndex = page[offsetsEnd + i * recordIndexStride];
+            int offset = recordIndex * 2;
             var style = default(OcsWordStyle);
             var alignment = OcsWordAlignment.Left;
             bool special = false;
@@ -72,6 +74,16 @@ internal static partial class OcsWordBinaryReader
             {
                 if (offset < indexEnd || offset >= page.Length - 1)
                     throw Invalid("formatting record overlaps its FKP range table");
+
+                // A shared record has already been checked and decoded for this page.
+                int previous = recordRanges[recordIndex];
+                if (previous != 0)
+                {
+                    var format = ranges[firstRange + previous - 1];
+                    ranges.Add(format with { Start = start, End = (int)next });
+                    start = (int)next;
+                    continue;
+                }
 
                 int prefix = 1;
                 int length = page[offset];
@@ -89,18 +101,16 @@ internal static partial class OcsWordBinaryReader
                 if (length > page.Length - 1 - offset - prefix)
                     throw Invalid("formatting record exceeds its FKP");
 
-                // Multiple entries may reference the same property record,
-                // but a different record may not start inside it.
                 var recordBytes = occupied.Slice(offset, prefix + length);
-                if (!recordStarts[offset] && recordBytes.Contains(true))
+                if (recordBytes.Contains(true))
                     throw Invalid("overlapping FKP property records");
-                recordStarts[offset] = true;
                 recordBytes.Fill(true);
                 var properties = page.Slice(offset + prefix, length);
                 if (paragraph)
                     (alignment, inTable, tableRowMark) = ReadParagraphProperties(properties, styleKinds, features);
                 else
                     (style, special, separator) = ReadCharacterProperties(properties, fonts, styleKinds, features);
+                recordRanges[recordIndex] = (byte)(i + 1);
             }
             ranges.Add(new(start, (int)next, style, alignment, special, separator, inTable, tableRowMark));
             start = (int)next;
