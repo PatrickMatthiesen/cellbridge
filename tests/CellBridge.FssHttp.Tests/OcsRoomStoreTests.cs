@@ -151,6 +151,58 @@ public sealed partial class OcsRoomStoreTests
     }
 
     [Fact]
+    public async Task Peer_patches_a_workbook_index_across_checkpoints_and_reopens_when_only_names_fit()
+    {
+        var head = await CreateDocumentAsync(new(TestStorage.Memory()), "checkpoints");
+        var room = new OcsRoom();
+        var peer = new OcsRoom();
+        var budget = new OcsBlobBudget();
+        var ticket = IssueTicket(head, DateTimeOffset.UtcNow.AddMinutes(5));
+        var participant = room.Join(head, ticket, "writer", null, false)!;
+        var join = room.PrepareChange();
+        room.Committed(join);
+        peer.Refresh(new(join.Next, true, join.Records, []), budget, default);
+        var retained = new OcsValue("unchanged", 4, "");
+        var changed = new OcsValue("new", 8, "");
+        var original = new Dictionary<string, OcsValue> { ["main/keep"] = retained, ["main/delete"] = retained };
+        room.InstallManifest(new(new(original), null));
+        peer.InstallManifest(new(new(original), null));
+
+        var first = Publish([new("main/add", retained, default), new("main/delete", null, default)]);
+        var second = Publish([new("main/add", changed, default)]);
+        // A single incremental read returns only the latest record for each key.
+        var records = first.Records.Concat(second.Records).GroupBy(r => r.Key).Select(g => g.Last()).ToArray();
+        peer.Refresh(new(second.Next, false, records, []), budget, default);
+        Assert.Same(retained, peer.Main["main/keep"]);
+        Assert.Equal(changed, peer.Main["main/add"]);
+        Assert.DoesNotContain("main/delete", peer.Main.Keys);
+
+        long from = peer.Sequence;
+        var large = Enumerable.Range(0, 600).Select(i => new OcsChange($"main/item{i}",
+            new("012345678901234567890123", 8, "012345678901234567890123"), default)).ToArray();
+        var oversized = Publish(large);
+        var delta = Assert.Single(oversized.Records, r => r.Key.StartsWith("h:", StringComparison.Ordinal));
+        Assert.InRange(delta.Header.Length, 1, CollaborationChange.MaxPageBytes);
+        peer.Refresh(new(oversized.Next, false, oversized.Records, []), budget, default);
+        Assert.False(peer.HasManifest);
+        peer.InstallManifest(new(new(room.Main), null));
+        var selected = peer.Select(from, out var overlay);
+        Assert.True(overlay);
+        Assert.Equal(large.Length, selected.Count);
+        Assert.All(selected, item => Assert.Equal(room.Main[item.Key], Assert.Single(item.Value!)));
+
+        CollaborationChange Publish(OcsChange[] changes)
+        {
+            string id = Guid.NewGuid().ToString();
+            room.Apply(participant, new(id, room.Revision, changes, null, false, id), [], null, null,
+                room.ContentVersion + 1, changes.Select(c => c.Key).ToArray());
+            var change = room.PrepareChange();
+            room.Committed(change);
+            return change;
+        }
+    }
+
+    [Fact]
     public async Task Partial_checkpoint_advances_host_sequence_and_old_polls_use_the_current_dictionary()
     {
         var clock = new ManualClock();

@@ -24,68 +24,138 @@ internal sealed partial class RelationalDocumentRepository<TContext> : ICollabor
 
     public ValueTask<CollaborationRead> ReadCollaborationAsync(Guid resourceId, CollaborationCursor? after,
         CancellationToken cancellationToken = default) =>
-        ReadAsync(async db =>
+        ReadAsync(async db => await ReadCollaborationPagesAsync(db, resourceId, after,
+            await ReadCollaborationStateAsync(db, resourceId, cancellationToken), forPoll: false, cancellationToken), cancellationToken);
+
+    internal async ValueTask<CollaborationPoll?> ReadCollaborationPollAsync(Guid resourceId, CollaborationCursor? after,
+        CancellationToken ct)
+    {
+        if (after is { } cursor)
         {
-            var room = await ReadCollaborationStateAsync(db, resourceId, cancellationToken);
-            if (room is null) return CollaborationRead.Empty;
+            var selected = await ReadWithoutTransactionAsync(db => database.ReadIdlePollAsync(db, resourceId, ct), ct);
+            if (selected is null) return null;
+            var room = CollaborationStateOf(selected.Room);
+            if (room is null || room.Cursor == cursor)
+                return Poll(selected, room is null ? CollaborationRead.Empty : new(room, false, [], []));
+        }
 
-            var incremental = after is { } cursor && cursor.Epoch == room.Cursor.Epoch &&
-                cursor.Version <= room.Cursor.Version && cursor.Version >= room.Cursor.Version - CollaborationChange.RetainedVersions;
-            if (incremental && after == room.Cursor) return new(room, false, [], []);
+        // Cold or changed room. Reselect the grant, file and cursor in the
+        // snapshot that supplies the pages. Never reuse the first statement.
+        return await ReadAsync(async db =>
+        {
+            var selected = await RepositoryPollRow.Query(db, resourceId).SingleOrDefaultAsync(ct);
+            if (selected is null) return null;
+            var pages = await ReadCollaborationPagesAsync(db, resourceId, after, CollaborationStateOf(selected.Room),
+                forPoll: true, ct);
+            return Poll(selected, pages);
+        }, ct);
 
-            var pages = db.Set<RepositoryCollaborationPageRow>().AsNoTracking().Where(row => row.ResourceId == resourceId);
-            if (incremental)
+        static CollaborationPoll? Poll(RepositoryPollRow selected, CollaborationRead pages)
+        {
+            var head = Head(selected.Head);
+            return head.IsDeleted ? null : new(pages, head,
+                selected.File is null ? null : ReadPartitionHead(head, selected.File).Knowledge);
+        }
+    }
+
+    internal ValueTask<CollaborationSnapshot> ReadCollaborationSnapshotAsync(Guid resourceId, CollaborationCursor? after,
+        CancellationToken ct) =>
+        ReadAsync<CollaborationSnapshot>(async db =>
+        {
+            // OCS checks schema ownership using live leases. The file save
+            // itself still validates the full control state under its guard.
+            var selected = await (from poll in RepositoryPollRow.Query(db, resourceId)
+                from now in database.Clock(db)
+                join row in db.Set<RepositoryCoordinationRow>() on poll.Head.ResourceId equals row.ResourceId into states
+                from state in states.DefaultIfEmpty()
+                select new { Poll = poll, Now = now, Coordination = state.Json })
+                .AsNoTracking().SingleOrDefaultAsync(ct);
+            if (selected is null || Head(selected.Poll.Head) is not { IsDeleted: false } head)
+                return new(CollaborationRead.Empty, null);
+            var coordination = ReadCoordination(head, selected.Coordination);
+            var file = selected.Poll.File;
+            var control = new CollaborationControl(head, DateTime.SpecifyKind(selected.Now, DateTimeKind.Utc), coordination,
+                file is null ? null : ReadPartitionHead(head, file).Knowledge);
+            var pages = await ReadCollaborationPagesAsync(db, resourceId, after, CollaborationStateOf(selected.Poll.Room),
+                forPoll: false, ct);
+            return new(pages, control);
+        }, ct);
+
+    private async Task<CollaborationRead> ReadCollaborationPagesAsync(TContext db, Guid resourceId,
+        CollaborationCursor? after, CollaborationState? room, bool forPoll, CancellationToken cancellationToken)
+    {
+        if (room is null) return CollaborationRead.Empty;
+
+        var incremental = after is { } cursor && cursor.Epoch == room.Cursor.Epoch &&
+            cursor.Version <= room.Cursor.Version && cursor.Version >= room.Cursor.Version - CollaborationChange.RetainedVersions;
+        if (incremental && after == room.Cursor) return new(room, false, [], []);
+
+        var pages = incremental
+            ? database.CollaborationPagesAfter(db, resourceId, after!.Value.Version)
+            : db.Set<RepositoryCollaborationPageRow>().Where(row => row.ResourceId == resourceId && row.Data != null);
+        // The committed poll view never consumes private uploads or replay receipts.
+        if (forPoll) pages = pages.Where(row => !row.Key.StartsWith("s:") && !row.Key.StartsWith("r:"));
+
+        var records = new List<CollaborationRecord>();
+        var removed = new List<string>();
+        RepositoryCollaborationPageRow? header = null;
+        List<ReadOnlyMemory<byte>>? recordPages = null;
+        // Both providers use binary key collations for the validated ASCII keys.
+        await foreach (var row in pages.AsNoTracking().OrderBy(row => row.Key).ThenBy(row => row.Page)
+            .AsAsyncEnumerable().WithCancellation(cancellationToken))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (header is null || !string.Equals(header.Key, row.Key, StringComparison.Ordinal))
             {
-                var version = after!.Value.Version;
-                pages = pages.Where(row => row.Version > version);
+                CompleteRecord();
+                if (row.Page != 0)
+                    throw new StorageCorruptionException("A collaboration record is missing its header.");
+                header = row;
+                recordPages = null;
+                continue;
             }
+            if (header.Data is null)
+                throw new StorageCorruptionException("A removed collaboration record still has pages.");
+            if (row.Page != (recordPages?.Count ?? 0) + 1 || row.Version != header.Version || row.Data is null)
+                throw new StorageCorruptionException("A collaboration record has invalid pages.");
+            (recordPages ??= []).Add(row.Data);
+        }
+        CompleteRecord();
+        return new(room, !incremental, records, removed);
+
+        void CompleteRecord()
+        {
+            if (header is null) return;
+            if (header.Data is null)
+                removed.Add(header.Key);
             else
-                pages = pages.Where(row => row.Data != null);
-
-            var records = new List<CollaborationRecord>();
-            var removed = new List<string>();
-            RepositoryCollaborationPageRow? header = null;
-            List<ReadOnlyMemory<byte>>? recordPages = null;
-            // Both providers use binary key collations for the validated ASCII keys.
-            await foreach (var row in pages.OrderBy(row => row.Key).ThenBy(row => row.Page)
-                .AsAsyncEnumerable().WithCancellation(cancellationToken))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (header is null || !string.Equals(header.Key, row.Key, StringComparison.Ordinal))
-                {
-                    CompleteRecord();
-                    if (row.Page != 0)
-                        throw new StorageCorruptionException("A collaboration record is missing its header.");
-                    header = row;
-                    recordPages = null;
-                    continue;
-                }
-                if (header.Data is null)
-                    throw new StorageCorruptionException("A removed collaboration record still has pages.");
-                if (row.Page != (recordPages?.Count ?? 0) + 1 || row.Version != header.Version || row.Data is null)
-                    throw new StorageCorruptionException("A collaboration record has invalid pages.");
-                (recordPages ??= []).Add(row.Data);
-            }
-            CompleteRecord();
-            return new(room, !incremental, records, removed);
-
-            void CompleteRecord()
-            {
-                if (header is null) return;
-                if (header.Data is null)
-                    removed.Add(header.Key);
-                else
-                    records.Add(new(header.Key, header.Data, recordPages is null ? [] : recordPages));
-            }
-        }, cancellationToken);
+                records.Add(new(header.Key, header.Data, recordPages is null ? [] : recordPages));
+        }
+    }
 
     public ValueTask<bool> TryApplyCollaborationAsync(Guid resourceId, long expectedStateVersion, CollaborationChange change,
         CancellationToken cancellationToken = default) =>
-        MutateAsync(resourceId, async (db, row, _) =>
+        ExecuteWriteAsync(async db =>
         {
-            if (row is null || row.IsDeleted || row.StateVersion != expectedStateVersion) return false;
-            var head = Head(row);
-            var current = await ReadCollaborationStateAsync(db, resourceId, cancellationToken);
+            // Two first joins can observe an absent room before a waiting
+            // FOR UPDATE obtains the guard. Start the creation read after
+            // taking the guard. Existing rooms use a cursor-checked UPDATE.
+            IQueryable<RepositoryHeadRow> heads;
+            if (change.Expected is null)
+            {
+                await database.GuardAsync(db, resourceId, cancellationToken);
+                heads = db.Set<RepositoryHeadRow>().Where(h => h.ResourceId == resourceId);
+            }
+            else heads = database.GuardedHead(db, resourceId);
+            var selected = await (from document in heads
+                where !document.IsDeleted && document.StateVersion == expectedStateVersion
+                join room in db.Set<RepositoryCollaborationRow>() on document.ResourceId equals room.ResourceId into rooms
+                from room in rooms.DefaultIfEmpty()
+                select new { Head = document, Room = room })
+                .AsNoTracking().SingleOrDefaultAsync(cancellationToken);
+            if (selected is null) return false;
+            var head = Head(selected.Head);
+            var current = CollaborationStateOf(selected.Room);
             return change.Matches(current, head, head.ContentVersion) &&
                 await WriteCollaborationAsync(db, resourceId, current, change, cancellationToken);
         }, cancellationToken, shouldCommit: applied => applied);
@@ -117,9 +187,12 @@ internal sealed partial class RelationalDocumentRepository<TContext> : ICollabor
     {
         var row = await db.Set<RepositoryCollaborationRow>().AsNoTracking()
             .SingleOrDefaultAsync(row => row.ResourceId == resourceId, ct);
-        return row is null ? null : new(new(row.Epoch, row.Version), row.Lifecycle, checked((uint)row.ContentVersion),
-            row.ExpiresUtc is { } expires ? DateTime.SpecifyKind(expires, DateTimeKind.Utc) : null);
+        return CollaborationStateOf(row);
     }
+
+    private static CollaborationState? CollaborationStateOf(RepositoryCollaborationRow? row) =>
+        row is null ? null : new(new(row.Epoch, row.Version), row.Lifecycle, checked((uint)row.ContentVersion),
+            row.ExpiresUtc is { } expires ? DateTime.SpecifyKind(expires, DateTimeKind.Utc) : null);
 
     private static Task InvalidateCleanCollaborationAsync(TContext db, Guid resourceId, CancellationToken ct) =>
         db.Set<RepositoryCollaborationRow>().Where(row => row.ResourceId == resourceId && row.ExpiresUtc != null)
@@ -166,12 +239,15 @@ internal sealed partial class RelationalDocumentRepository<TContext> : ICollabor
         {
             var storedPages = pages.Where(row => row.ResourceId == resourceId);
             var changedKeys = change.Records.Select(record => record.Key).Concat(change.Removed);
-            foreach (var keys in changedKeys.Chunk(256))
-                await storedPages.Where(row => keys.Contains(row.Key)).ExecuteDeleteAsync(ct);
-            if (nextVersion > CollaborationChange.RetainedVersions)
+            // Prune exactly the version that just left the retention window.
+            // Include it once, even for a change that only advances the cursor.
+            var oldest = nextVersion - CollaborationChange.RetainedVersions;
+            foreach (var keys in changedKeys.Chunk(256).DefaultIfEmpty([]))
             {
-                var oldest = nextVersion - CollaborationChange.RetainedVersions;
-                await storedPages.Where(row => row.Version <= oldest && row.Page == 0 && row.Data == null).ExecuteDeleteAsync(ct);
+                if (keys.Length == 0 && oldest <= 0) break;
+                await storedPages.Where(row => keys.Contains(row.Key) ||
+                    oldest > 0 && row.Version == oldest && row.Page == 0 && row.Data == null).ExecuteDeleteAsync(ct);
+                oldest = 0;
             }
         }
         foreach (var record in change.Records)

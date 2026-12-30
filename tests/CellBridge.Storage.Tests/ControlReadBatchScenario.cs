@@ -11,6 +11,144 @@ namespace CellBridge.Tests;
 
 public static class ControlReadBatchScenario
 {
+    public static async Task CollaborationSnapshotAsync(StorageProvider provider, Func<IInterceptor[], IDocumentRepository> observed)
+    {
+        var actor = new CellBridgeActor(new("ocs:owner", "owner", "Owner"), CanCreate: true);
+        var head = (await new CellBridgeDocumentService(provider)
+            .CreateAsync("/room-snapshot.xlsx", MinimalXlsx.Create(), actor))!;
+        var id = head.ResourceId;
+        var writer = Assert.IsAssignableFrom<ICollaborationRepository>(provider.Documents);
+        var first = new CollaborationState(new(Guid.NewGuid(), 1), head.LifecycleGeneration, head.ContentVersion,
+            new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        var second = first with { Cursor = new(first.Cursor.Epoch, 2), ExpiresUtc = null };
+        Assert.True(await writer.TryApplyCollaborationAsync(id, head.StateVersion,
+            new(null, first, [new("room", new byte[] { 1 }, []), new("s:upload", new byte[] { 1 }, []),
+                new("r:receipt:01", new byte[] { 1 }, [])], [])));
+        var trace = new ControlCommands(async () =>
+        {
+            // Change both authorization and the room after selecting the cursor
+            // but before materializing its pages on the polling connection.
+            var admission = new DocumentActorAdmission(actor.Identity, id, head.LifecycleGeneration,
+                head.Security.AuthorizationPolicy, DocumentAccess.Write)
+            { AuthorityGeneration = head.AuthorityGeneration, StateVersion = head.StateVersion };
+            var changed = await provider.Documents.ExecuteControlAsync(new DocumentControlCommand.SetPermissions(id,
+                admission, head.Security with { Grants = head.Security.Grants.Add("other", DocumentAccess.Read) },
+                head.AuthorityGeneration));
+            Assert.True(changed.Changed);
+            Assert.True(await writer.TryApplyCollaborationAsync(id, changed.Current.Head.StateVersion,
+                new(first.Cursor, second, [new("room", new byte[] { 2 }, [])], [])));
+        });
+        var savepoints = new SavepointCount();
+        var reader = Assert.IsAssignableFrom<ICollaborationSnapshotRepository>(observed([trace, savepoints]));
+        var cold = (await reader.ReadCollaborationPollAsync(id, null, default))!;
+        Assert.True(trace.Injected);
+        Assert.Equal(head.StateVersion, cold.Head.StateVersion);
+        Assert.Equal(first, cold.Room.State);
+        Assert.Equal(1, Assert.Single(Assert.Single(cold.Room.Records).Header.ToArray()));
+        Assert.True(cold.Room.IsSnapshot);
+        Assert.Equal([true, true], trace.Transactions);
+
+        trace.Clear();
+        var changed = (await reader.ReadCollaborationPollAsync(id, first.Cursor, default))!;
+        Assert.True(changed.Head.Security.Grants.ContainsKey("other"));
+        Assert.Equal(second, changed.Room.State);
+        Assert.Equal(2, Assert.Single(Assert.Single(changed.Room.Records).Header.ToArray()));
+        Assert.False(changed.Room.IsSnapshot);
+        Assert.Equal([false, true, true], trace.Transactions);
+        Assert.Contains("repository_heads", trace.Sql[1]);
+        Assert.Contains("repository_collaboration_pages", trace.Sql[2]);
+
+        trace.Clear();
+        var before = DateTime.UtcNow.AddSeconds(-1);
+        var full = await reader.ReadCollaborationSnapshotAsync(id, null, default);
+        var admissionSql = Assert.Single(trace.Sql, sql => sql.Contains("repository_heads", StringComparison.Ordinal));
+        Assert.Contains("repository_coordination", admissionSql);
+        Assert.Contains("repository_collaboration", admissionSql);
+        Assert.DoesNotContain("repository_editors", admissionSql);
+        Assert.Equal(changed.Head.StateVersion, full.Control!.Head.StateVersion);
+        Assert.Equal(changed.Head.CoordinationGeneration, full.Control.Coordination.Generation);
+        Assert.Equal(DateTimeKind.Utc, full.Control.UtcNow.Kind);
+        Assert.InRange(full.Control.UtcNow, before, DateTime.UtcNow.AddSeconds(1));
+        Assert.Equal(full.Control.FileKnowledge, changed.FileKnowledge);
+        Assert.Equal(second, full.Room.State);
+        Assert.Equal(["r:receipt:01", "room", "s:upload"], full.Room.Records.Select(r => r.Key));
+        trace.Clear();
+        var warm = (await reader.ReadCollaborationPollAsync(id, second.Cursor, default))!;
+        Assert.Equal(second, warm.Room.State);
+        Assert.Empty(warm.Room.Records);
+        Assert.Empty(warm.Room.Removed);
+        var poll = Assert.Single(trace.Sql);
+        Assert.False(Assert.Single(trace.Transactions));
+        Assert.Empty(trace.NonQueries);
+        Assert.Contains("repository_heads", poll);
+        Assert.Contains("repository_collaboration", poll);
+        Assert.DoesNotContain("repository_collaboration_pages", poll);
+        Assert.DoesNotContain("repository_editors", poll);
+        Assert.DoesNotContain("repository_coordination", poll);
+        Assert.Null(await reader.ReadCollaborationPollAsync(Guid.NewGuid(), null, default));
+
+        trace.Clear();
+        var third = second with { Cursor = new(first.Cursor.Epoch, 3) };
+        Assert.True(await reader.TryApplyCollaborationAsync(id, changed.Head.StateVersion,
+            new(second.Cursor, third, [new("room", new byte[] { 3 }, [])], [])));
+        var check = Assert.Single(trace.Sql, sql => sql.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("repository_heads", check);
+        Assert.Contains("repository_collaboration", check);
+        Assert.True(check.Contains("FOR UPDATE OF h", StringComparison.Ordinal) ||
+            check.Contains("UPDLOCK", StringComparison.Ordinal));
+        Assert.DoesNotContain(trace.NonQueries, sql => sql.Contains("repository_heads", StringComparison.Ordinal));
+        Assert.DoesNotContain("repository_collaboration_pages", check);
+        Assert.DoesNotContain("clock_timestamp", check, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("SYSUTCDATETIME", check, StringComparison.OrdinalIgnoreCase);
+
+        // Change grants and edit again between the autocommit probe and
+        // the transaction. Both the grant and pages must come from the retry.
+        var fourth = third with { Cursor = new(first.Cursor.Epoch, 4) };
+        var retry = new ControlCommands(async () =>
+        {
+            var old = changed.Head;
+            var owner = new DocumentActorAdmission(actor.Identity, id, old.LifecycleGeneration,
+                old.Security.AuthorizationPolicy, DocumentAccess.Write)
+            { AuthorityGeneration = old.AuthorityGeneration, StateVersion = old.StateVersion };
+            var revoked = await provider.Documents.ExecuteControlAsync(new DocumentControlCommand.SetPermissions(id,
+                owner, old.Security with { Grants = old.Security.Grants.Remove("other") }, old.AuthorityGeneration));
+            Assert.True(revoked.Changed);
+            Assert.True(await writer.TryApplyCollaborationAsync(id, revoked.Current.Head.StateVersion,
+                new(third.Cursor, fourth, [new("room", new byte[] { 4 }, [])], [])));
+        });
+        var observer = Assert.IsAssignableFrom<ICollaborationSnapshotRepository>(observed([retry]));
+        var latest = (await observer.ReadCollaborationPollAsync(id, second.Cursor, default))!;
+        Assert.True(retry.Injected);
+        Assert.False(latest.Head.Security.Grants.ContainsKey("other"));
+        Assert.Equal(fourth, latest.Room.State);
+        Assert.Equal(4, Assert.Single(Assert.Single(latest.Room.Records).Header.ToArray()));
+
+        await CheckRetainedDeletesAsync(latest.Head, fourth, reader, trace);
+        Assert.Equal(0, savepoints.Count);
+    }
+
+    private static async Task CheckRetainedDeletesAsync(DocumentHead head, CollaborationState state,
+        ICollaborationRepository writer, ControlCommands trace)
+    {
+        await AdvanceAsync([], ["retired"]);
+        for (int i = 1; i < CollaborationChange.RetainedVersions; i++) await AdvanceAsync([], []);
+
+        trace.Clear();
+        // The first batch deletes the old room record and the expired
+        // tombstone. The second batch only checks its one remaining key.
+        var extra = Enumerable.Range(1, 256).Select(i => new CollaborationRecord($"page:{i}", new byte[] { 1 }, []));
+        await AdvanceAsync([new("room", new byte[] { 5 }, []), .. extra], []);
+        Assert.Equal([2, 0], trace.PageDeleteCounts);
+
+        async Task AdvanceAsync(CollaborationRecord[] records, string[] removed)
+        {
+            var next = state with { Cursor = state.Cursor with { Version = state.Cursor.Version + 1 } };
+            Assert.True(await writer.TryApplyCollaborationAsync(head.ResourceId, head.StateVersion,
+                new(state.Cursor, next, records, removed)));
+            state = next;
+        }
+    }
+
     public static async Task RunAsync(StorageProvider provider, Func<IInterceptor[], IDocumentRepository> observed,
         bool combinedControlSnapshot = false)
     {
@@ -47,6 +185,7 @@ public static class ControlReadBatchScenario
         var batch = Assert.Single(trace.Sql, sql => sql.Contains(readTag, StringComparison.Ordinal));
         Assert.Equal(1, trace.ControlRows);
         Assert.Contains("UNION ALL", batch, StringComparison.Ordinal);
+        Assert.DoesNotContain("repository_collaboration", batch, StringComparison.Ordinal);
         Assert.Equal(combinedControlSnapshot ? 1 : 2, trace.Sql.Count(sql => sql.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) || sql.Contains(readTag, StringComparison.Ordinal)));
         var current = (await provider.Documents.ReadControlAsync(initial.Head.ResourceId))!;
         Assert.True(current.Head.Security.Grants.ContainsKey("other"));
@@ -74,15 +213,44 @@ public static class ControlReadBatchScenario
             head.Security.AuthorizationPolicy, DocumentAccess.Write) { AuthorityGeneration = head.AuthorityGeneration, StateVersion = head.StateVersion };
     }
 
+    private sealed class SavepointCount : DbTransactionInterceptor
+    {
+        internal int Count;
+        public override ValueTask<InterceptionResult> CreatingSavepointAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            Count++;
+            return ValueTask.FromResult(result);
+        }
+    }
+
     private sealed class ControlCommands(Func<Task> inject) : DbCommandInterceptor
     {
         public List<string> Sql { get; } = [];
+        public List<bool> Transactions { get; } = [];
+        public List<string> NonQueries { get; } = [];
+        public List<int> PageDeleteCounts { get; } = [];
         public bool Injected;
         public int ControlRows;
-        public void Clear() { Sql.Clear(); ControlRows = 0; }
+        public void Clear() { Sql.Clear(); NonQueries.Clear(); Transactions.Clear(); PageDeleteCounts.Clear(); ControlRows = 0; }
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData data,
             InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
-        { Sql.Add(command.CommandText); return ValueTask.FromResult(result); }
+        {
+            Sql.Add(command.CommandText);
+            Transactions.Add(command.Transaction is not null);
+            return ValueTask.FromResult(result);
+        }
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData data,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        { NonQueries.Add(command.CommandText); return ValueTask.FromResult(result); }
+        public override ValueTask<int> NonQueryExecutedAsync(DbCommand command, CommandExecutedEventData data, int result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("DELETE", StringComparison.OrdinalIgnoreCase) &&
+                command.CommandText.Contains("repository_collaboration_pages", StringComparison.Ordinal))
+                PageDeleteCounts.Add(result);
+            return ValueTask.FromResult(result);
+        }
         public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command, CommandExecutedEventData data,
             DbDataReader result, CancellationToken cancellationToken = default)
         {

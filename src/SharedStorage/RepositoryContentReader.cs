@@ -23,8 +23,7 @@ internal sealed class RepositoryContentReader<TContext>(TContext db, IContentSto
                 await db.Database.OpenConnectionAsync(cancellationToken);
                 try
                 {
-                    return await DocumentContentBatchReader.ReadAsync(keys => database.ObjectsAtKeys(db, keys),
-                        keys => database.ChunksAtKeys(db, keys), unique, cancellationToken);
+                    return await DocumentContentBatchReader.ReadAsync(database, db, unique, cancellationToken);
                 }
                 finally { await db.Database.CloseConnectionAsync(); }
             }

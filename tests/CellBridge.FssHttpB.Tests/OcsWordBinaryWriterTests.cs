@@ -256,6 +256,27 @@ public sealed partial class OcsWordBinaryWriterTests
             OcsWordBinaryWriter.Write(new([]) { DocumentId = uint.MaxValue }, OcsWordOutput.Discard, default));
     }
 
+    [Fact]
+    public void PreparedLayoutValidatesBeforeOpeningAndUsesTheOpenersCancellationToken()
+    {
+        Assert.Throws<InvalidDataException>(() =>
+            OcsWordBinaryWriter.Prepare(new([]) { DocumentId = uint.MaxValue }, default));
+        using var discovery = new CancellationTokenSource();
+        var document = new OcsWordDocument([new([new("First")]), new([new("Second")])]);
+        var write = OcsWordBinaryWriter.Prepare(document, discovery.Token);
+        discovery.Cancel();
+
+        using var body = new ForwardOnlyStream();
+        using var table = new ForwardOnlyStream();
+        var output = OcsWordOutput.Discard with { Body = body, Table = table };
+        Assert.Throws<OperationCanceledException>(() => write(output, new CancellationToken(true)));
+        Assert.Empty(body.Bytes);
+        write(output, default);
+        var expected = Write(document);
+        Assert.Equal(expected.Word, body.Bytes);
+        Assert.Equal(expected.Table, table.Bytes);
+    }
+
     [Theory]
     [InlineData("Aptos", 0x0406)]
     [InlineData("Noto Sans 日本語", 0)]

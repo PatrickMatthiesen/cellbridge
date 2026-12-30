@@ -8,7 +8,7 @@ namespace CellBridge.AspNetCore;
 /// <summary>Publishes a native full save through the same file graph and receipt checks as other editors.</summary>
 internal sealed class OcsCheckpoint(CellBridgeDocumentService documents)
 {
-    internal static bool IsWriter(OfficeRealTimeAdmission admission, string client)
+    internal static bool IsWriter(OfficeCollaborationAdmission admission, string client)
     {
         var state = admission.Control.Coordination;
         return state.Exclusive is null && state.HostLock is null && Guid.TryParse(client, out Guid id) &&
@@ -17,7 +17,7 @@ internal sealed class OcsCheckpoint(CellBridgeDocumentService documents)
                 string.Equals(owner.Id, CellBridgeDocumentSession.ExcelSchemaLockId, StringComparison.OrdinalIgnoreCase));
     }
 
-    internal async ValueTask<OcsReply> PublishAsync(OcsRoom room, OfficeRealTimeAdmission admission, OcsTicket ticket,
+    internal async ValueTask<OcsReply> PublishAsync(OcsRoom room, OfficeCollaborationAdmission admission, OcsTicket ticket,
         string client, Dictionary<string, CompressedPackagePart?> changes, OcsPresentation.Edit? presentation,
         Action apply, Func<ulong, ValueTask<OcsReply>> createReply, OcsFrameLimits limits, CancellationToken ct)
     {
@@ -63,8 +63,8 @@ internal sealed class OcsCheckpoint(CellBridgeDocumentService documents)
 
             // A replay can return an existing receipt without preparing a new publication.
             if (!await PrepareResponseAsync(serial)) return new(409);
-            room.Committed(change);
             room.Word?.Published();
+            room.Committed(change);
             var reply = prepared!;
             prepared = null;
             return reply;

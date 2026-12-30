@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Data.Common;
 using System.IO.Hashing;
 using System.Net;
 using System.Text;
@@ -16,6 +17,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -35,6 +38,64 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
     private const string MediaType = "ocs/framejson";
     private const int FrameHeaderLength = 16;
     private const uint TerminatorFrame = 1, BlobFrame = 2, JsonFrame = 3;
+
+    [Theory]
+    [InlineData("GET_REVISION")]
+    [InlineData("GET_BLOBS")]
+    public async Task A_poll_cannot_pair_an_earlier_grant_with_an_edit_made_after_revocation(string operation)
+    {
+        var keys = Directory.CreateTempSubdirectory("cellbridge-ocs-grants-");
+        try
+        {
+            string name = "ocs-grants-" + Guid.NewGuid().ToString("N");
+            var pause = new PausePoll();
+            await using var first = await StartHostAsync(keys, name);
+            await using var second = await StartHostAsync(keys, name, pause: pause);
+            using var owner = ActorClient(first, "writer");
+            using var editor = ActorClient(second, "editor");
+            using var writerHost = OcsClient(first);
+            using var readerHost = OcsClient(second);
+            var documents = first.Services.GetRequiredService<CellBridgeDocumentService>();
+            var head = Assert.IsType<DocumentHead>(await documents.CreateAsync(
+                $"/shared/{name}/revocation.xlsx", MinimalXlsx.Create(), TestActor.Value));
+            await TestStorage.SetPermissionsAsync(documents.Provider, head.ResourceId, head.Security with
+            {
+                Grants = head.Security.Grants.SetItem("tests:editor", DocumentAccess.Read)
+            });
+            string client = await JoinNativeAsync(owner, head);
+            var writer = await JoinAsync(writerHost, await DiscoverAsync(owner, head), client, 1);
+            var reader = await JoinAsync(readerHost, await DiscoverAsync(editor, head), Guid.NewGuid().ToString("B"), 2);
+            var baseline = Revision((await SendAsync(readerHost, reader, "GET_REVISION", "{}")).Control);
+            var change = new Proposal(42, "ipRlDgdDLm4ih//KG/y6qA==", "YHJm8XkTgHvc6GGdW7epVg==").RevisionPart;
+            var control = operation == "GET_REVISION" ? Poll(baseline) :
+                JsonSerializer.Serialize(new { Blobs = new[] { change.BlobReference } });
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            pause.Arm();
+            using var prior = Request(reader, operation, control);
+            var waiting = readerHost.SendAsync(prior, timeout.Token);
+            try
+            {
+                await pause.Selected.Task.WaitAsync(timeout.Token);
+                await TestStorage.SetPermissionsAsync(documents.Provider, head.ResourceId, head.Security);
+                var update = await SendAsync(writerHost, writer, "UPDATE", Update(baseline, change), change);
+                var next = AssertNextRevision(baseline, update.Control);
+                var refreshed = await SendAsync(readerHost, writer, "GET_REVISION", Poll(baseline)).WaitAsync(timeout.Token);
+                AssertOverlay(refreshed, next, change);
+                if (operation == "GET_BLOBS")
+                {
+                    var download = await SendAsync(readerHost, writer, operation, control).WaitAsync(timeout.Token);
+                    Assert.Equal(change.Payload, download.Blobs[change.BlobReference]);
+                }
+            }
+            finally { pause.Release.TrySetResult(); }
+
+            using var response = await waiting;
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            Assert.Empty(await response.Content.ReadAsByteArrayAsync(timeout.Token));
+        }
+        finally { keys.Delete(recursive: true); }
+    }
 
     [Fact]
     public async Task Competing_writers_acknowledge_one_edit_and_recover_it_after_both_hosts_restart()
@@ -166,7 +227,8 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
         Assert.Equal(ExcelCellValue.Number(proposals[winner].Value), cell.Value);
     }
 
-    private async Task<WebApplication> StartHostAsync(DirectoryInfo keys, string roomNamespace, CompetingWrites? race = null)
+    private async Task<WebApplication> StartHostAsync(DirectoryInfo keys, string roomNamespace, CompetingWrites? race = null,
+        PausePoll? pause = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -180,7 +242,9 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
         var dataSource = NpgsqlDataSource.Create(backend.PostgresConnection);
         builder.Services.AddSingleton(_ => dataSource);
         var content = new PostgreSqlContentStore(dataSource, limits.MaxObjectBytes);
-        var repository = new PostgreSqlStateStore(dataSource, limits, content);
+        var repository = pause is null ? new PostgreSqlStateStore(dataSource, limits, content) :
+            new PostgreSqlStateStore(new DbContextOptionsBuilder<CellBridgeDbContext>()
+                .UseNpgsql(dataSource).AddInterceptors(pause).Options, limits, content);
         builder.Services.AddCellBridge(new StorageProvider(repository, content, limits), multipleInstances: true, configure: options =>
         {
             options.PublicOrigin = Origin;
@@ -343,14 +407,14 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
         }
     }
 
-    private static async Task<Reply> SendAsync(HttpClient client, Member member, string operation, string control, params Part[] parts)
+    private static HttpRequestMessage Request(Member member, string operation, string control, params Part[] parts)
     {
         using var bytes = new MemoryStream();
         WriteFrame(bytes, JsonFrame, [], Encoding.UTF8.GetBytes(control));
         foreach (var part in parts)
             WriteFrame(bytes, BlobFrame, Encoding.UTF8.GetBytes($$"""{"BlobId":"{{part.BlobReference}}"}"""), part.Payload);
         WriteFrame(bytes, TerminatorFrame, [], []);
-        using var request = new HttpRequestMessage(HttpMethod.Post, member.Ticket.Endpoint) { Content = new ByteArrayContent(bytes.ToArray()) };
+        var request = new HttpRequestMessage(HttpMethod.Post, member.Ticket.Endpoint) { Content = new ByteArrayContent(bytes.ToArray()) };
         request.Content.Headers.ContentType = new(MediaType);
         request.Headers.Add("MOCSI-Override", operation);
         request.Headers.Add("MOCSI-ClientID", member.ClientId);
@@ -363,6 +427,12 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
             request.Headers.Add(SessionTokenHeader, member.SessionToken);
         }
 
+        return request;
+    }
+
+    private static async Task<Reply> SendAsync(HttpClient client, Member member, string operation, string control, params Part[] parts)
+    {
+        using var request = Request(member, operation, control, parts);
         using var response = await client.SendAsync(request);
         string? Header(string name) => response.Headers.TryGetValues(name, out var values) ? Assert.Single(values) : null;
         Assert.True(response.StatusCode == HttpStatusCode.OK,
@@ -443,6 +513,30 @@ public sealed class OfficeCollaborationMultipleHostTests(OfficeRealTimeMultipleH
             BinaryPrimitives.WriteUInt32LittleEndian(attributes[8..], (uint)payload.Length);
             BinaryPrimitives.WriteUInt32LittleEndian(attributes[12..], (uint)payload.Length);
             return new(key, reference, Convert.ToBase64String(attributes), payload);
+        }
+    }
+
+    // Pause after PostgreSQL selected the grant and cursor, before the host
+    // can choose a local view. The next poll uses a different connection.
+    private sealed class PausePoll : DbCommandInterceptor
+    {
+        public readonly TaskCompletionSource Selected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int armed;
+        public void Arm() => Volatile.Write(ref armed, 1);
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command,
+            CommandExecutedEventData eventData, DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("repository_heads", StringComparison.Ordinal) &&
+                command.CommandText.Contains("repository_collaboration", StringComparison.Ordinal) &&
+                Interlocked.Exchange(ref armed, 0) != 0)
+            {
+                Selected.SetResult();
+                try { await Release.Task.WaitAsync(cancellationToken); }
+                catch { await result.DisposeAsync(); throw; }
+            }
+            return result;
         }
     }
 

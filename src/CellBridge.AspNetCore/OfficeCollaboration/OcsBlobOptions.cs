@@ -8,7 +8,7 @@ internal sealed class OcsBlobOptions
     private const int MaxPatternLength = 1024;
     private const int MaxAlternatives = 32;
     internal HashSet<string> Known { get; } = new(StringComparer.Ordinal);
-    private bool noBlobs;
+    internal bool NoBlobs { get; private set; }
     private long? minimum;
     private bool onlyOnHost;
     private KeyFilter? keyFilter;
@@ -31,7 +31,7 @@ internal sealed class OcsBlobOptions
                     AddIds(result.Known, field.Value);
                     break;
                 case "NoBlobsInResponse":
-                    result.noBlobs = OcsControl.Boolean(field.Value);
+                    result.NoBlobs = OcsControl.Boolean(field.Value);
                     break;
                 case "ExclusionFilter":
                     if (OcsControl.Optional(value, field.Name) is { } filter) result.ReadFilter(filter);
@@ -65,7 +65,7 @@ internal sealed class OcsBlobOptions
         minimum = unsupportedKeyFilter ? null : minimum ?? 0;
     }
 
-    internal bool ShouldSend(string reference) => !noBlobs && !Known.Contains(reference);
+    internal bool ShouldSend(string reference) => !NoBlobs && !Known.Contains(reference);
 
     internal bool Include(string key, OcsValue value)
     {

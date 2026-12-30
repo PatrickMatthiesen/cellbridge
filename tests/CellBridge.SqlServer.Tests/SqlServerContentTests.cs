@@ -310,6 +310,13 @@ public sealed class SqlServerContentTests(SqlServerFixture fixture)
         Assert.Equal([0, 1], fallback.Select(row => row.Ordinal));
         Assert.Contains("FORCESEEK", capture.ChunkQueries[^1]);
         Assert.DoesNotContain("OPENJSON", capture.ChunkQueries[^1]);
+
+        var contents = await new SqlServerContentStore(legacyOptions).ReadManyAsync(handles);
+        Assert.Equal(new byte[65537], contents[handles[0].Key]);
+        Assert.Equal(new byte[] { 1 }, contents[handles[1].Key]);
+        Assert.Contains("LEFT JOIN", capture.ChunkQueries[^1]);
+        Assert.Contains("FORCESEEK", capture.ChunkQueries[^1]);
+        Assert.DoesNotContain("OPENJSON", capture.ChunkQueries[^1]);
     }
 
     [Fact]

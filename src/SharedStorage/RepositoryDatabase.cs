@@ -4,24 +4,45 @@ using System.Data;
 
 namespace CellBridge.Storage.Shared;
 
-internal interface IRepositoryDatabase<TContext> where TContext : DbContext
+internal interface IRepositoryDatabase<TContext> : IContentQueries<TContext> where TContext : DbContext
 {
     TContext CreateContext();
     IsolationLevel ReadIsolation { get; }
     Task ConfigureAsync(TContext db, CancellationToken ct);
     Task CheckHealthAsync(TContext db, CancellationToken ct);
     Task GuardAsync(TContext db, Guid id, CancellationToken ct);
+    IQueryable<RepositoryHeadRow> GuardedHead(TContext db, Guid id);
     Task RecoveryGuardAsync(TContext db, CancellationToken ct);
-    IQueryable<ObjectRow> ObjectsAtKeys(TContext db, IReadOnlyList<string> keys);
-    IQueryable<ChunkRow> ChunksAtKeys(TContext db, string[] keys) =>
-        db.Set<ChunkRow>().AsNoTracking().Where(row => keys.Contains(row.ObjectKey));
     Task<RepositoryHeadRow[]> ReadCatalogAsync(TContext db, DocumentCatalogKey? after, int offset, int limit, CancellationToken ct);
     IAsyncEnumerable<string> ReadSelectedPartitionElementsAsync(TContext db, IndexedGraphScope scope, long sequence,
         RepositoryPartitionElementSelector[] selectors);
     Task<RepositoryControlRow[]> ReadControlRowsAsync(TContext db, Guid id, long lifecycle, bool includePartitions, bool includeClock, CancellationToken ct);
-    Task<DateTime> ClockAsync(TContext db, CancellationToken ct);
+    IQueryable<DateTime> Clock(TContext db);
+    async Task<DateTime> ClockAsync(TContext db, CancellationToken ct) =>
+        DateTime.SpecifyKind(await Clock(db).SingleAsync(ct), DateTimeKind.Utc);
+    Task<RepositoryPollRow?> ReadIdlePollAsync(TContext db, Guid id, CancellationToken ct) =>
+        RepositoryPollRow.Query(db, id).SingleOrDefaultAsync(ct);
+    IQueryable<RepositoryCollaborationPageRow> CollaborationPagesAfter(TContext db, Guid id, long version) =>
+        db.Set<RepositoryCollaborationPageRow>().Where(row => row.ResourceId == id && row.Version > version);
     bool IsDatabaseException(Exception error);
     bool IsUniqueViolation(Exception error);
+}
+
+internal sealed class RepositoryPollRow
+{
+    internal required RepositoryHeadRow Head { get; init; }
+    internal RepositoryCollaborationRow? Room { get; init; }
+    internal RepositoryPartitionRow? File { get; init; }
+
+    internal static IQueryable<RepositoryPollRow> Query(DbContext db, Guid id) =>
+        from head in db.Set<RepositoryHeadRow>().AsNoTracking()
+        where head.ResourceId == id
+        join room in db.Set<RepositoryCollaborationRow>() on head.ResourceId equals room.ResourceId into rooms
+        from room in rooms.DefaultIfEmpty()
+        join file in db.Set<RepositoryPartitionRow>().Where(p => p.Partition == 0)
+            on new { head.ResourceId, head.Lifecycle } equals new { file.ResourceId, file.Lifecycle } into files
+        from file in files.DefaultIfEmpty()
+        select new RepositoryPollRow { Head = head, Room = room, File = file };
 }
 
 internal static class RepositoryPartitionElements

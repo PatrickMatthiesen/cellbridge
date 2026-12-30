@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Xml;
 using CellBridge.Client;
 using CellBridge.FssHttpB.OfficeCollaboration;
+using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
@@ -44,13 +45,28 @@ internal sealed class OcsWord : IDisposable
     private readonly OcsBlobBudget budget;
     private readonly OcsWordDefaults defaults;
     private readonly uint documentId;
-    private OcsWordXml original;
+    private OcsWordXml? original;
 
     private OcsWord(OcsWordXml xml, OcsWordDocument document, OcsBlobBudget budget) =>
         (original, defaults, documentId, this.budget) = (xml, document.Defaults, document.DocumentId, budget);
 
-    internal static OcsManifest CreateManifest(OcsWordXml xml, OcsWordDocument document, OcsBlobBudget budget,
-        CancellationToken ct)
+    private OcsWord(OcsWord source)
+    {
+        (original, defaults, documentId, budget) = (source.original, source.defaults, source.documentId, source.budget);
+        foreach (var (name, part) in source.generated)
+        {
+            part.Blob.Retain();
+            generated.Add(name, part);
+        }
+    }
+
+    // The source XML and generated streams are immutable. Each view owns
+    // its own projection and removes the keys covered by its own overrides.
+    internal OcsManifest CopyManifest() =>
+        new(generated.ToDictionary(p => p.Key, p => p.Value.Value, StringComparer.Ordinal), null, new(this));
+
+    internal static OcsManifest CreateManifest(OcsWordXml xml, OcsWordDocument document,
+        OcsWordBinaryWriter.WritePrepared write, OcsBlobBudget budget, CancellationToken ct)
     {
         var result = new OcsWord(xml, document, budget);
         var entries = new Dictionary<string, OcsValue>(StringComparer.Ordinal);
@@ -66,7 +82,7 @@ internal sealed class OcsWord : IDisposable
             using var properties = new OcsPartBuffer(budget);
             using var paragraphs = new OcsPartBuffer(budget);
             using var session = new OcsPartBuffer(budget);
-            OcsWordBinaryWriter.Write(document, new(body, table, styles, fonts, properties, paragraphs), ct);
+            write(new(body, table, styles, fonts, properties, paragraphs), ct);
             session.Write(SessionFormat);
             Add(Body, body);
             Add(Table, table);
@@ -246,6 +262,15 @@ internal sealed class OcsWord : IDisposable
     private OcsStoredPart? projected;
     private OcsWordXml? projectedXml;
 
+    internal void InvalidateSource()
+    {
+        ClearProjection();
+        original = null;
+    }
+
+    internal async ValueTask EnsureSourceAsync(OcsPackage package, DocumentHead head,
+        CancellationToken ct) => original ??= await package.ReadWordSourceAsync(head, ct);
+
     internal bool TryPrepareUpdate(long sequence, IReadOnlyDictionary<string, OcsStoredPart> current,
         IReadOnlyDictionary<string, OcsStoredPart?> changes, CancellationToken ct, out CompressedPackagePart? part)
     {
@@ -288,7 +313,8 @@ internal sealed class OcsWord : IDisposable
             var document = OcsWordBinaryReader.Read(body, table, ct, Resolve, defaults, documentId, previousStyles);
             using var output = new OcsPartBuffer(budget);
             ClearProjection();
-            if (original.Write(document, output, ct))
+            var source = original ?? throw new InvalidOperationException("The Word checkpoint source was not selected.");
+            if (source.Write(document, output, ct))
             {
                 projected = output.Finish();
                 using var input = projected.Blob.OpenRead();

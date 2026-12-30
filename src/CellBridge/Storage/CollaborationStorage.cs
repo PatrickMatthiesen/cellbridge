@@ -130,3 +130,20 @@ public interface ICollaborationRepository
     /// <summary>Remove at most the requested number of expired rooms. Never remove pending changes.</summary>
     ValueTask<int> ExpireCollaborationAsync(DateTime utcNow, int limit, CancellationToken cancellationToken = default);
 }
+
+// A provider can select both the authorization state and the room in one
+// snapshot. Never combine a control read with a later, independent room read.
+internal interface ICollaborationSnapshotRepository : ICollaborationRepository
+{
+    // Polls need the current grants and file knowledge. A mutation also
+    // needs live coordination. Publication checks the full control state under its guard.
+    ValueTask<CollaborationPoll?> ReadCollaborationPollAsync(Guid resourceId, CollaborationCursor? after,
+        CancellationToken cancellationToken);
+    ValueTask<CollaborationSnapshot> ReadCollaborationSnapshotAsync(Guid resourceId, CollaborationCursor? after,
+        CancellationToken cancellationToken);
+}
+
+internal sealed record CollaborationPoll(CollaborationRead Room, DocumentHead Head, ulong? FileKnowledge);
+internal sealed record CollaborationSnapshot(CollaborationRead Room, CollaborationControl? Control);
+internal sealed record CollaborationControl(DocumentHead Head, DateTime UtcNow, CoordinationState Coordination,
+    ulong? FileKnowledge);

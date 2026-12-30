@@ -305,7 +305,12 @@ public sealed partial class OcsEndpointTests
             if (checkpoint == "idle")
             {
                 clock.Now += TimeSpan.FromSeconds(3);
-                var (polled, polledBlobs) = await GetRevisionAsync(resumedOcs, resumedTicket, withoutLock, WordPoll(pending));
+                // This member may edit but cannot publish. Even after the idle
+                // deadline its poll must finish while a local writer is busy.
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                using var busy = await restarted.Services.GetRequiredService<OcsRoomRegistry>().EnterAsync(resource, timeout.Token);
+                var (polled, polledBlobs) = await GetRevisionAsync(resumedOcs, resumedTicket, withoutLock, WordPoll(pending))
+                    .WaitAsync(timeout.Token);
                 AssertWordOverlay(pending, polled, polledBlobs, []);
                 Assert.True(JsonElement.DeepEquals(baseline, polled.GetProperty("LastKnownHostState").GetProperty("OCSRevisionId")));
             }

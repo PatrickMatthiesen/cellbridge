@@ -281,10 +281,8 @@ public sealed partial class OfficeRealTimeMultipleHostTests(OfficeRealTimeMultip
 
         var admission = host.App.Services.GetRequiredService<ProtocolRequestAdmission>();
         string subject = TestActor.Value.Identity.Subject;
-        using var first = (await admission.AcquireAsync(subject)).Lease;
-        using var second = (await admission.AcquireAsync(subject)).Lease;
-        Assert.NotNull(first);
-        Assert.NotNull(second);
+        using var first = await ReserveAsync();
+        using var second = await ReserveAsync();
         using var rejected = await host.Http.GetAsync(file.Path);
         Assert.Equal(HttpStatusCode.TooManyRequests, rejected.StatusCode);
 
@@ -298,6 +296,19 @@ public sealed partial class OfficeRealTimeMultipleHostTests(OfficeRealTimeMultip
             .WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Empty(presence);
         Assert.False(peer.Closed.Task.IsCompleted);
+
+        async Task<ProtocolRequestAdmission.Lease> ReserveAsync()
+        {
+            // Kestrel can deliver the ticket before the result's finally
+            // block releases its permit. This test disables the request queue.
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (true)
+            {
+                var result = await admission.AcquireAsync(subject, timeout.Token);
+                if (result.Lease is { } lease) return lease;
+                await Task.Delay(10, timeout.Token);
+            }
+        }
     }
 
     [Fact]

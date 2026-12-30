@@ -12,7 +12,7 @@ namespace CellBridge.SqlServer.Tests;
 public sealed class SqlServerContentBatchReadTests(SqlServerFixture fixture)
 {
     [Fact]
-    public async Task BoundedBatchesReadEmptyAndMultichunkObjectsWithTwoQueriesPerBatch()
+    public async Task BoundedBatchesReadEmptyAndMultichunkObjectsWithOneCommandPerBatch()
     {
         var database = await fixture.CreateDatabaseAsync();
         var options = new DbContextOptionsBuilder<SqlServerDocumentDbContext>().UseSqlServer(database).Options;
@@ -31,9 +31,17 @@ public sealed class SqlServerContentBatchReadTests(SqlServerFixture fixture)
         var reader = new SqlServerContentStore(new DbContextOptionsBuilder<SqlServerDocumentDbContext>(options)
             .AddInterceptors(commands).Options);
         var result = await reader.ReadManyAsync(handles.Concat(handles).ToArray());
-        Assert.Equal(4, commands.Sql.Count);
-        Assert.All(commands.Sql, sql => Assert.StartsWith("SELECT", sql));
+        Assert.Equal(2, commands.Sql.Count);
+        Assert.All(commands.Sql, sql =>
+        {
+            Assert.StartsWith("SELECT", sql);
+            Assert.Contains("LEFT JOIN", sql);
+            Assert.Contains("[objects] WITH (FORCESEEK)", sql);
+            Assert.Contains("[chunks] AS c WITH (FORCESEEK)", sql);
+            Assert.Contains("OPENJSON(@keys)", sql);
+        });
         Assert.Equal(expected.Count, result.Count);
+        Assert.Equal(handles.Select(handle => handle.Key), result.Keys);
         foreach (var handle in handles) Assert.Equal(expected[handle.Key], result[handle.Key]);
         commands.Sql.Clear();
         Assert.Empty(await reader.ReadManyAsync([]));
@@ -42,10 +50,10 @@ public sealed class SqlServerContentBatchReadTests(SqlServerFixture fixture)
         var sequential = new SqlServerContentStore(new DbContextOptionsBuilder<SqlServerDocumentDbContext>(options)
             .LogTo((id, _) => id == RelationalEventId.CommandExecuted,
                 data => efCommands.Add(((CommandExecutedEventData)data).Command.CommandText)).Options);
-        // EF executes both queries with an interceptor and only the metadata
-        // query per batch when the chunks use sequential access.
+        // The interceptor sees one command per batch. The sequential path
+        // executes the generated command directly and avoids EF materialization.
         await RelationalQueryStagingScenario.VerifyAsync(writer, expected, handles,
-            (reader, commands.Sql, 4), (sequential, efCommands, 2));
+            (reader, commands.Sql, 2), (sequential, efCommands, 0));
 
         await using var admin = new SqlServerDocumentDbContext(options);
         await admin.Database.ExecuteSqlAsync($"UPDATE cellbridge_documents.chunks SET Bytes=0x01020304 WHERE [Key]={handles[2].Key}");
@@ -57,6 +65,7 @@ public sealed class SqlServerContentBatchReadTests(SqlServerFixture fixture)
             SET Bytes=CONVERT(varbinary(max), REPLICATE(CONVERT(varchar(max), 'x'), 65537))
             WHERE [Key]={handles[1].Key} AND Ordinal=0
             """);
+        await Assert.ThrowsAsync<StorageCorruptionException>(() => reader.ReadManyAsync([handles[1]]).AsTask());
         await RelationalQueryStagingScenario.RejectCorruptionAsync(handles[1], sequential, reader);
         await admin.Database.ExecuteSqlAsync($"""
             INSERT INTO cellbridge_documents.chunks ([Key], Ordinal, Bytes) VALUES ({handles[0].Key}, 0, 0x01)

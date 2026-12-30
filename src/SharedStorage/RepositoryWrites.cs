@@ -9,7 +9,21 @@ namespace CellBridge.Storage.Shared;
 
 internal sealed partial class RelationalDocumentRepository<TContext> where TContext : DbContext
 {
-    private async ValueTask<T> MutateAsync<T>(Guid id, Func<TContext, RepositoryHeadRow?, DateTime, Task<T>> operation, CancellationToken ct, bool measurePublication = false, Func<TContext, Task>? beforeGuard = null, Func<T, bool>? shouldCommit = null)
+    private ValueTask<T> MutateAsync<T>(Guid id, Func<TContext, RepositoryHeadRow?, DateTime, Task<T>> operation,
+        CancellationToken ct, bool measurePublication = false, Func<TContext, Task>? beforeGuard = null,
+        Func<T, bool>? shouldCommit = null) =>
+        ExecuteWriteAsync(async db =>
+        {
+            if (beforeGuard is not null) await beforeGuard(db);
+            using (measurePublication ? CellBridgeMetrics.Measure(CellBridgePhase.DocumentGuard) : default)
+                await database.GuardAsync(db, id, ct);
+            using var work = measurePublication ? CellBridgeMetrics.Measure(CellBridgePhase.PublicationWork) : default;
+            var row = await HeadRowAsync(db, id, ct);
+            return await operation(db, row, await database.ClockAsync(db, ct));
+        }, ct, measurePublication, shouldCommit);
+
+    private async ValueTask<T> ExecuteWriteAsync<T>(Func<TContext, Task<T>> operation, CancellationToken ct,
+        bool measurePublication = false, Func<T, bool>? shouldCommit = null)
     {
         using var timing = measurePublication ? CellBridgeMetrics.Measure(CellBridgePhase.GuardedPublication) : default;
         try
@@ -20,15 +34,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
                 openedTransaction = await db.Database.BeginTransactionAsync(ct);
             await using var transaction = openedTransaction;
             await database.ConfigureAsync(db, ct);
-            if (beforeGuard is not null) await beforeGuard(db);
-            using (measurePublication ? CellBridgeMetrics.Measure(CellBridgePhase.DocumentGuard) : default)
-                await database.GuardAsync(db, id, ct);
-            T result;
-            using (measurePublication ? CellBridgeMetrics.Measure(CellBridgePhase.PublicationWork) : default)
-            {
-                var row = await HeadRowAsync(db, id, ct);
-                result = await operation(db, row, await database.ClockAsync(db, ct));
-            }
+            var result = await operation(db);
             ct.ThrowIfCancellationRequested();
             if (shouldCommit is not null && !shouldCommit(result)) return result;
             using (measurePublication ? CellBridgeMetrics.Measure(CellBridgePhase.PublicationSaveChanges) : default)

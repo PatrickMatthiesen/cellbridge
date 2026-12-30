@@ -8,58 +8,127 @@ namespace CellBridge.AspNetCore;
 
 // A DOCX can be edited over MS-FSSHTTP even when the binary collaboration
 // format cannot describe its content. Decide before advertising OCS.
-internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scratch, OcsBlobBudget budget) : IDisposable
+internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scratch, OcsBlobBudget budget,
+    TimeProvider? clock = null) : IDisposable
 {
+    private const int MaxPreparedDocuments = 16;
+    private const int MaxPreparedBytes = 4 * 1024 * 1024;
+    private static readonly TimeSpan PreparedLifetime = TimeSpan.FromSeconds(30);
     private readonly MemoryCache eligibility = new(new MemoryCacheOptions { SizeLimit = 1024 });
+    private readonly Dictionary<DocumentPackage, PreparedDocument> prepared = [];
+    private readonly TimeProvider time = clock ?? TimeProvider.System;
+    private readonly object gate = new();
+    private int preparedBytes;
+    private bool disposed;
+
+    private enum Eligibility { Supported, Unsupported }
+
+    private sealed record PreparedDocument(OcsWordXml Xml, OcsWordDocument Document,
+        OcsWordBinaryWriter.WritePrepared Write, int Bytes, long Timestamp);
 
     internal async ValueTask<bool> CanOpenAsync(DocumentHead head, CancellationToken ct)
     {
-        string key = head.Package.ZipIndexSha256!;
-        if (eligibility.TryGetValue(key, out bool supported)) return supported;
+        var package = SelectPackage(head);
+        lock (gate)
+        {
+            CheckActive(ct);
+            if (package.ZipIndexSha256 is not { } index ||
+                eligibility.TryGetValue(index, out Eligibility rejection) && rejection == Eligibility.Unsupported)
+                return false;
+            if (eligibility.TryGetValue(package, out Eligibility result)) return result == Eligibility.Supported;
+        }
 
         try
         {
-            await using var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
-            if (selection is not ChunkMapStream { ZipIndex: { } zip } chunks) return false;
-            var (_, document) = await ReadAsync(head.ResourceId, chunks, zip, ct);
-            OcsWordBinaryWriter.Write(document, OcsWordOutput.Discard, ct);
-            supported = true;
+            var input = await ReadAsync(head, ct);
+            lock (gate)
+            {
+                CheckActive(ct);
+                Remember(package, Eligibility.Supported);
+                RememberDocument(package, input);
+            }
+            return true;
         }
-        catch (Exception ex) when (ex is InvalidDataException or XmlException or OcsUnsupportedException)
+        catch (Exception ex) when (IsUnsupported(ex) || ex is OcsCapacityException)
         {
-            supported = false;
+            ct.ThrowIfCancellationRequested();
+            return false;
         }
-        catch (OcsCapacityException) { return false; }
-        eligibility.Set(key, supported, new MemoryCacheEntryOptions { Size = 1, SlidingExpiration = TimeSpan.FromMinutes(10) });
-        return supported;
     }
 
-    internal async ValueTask<OcsManifest> OpenAsync(Guid resourceId, ChunkMapStream chunks, ValidatedZipIndex zip,
-        CancellationToken ct)
+    internal async ValueTask<OcsManifest> OpenAsync(DocumentHead head, CancellationToken ct)
     {
-        var (xml, document) = await ReadAsync(resourceId, chunks, zip, ct);
-        return OcsWord.CreateManifest(xml, document, budget, ct);
+        var package = SelectPackage(head);
+        PreparedDocument? input;
+        lock (gate)
+        {
+            CheckActive(ct);
+            if (prepared.Remove(package, out input))
+            {
+                preparedBytes -= input.Bytes;
+                if (time.GetElapsedTime(input.Timestamp) >= PreparedLifetime) input = null;
+            }
+        }
+        if (input is null)
+        {
+            input = await ReadAsync(head, ct);
+            lock (gate)
+            {
+                CheckActive(ct);
+                Remember(package, Eligibility.Supported);
+            }
+        }
+        // Only a room opener rents output pages. Neither the catalog lock nor
+        // the committed room view is held while writing streams.
+        return OcsWord.CreateManifest(input.Xml, input.Document, input.Write, budget, ct);
     }
 
-    private async ValueTask<(OcsWordXml Xml, OcsWordDocument Document)>
-        ReadAsync(Guid resourceId, ChunkMapStream chunks, ValidatedZipIndex zip, CancellationToken ct)
+    private async ValueTask<PreparedDocument> ReadAsync(DocumentHead head, CancellationToken ct)
     {
-        if (zip.Entries.Any(e => !OcsWord.IsPackagePart(e.FullName))) throw new OcsUnsupportedException();
-        var parts = zip.Entries.Where(e => e.FullName is OcsWord.DocumentPath or "word/settings.xml" or
-            "word/styles.xml" or "word/theme/theme1.xml").ToArray();
-        if (parts.Any(e => e.UncompressedBytes > OcsPartBuffer.Limit) ||
-            parts.Sum(e => (long)e.CompressedSize) > OcsBlobBudget.MaxRoomBytes) throw new OcsUnsupportedException();
-
-        chunks.PlanBatchReads(parts.Select(OcsPackage.PayloadRange).ToArray());
         var data = new Dictionary<string, (OcsBlob Blob, ValidatedZipEntry Entry)>(StringComparer.Ordinal);
         try
         {
-            foreach (var part in parts)
+            await using (var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct))
             {
-                ct.ThrowIfCancellationRequested();
-                data.Add(part.FullName, (await OcsPartBuffer.ReadAsync(chunks, part, scratch, ct), part));
+                if (selection is not ChunkMapStream { ZipIndex: { } zip } chunks) throw new OcsUnsupportedException();
+                if (zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries ||
+                    zip.Entries.Any(e => !OcsWord.IsPackagePart(e.FullName)))
+                {
+                    RememberUnsupported(head.Package, ct);
+                    throw new OcsUnsupportedException();
+                }
+                var parts = zip.Entries.Where(e => e.FullName is OcsWord.DocumentPath or "word/settings.xml" or
+                    "word/styles.xml" or "word/theme/theme1.xml").ToArray();
+                if (parts.Any(e => e.UncompressedBytes > OcsPartBuffer.Limit) ||
+                    parts.Sum(e => (long)e.CompressedSize) > OcsBlobBudget.MaxRoomBytes)
+                {
+                    RememberUnsupported(head.Package, ct);
+                    throw new OcsUnsupportedException();
+                }
+
+                chunks.PlanBatchReads(parts.Select(OcsPackage.PayloadRange).ToArray());
+                foreach (var part in parts)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    data.Add(part.FullName, (await OcsPartBuffer.ReadAsync(chunks, part, scratch, ct), part));
+                }
             }
 
+            // After storage reads finish, these failures describe the package itself.
+            try { return Parse(); }
+            catch (Exception ex) when (IsUnsupported(ex))
+            {
+                RememberUnsupported(head.Package, ct);
+                throw;
+            }
+        }
+        finally
+        {
+            foreach (var part in data.Values) part.Blob.Dispose();
+        }
+
+        PreparedDocument Parse()
+        {
             using var source = Open(OcsWord.DocumentPath) ?? throw new OcsUnsupportedException();
             var xml = OcsWordXml.Read(source, ct);
             using var settings = Open("word/settings.xml");
@@ -71,20 +140,76 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scr
             if (documentId == 0)
             {
                 Span<byte> id = stackalloc byte[16];
-                resourceId.TryWriteBytes(id);
+                head.ResourceId.TryWriteBytes(id);
                 documentId = Math.Max(1u, BinaryPrimitives.ReadUInt32LittleEndian(id) & int.MaxValue);
             }
             var document = xml.Document with { Defaults = defaults, DocumentId = documentId };
-            return (xml, document);
-        }
-        finally
-        {
-            foreach (var part in data.Values) part.Blob.Dispose();
+            var write = OcsWordBinaryWriter.Prepare(document, ct);
+            int bytes = data.Values.Sum(p => checked((int)p.Entry.UncompressedBytes));
+            return new(xml, document, write, bytes, time.GetTimestamp());
         }
 
         Stream? Open(string name) =>
             data.TryGetValue(name, out var part) ? OcsPartBuffer.Open(part.Blob, part.Entry) : null;
     }
 
-    public void Dispose() => eligibility.Dispose();
+    private static DocumentPackage SelectPackage(DocumentHead head)
+    {
+        var package = head.Package;
+        if (package.ResourceId != head.ResourceId || package.LifecycleGeneration != head.LifecycleGeneration)
+            throw new StorageCorruptionException("The selected package belongs to another document incarnation.");
+        return package;
+    }
+
+    private static bool IsUnsupported(Exception ex) => ex is InvalidDataException or XmlException or OcsUnsupportedException;
+
+    private void CheckActive(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(disposed, this);
+    }
+
+    private void RememberUnsupported(DocumentPackage package, CancellationToken ct)
+    {
+        lock (gate)
+        {
+            CheckActive(ct);
+            if (package.ZipIndexSha256 is { } index) Remember(index, Eligibility.Unsupported);
+        }
+    }
+
+    private void Remember(object key, Eligibility result) =>
+        eligibility.Set(key, result, new MemoryCacheEntryOptions { Size = 1, SlidingExpiration = TimeSpan.FromMinutes(10) });
+
+    // Bound the number of parsed models and the total size of their source
+    // XML. No input or output blob pages stay in the discovery cache.
+    private void RememberDocument(DocumentPackage package, PreparedDocument input)
+    {
+        if (input.Bytes > MaxPreparedBytes) return;
+        // A concurrent preparation can finish after the cached input expires.
+        if (prepared.Remove(package, out var previous)) preparedBytes -= previous.Bytes;
+        var now = time.GetTimestamp();
+        while (prepared.Count != 0)
+        {
+            var oldest = prepared.MinBy(pair => pair.Value.Timestamp);
+            if (time.GetElapsedTime(oldest.Value.Timestamp, now) < PreparedLifetime &&
+                prepared.Count < MaxPreparedDocuments && preparedBytes <= MaxPreparedBytes - input.Bytes) break;
+            prepared.Remove(oldest.Key);
+            preparedBytes -= oldest.Value.Bytes;
+        }
+        prepared.Add(package, input);
+        preparedBytes += input.Bytes;
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            disposed = true;
+            eligibility.Dispose();
+            prepared.Clear();
+            preparedBytes = 0;
+        }
+    }
 }

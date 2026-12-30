@@ -133,7 +133,7 @@ internal sealed partial class PostgreSqlDocumentDatabase : IDocumentDatabase<Cel
             throw new StorageUnavailableException("Unsupported recovery schema; version 1 is required.");
     }
 
-    private static Task ConfigureSettingsAsync(CellBridgeDbContext context, CancellationToken cancellationToken)
+    internal static Task ConfigureSettingsAsync(CellBridgeDbContext context, CancellationToken cancellationToken)
     {
         // Every caller owns the transaction and abandons it after a failed save.
         // Savepoints add work but cannot make these transactions reusable.

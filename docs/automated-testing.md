@@ -80,7 +80,23 @@ dotnet test tests/CellBridge.FssHttp.Tests --filter FullyQualifiedName~Ocs -c Re
 dotnet test tests/CellBridge.Client.Tests --filter FullyQualifiedName~CompressedPackageEdit
 dotnet test tests/CellBridge.Storage.Tests --filter "FullyQualifiedName~OfficeCollaboration|FullyQualifiedName~CollaborationRepository|FullyQualifiedName~AcceptedSaveKnowledge"
 dotnet test tests/CellBridge.SqlServer.Tests --filter FullyQualifiedName~SqlServerCollaborationRepositoryTests
+dotnet test tests/CellBridge.Storage.Tests --filter "FullyQualifiedName~ControlReadBatchTests|FullyQualifiedName~ContentBatchReadTests|FullyQualifiedName~PublicationContentReadTests"
+dotnet test tests/CellBridge.SqlServer.Tests --filter "FullyQualifiedName~ControlReadBatchTests|FullyQualifiedName~ContentBatchReadTests|FullyQualifiedName~PublicationContentReadTests|FullyQualifiedName~SqlServerContentTests"
 ```
+
+The [two-host OCS diagnostic](#two-host-ocs-load) measures polling and update
+costs. The PostgreSQL tests also pause `GET_REVISION` and `GET_BLOBS` after
+SQL selects the grant and cursor, revoke access, then load a new edit on
+the same host. Each paused request must return an empty `403` response.
+Both database suites check the single-command idle poll and change grants
+between the initial read and a retry. The SQL Server suite holds an
+uncommitted room update and checks that an idle poll reads the committed
+version and leaves the caller's connection isolation level unchanged.
+The content tests check that 65 objects take two commands, including
+empty objects and objects that span several chunks. SQL Server also
+exercises the fallback for compatibility level 120.
+The HTTP suite covers concurrent manifest loads, cancellation and a
+checkpoint that replaces the package while a peer is reading it.
 
 These checks use simulated clients. For a live Excel test, use two authenticated
 writers on a new `.xlsx` file with AutoSave on. Check for OCS
@@ -544,6 +560,58 @@ store, including repeated reads and deduplicated writes. `--change-feed`
 accepts `pg`, `sql` or `all` and checks ordered delivery with one and 12
 pollers. These diagnostics measure service and provider calls. Only the HTTP
 cases include request handling.
+
+### Two-host OCS load
+
+Run each provider separately with Docker available. Aspire starts a disposable
+database and Redis. The SQL Server run uses the Developer edition described
+under [SQL Server engine checks](#sql-server-engine-checks). Leave memory for
+the database, the two hosts and the client workload. An engine allocation
+failure can interrupt a run even after the database passes its health check.
+
+```sh
+dotnet run -c Release --project benchmark/CellBridge.Benchmarks -- --ocs-load pg 20
+dotnet run -c Release --project benchmark/CellBridge.Benchmarks -- --ocs-load sql 20
+```
+
+To compare a revision that predates the diagnostic, extract that revision
+with `git archive` under `artifacts/tmp/`. Copy the same `OcsLoadDiagnostic*.cs`
+files and the `--ocs-load` dispatch from `Program.cs` into its benchmark
+project. Use the same processor count and number of rounds for both builds.
+Alternate the build order between pairs of runs. With more builds, rotate
+their order so each runs once in each position. Check that each run ends
+with the verified revision and both streams for every participant.
+Report interrupted runs separately. Remove the extracted tree when the
+comparison is complete.
+
+The last argument sets the number of rounds for each concurrent phase. It
+defaults to 8 and accepts 1 through 24. Two Kestrel instances use separate
+connection pools, shared protection keys and a common public origin. Each
+host admits 26 concurrent requests for this test. Simulated clients use SOAP
+to join coauthoring and discover the OCS endpoint, then send framed HTTP
+requests to the other host. Each of the 52 participants fills its 64 receipt
+slots and replays its oldest request on the peer before measurement.
+
+The diagnostic times unchanged revision polls, single worksheet blob reads
+and accepted updates separately. It also runs 50 concurrent revision polls,
+50 concurrent blob reads and a mixed phase. Each mixed round starts 50
+revision polls and two writers from the same revision. One edit must win.
+The other writer retries against the accepted revision. Every client must
+then recover the same two revision streams. These edits remain pending in
+the room. The [RTC tests](#multi-host-rtc-checks) exercise SignalR delivery
+through Redis separately.
+
+Latency includes the loopback client and reply checks. Managed allocations
+cover the entire process, including both hosts, clients and measurement code.
+SQL counts include provider commands issued during each OCS request. A batch
+counts once. Transaction API calls, background work and measurement queries
+are excluded. Separate SQL probes measure the committed page data for 16
+accepted updates. Each probe follows one writer and 50 concurrent polls
+before the next write can replace any pages.
+See [OCS costs](office-operation-costs.md#office-collaboration-polls-and-updates)
+for the byte accounting and comparison.
+
+### BenchmarkDotNet
 
 Use the standard BenchmarkDotNet entry point to list or run all maintained cases:
 

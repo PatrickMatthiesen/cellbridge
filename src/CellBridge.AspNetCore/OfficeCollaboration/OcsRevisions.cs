@@ -1,16 +1,18 @@
+using System.Text.Json.Serialization;
 using CellBridge.FssHttpB.OfficeCollaboration;
 
 namespace CellBridge.AspNetCore;
 
 internal sealed partial class OcsRoom
 {
-    // Old overlays need only the changed names. The latest values and all deletions can be resolved
-    // under this room's gate, and a client older than the history receives the current dictionary.
+    // Overlays need only the changed names. Workbook checkpoints also carry the
+    // values of changed main/ entries, in key order, so peers can patch a warm index.
     private const int MaxHistory = 64;
     private const int MaxHistoryKeys = 4096;
     private const int MaxReceipts = 64;
-    private sealed record Delta(long Sequence, string[] ChangedKeys, long? LastRevision);
-    private sealed record Receipt(string RequestId, string Fingerprint, long Sequence);
+    private sealed record Delta(long Sequence, string[] ChangedKeys, long? LastRevision,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] OcsValue?[]? Workbook = null);
+    private sealed record Receipt(string RequestId, string Fingerprint, long Sequence, long Ordinal = 0);
 
     private readonly SortedDictionary<long, Delta> history = new();
     internal Dictionary<string, OcsValue> Main { get; set; } = new(StringComparer.Ordinal);
@@ -222,7 +224,10 @@ internal sealed partial class OcsRoom
                 }
                 RecordAlternate(key, Alternate.GetValueOrDefault(key));
             }
-            var next = new Delta(Sequence, changedKeys, lastRevision);
+            var workbook = publishedVersion.HasValue && Format == OcsFormats.Excel
+                ? changedKeys.Where(IsWorkbookPart).Select(key => Main.GetValueOrDefault(key)).ToArray()
+                : null;
+            var next = new Delta(Sequence, changedKeys, lastRevision, workbook);
             history.Add(Sequence, next);
             Record($"h:{Sequence}", next);
             while (history.Count > MaxHistory || history.Values.Sum(d => d.ChangedKeys.Length) > MaxHistoryKeys)
@@ -236,9 +241,8 @@ internal sealed partial class OcsRoom
 
         // Even a dictionary whose values were already current consumes its request ID.
         var member = members[participant];
-        if (member.Receipts.Count == MaxReceipts) member.Receipts.Dequeue();
-        member.Receipts.Enqueue(new(update.RequestId, update.Fingerprint, Sequence));
-        Record(ReceiptKey(participant), member.Receipts);
+        RecordReceipt(participant, member, new(update.RequestId, update.Fingerprint, Sequence,
+            checked(member.ReceiptOrdinal + 1)));
         if (update.Clock is { } clock)
         {
             var key = (clock.Client, clock.Prefix);
@@ -252,5 +256,35 @@ internal sealed partial class OcsRoom
             if (change.Value is not { } value || !member.Staged.Remove(value.BlobReference, out var blob)) continue;
             DropUpload(participant, blob);
         }
+    }
+
+    private static bool IsWorkbookPart(string name) => name.StartsWith("main/", StringComparison.Ordinal);
+
+    private bool RefreshWorkbook(long previous, uint version)
+    {
+        // A missing revision, an older journal or a page too large to include
+        // the ZIP attributes requires a fresh index. Never serve a partial patch.
+        if (previous >= Sequence || Sequence - previous > MaxHistory) return false;
+        for (long sequence = previous; sequence < Sequence;)
+        {
+            if (!history.TryGetValue(++sequence, out var delta) || delta.Sequence != sequence) return false;
+            if (delta.Workbook is not { } values)
+            {
+                if (delta.ChangedKeys.Any(IsWorkbookPart)) return false;
+                continue;
+            }
+            if (version >= ContentVersion) return false;
+            version++;
+            int i = 0;
+            foreach (var key in delta.ChangedKeys)
+            {
+                if (!IsWorkbookPart(key)) continue;
+                if (i == values.Length) return false;
+                if (values[i++] is { } value) Main[key] = value;
+                else Main.Remove(key);
+            }
+            if (i != values.Length) return false;
+        }
+        return version == ContentVersion;
     }
 }

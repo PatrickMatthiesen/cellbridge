@@ -4,7 +4,9 @@ using Microsoft.Extensions.Logging;
 
 namespace CellBridge.AspNetCore;
 
-/// <summary>Serializes local commands. The repository owns the room and arbitrates writes across hosts.</summary>
+// A writer can prepare an edit or publish a package for a long time.
+// Readers pin the same slot but only consult its committed view. The
+// registry lock protects slot lifetime and never waits on the slot locks.
 internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomRegistry.MaxRooms) : IDisposable
 {
     internal const int MaxRooms = 128;
@@ -19,24 +21,159 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
         {
             Id = id;
             Idle = new(this);
+            Mutable = new(Publish);
         }
 
         internal readonly Guid Id;
-        internal readonly SemaphoreSlim Gate = new(1, 1);
-        internal readonly OcsRoom Room = new();
+        internal readonly SemaphoreSlim Writer = new(1, 1);
+        internal readonly OcsRoom Mutable;
+        internal readonly ReaderWriterLockSlim Cache = new();
+        internal OcsRoom? Published;
         internal readonly LinkedListNode<Slot> Idle;
         internal int Users;
         internal DateTimeOffset LastUse;
+
+        private void Publish(CollaborationChange change) =>
+            Publish(change.Expected, new(change.Next, false, change.Records, change.Removed));
+
+        // The writer can also learn of a peer's commit while retrying. Only
+        // advance from the selected base. A full reload can replace an older
+        // cursor of the same epoch, but never a racing reader's newer view.
+        internal void Publish(CollaborationCursor? after, CollaborationRead read)
+        {
+            Cache.EnterWriteLock();
+            try
+            {
+                if (Published?.Cursor != after &&
+                    !(read.IsSnapshot && Published?.Cursor is { } current && read.State is { } next &&
+                      current.Epoch == next.Cursor.Epoch && current.Version < next.Cursor.Version)) return;
+                if (read.State is null)
+                {
+                    Published?.Clear();
+                    Published = null;
+                    return;
+                }
+                (Published ??= new()).ApplyCommitted(read, Mutable);
+            }
+            catch (Exception error) when (error is StorageCorruptionException or OcsCapacityException)
+            {
+                // Storage already committed. Discard a view that cannot be
+                // advanced and let the next poll fetch the authoritative pages.
+                Published?.Clear();
+                Published = null;
+            }
+            finally { Cache.ExitWriteLock(); }
+        }
     }
 
     internal sealed class Lease(OcsRoomRegistry owner, Slot slot) : IDisposable
     {
         private OcsRoomRegistry? store = owner;
-        internal OcsRoom Room => slot.Room;
+        internal OcsRoom Room => slot.Mutable;
+
+        internal void Refresh(CollaborationRead read, OcsBlobBudget budget, CancellationToken ct)
+        {
+            var after = Room.Cursor;
+            if (read.State?.Cursor == after) return;
+            Room.Refresh(read, budget, ct);
+            slot.Publish(after, read);
+        }
+
+        internal bool TryReuseManifest()
+        {
+            slot.Cache.EnterReadLock();
+            try
+            {
+                if (slot.Published is { } view) Room.ReuseManifest(view);
+                return Room.HasManifest;
+            }
+            finally { slot.Cache.ExitReadLock(); }
+        }
+
+        internal void InstallManifest(OcsManifest manifest)
+        {
+            Room.InstallManifest(manifest);
+            slot.Cache.EnterWriteLock();
+            try
+            {
+                if (slot.Published is { HasManifest: false } view && view.Cursor == Room.Cursor)
+                    view.ReuseManifest(Room);
+            }
+            finally { slot.Cache.ExitWriteLock(); }
+        }
+
         public void Dispose() => Interlocked.Exchange(ref store, null)?.Release(slot, entered: true);
     }
 
-    internal async ValueTask<Lease> EnterAsync(Guid id, CancellationToken ct)
+    // Only synchronous selection can hold this lease. The reply retains its own pages.
+    internal readonly ref struct ReadLease(Slot slot, OcsRoom room)
+    {
+        internal OcsRoom Room => room;
+        public void Dispose() => slot.Cache.ExitReadLock();
+    }
+
+    internal sealed class Reader(OcsRoomRegistry owner, Slot slot) : IDisposable
+    {
+        private OcsRoomRegistry? store = owner;
+
+        public void Dispose() => Interlocked.Exchange(ref store, null)?.Release(slot, entered: false);
+
+        internal CollaborationCursor? ReadCursor()
+        {
+            slot.Cache.EnterReadLock();
+            try { return slot.Published?.Cursor; }
+            finally { slot.Cache.ExitReadLock(); }
+        }
+
+        internal bool TryRead(CollaborationCursor? after, CollaborationRead read, OcsBlobBudget budget,
+            CancellationToken ct, out ReadLease lease, OcsPackage.ManifestLoad? loaded = null)
+        {
+            lease = default;
+            var cursor = read.State!.Cursor;
+            slot.Cache.EnterReadLock();
+            if (slot.Published is { } cached && cached.Cursor == cursor && (cached.HasManifest || loaded is null))
+            {
+                lease = new(slot, cached);
+                return true;
+            }
+            slot.Cache.ExitReadLock();
+
+            slot.Cache.EnterWriteLock();
+            try
+            {
+                var room = slot.Published ??= new();
+                // Never apply a delta to another base, or answer for a newer
+                // cursor using the grant selected for this one.
+                if (room.Cursor != cursor)
+                {
+                    if (room.Cursor != after) return false;
+                    room.Refresh(read, budget, ct, forPoll: true);
+                }
+                if (!room.HasManifest && loaded is not null) room.InstallManifest(loaded.Take());
+            }
+            catch
+            {
+                slot.Published?.Clear();
+                throw;
+            }
+            finally { slot.Cache.ExitWriteLock(); }
+
+            // Select revisions and retain response pages under a shared lock,
+            // even when several polls raced to refresh the same cursor.
+            slot.Cache.EnterReadLock();
+            if (slot.Published is { } current && current.Cursor == cursor)
+            {
+                lease = new(slot, current);
+                return true;
+            }
+            slot.Cache.ExitReadLock();
+            return false;
+        }
+    }
+
+    internal Reader OpenReader(Guid id, CancellationToken ct) => new(this, Acquire(id, ct));
+
+    private Slot Acquire(Guid id, CancellationToken ct)
     {
         Slot slot;
         lock (sync)
@@ -53,14 +190,18 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
                 rooms.Add(id, slot = new(id));
             }
             RemoveIdle(slot);
-            // Count waiters as well as the holder so the gate stays valid while
-            // admitted requests for this document are sharing it.
+            // Pin readers and queued writers too. Only an unpinned slot can be evicted.
             slot.Users++;
+            return slot;
         }
+    }
 
+    internal async ValueTask<Lease> EnterAsync(Guid id, CancellationToken ct)
+    {
+        var slot = Acquire(id, ct);
         try
         {
-            await slot.Gate.WaitAsync(ct);
+            await slot.Writer.WaitAsync(ct);
         }
         catch
         {
@@ -74,9 +215,11 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
     {
         lock (sync)
         {
-            if (entered) slot.Gate.Release();
+            if (entered) slot.Writer.Release();
             if (--slot.Users != 0) return;
-            if (disposed || slot.Room.IsEmpty) Evict(slot);
+            var room = slot.Mutable;
+            if (disposed || room.IsEmpty && (slot.Published is null or { IsEmpty: true } || slot.Published.Id == room.Id))
+                Evict(slot);
             else
             {
                 slot.LastUse = time.GetUtcNow();
@@ -90,8 +233,10 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
     {
         RemoveIdle(slot);
         rooms.Remove(slot.Id);
-        slot.Room.Clear();
-        slot.Gate.Dispose();
+        slot.Published?.Clear();
+        slot.Mutable.Clear();
+        slot.Cache.Dispose();
+        slot.Writer.Dispose();
     }
 
     private void RemoveIdle(Slot slot)
@@ -124,7 +269,9 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             while (node is not null)
             {
                 var next = node.Next;
-                if (node.Value.LastUse <= cutoff || node.Value.Room.Count == 0) Evict(node.Value);
+                var slot = node.Value;
+                if (slot.LastUse <= cutoff || slot.Mutable.Count == 0 && slot.Published is null or { Count: 0 })
+                    Evict(slot);
                 node = next;
             }
         }
@@ -175,7 +322,12 @@ internal sealed partial class OcsRoom
         internal Renewal? Retry { get; set; }
         internal Dictionary<string, OcsBlob> Staged { get; } = new(StringComparer.Ordinal);
         internal Dictionary<(Guid Client, Guid Prefix), long> Clocks { get; } = [];
-        internal Queue<Receipt> Receipts { get; } = new();
+        internal Dictionary<int, Receipt> ReceiptSlots { get; } = [];
+        internal long ReceiptOrdinal { get; set; }
+        internal Receipt[]? LegacyReceipts { get; set; }
+        internal IEnumerable<Receipt> Receipts => LegacyReceipts is { } legacy
+            ? legacy.TakeLast(MaxReceipts - ReceiptSlots.Count).Concat(ReceiptSlots.Values)
+            : ReceiptSlots.Values;
     }
 
     private int stagedBytes;
@@ -190,6 +342,8 @@ internal sealed partial class OcsRoom
     internal long Sequence { get; private set; }
     internal int Count => members.Count;
     internal bool IsEmpty => Count == 0 && !Pending;
+    internal bool HasManifest => Main.Count != 0 || Word is not null;
+    internal bool NeedsRenewalAcknowledgement(string participant) => members.GetValueOrDefault(participant)?.Retry is not null;
 
     internal bool CanWrite(string participant) => members[participant].CanWrite;
 
@@ -229,7 +383,8 @@ internal sealed partial class OcsRoom
         participants.Remove((member.Ticket, member.ClientId));
         deadlines.Remove((member.Expires, participant));
         Remove(PendingCollaborationRead.MemberPrefix + participant);
-        if (member.Receipts.Count != 0) Remove(ReceiptKey(participant));
+        if (member.LegacyReceipts is not null) Remove(LegacyReceiptKey(participant));
+        foreach (var slot in member.ReceiptSlots.Keys) Remove(ReceiptKey(participant, slot));
         foreach (var blob in member.Staged.Values)
             DropUpload(participant, blob);
     }
@@ -242,7 +397,9 @@ internal sealed partial class OcsRoom
         blob.Dispose();
     }
 
-    internal void Clear()
+    internal void Clear() => Reset(keepManifest: false);
+
+    private void Reset(bool keepManifest)
     {
         foreach (var member in members.Values)
             foreach (var blob in member.Staged.Values) blob.Dispose();
@@ -251,7 +408,7 @@ internal sealed partial class OcsRoom
         deadlines.Clear();
         stagedBytes = stagedCount = 0;
         ClearAlternates();
-        ReleaseManifest();
+        if (!keepManifest) ReleaseManifest();
         pendingSince = lastWordEdit = null;
         history.Clear();
         lastRevision = indexSavedRevision = null;

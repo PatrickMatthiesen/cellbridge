@@ -9,7 +9,14 @@ internal static partial class OcsWordBinaryWriter
     private const int TextOffset = 4 * PageSize;
     private static readonly UnicodeEncoding Utf16 = new(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true);
 
-    internal static void Write(OcsWordDocument document, OcsWordOutput output, CancellationToken ct)
+    internal delegate void WritePrepared(OcsWordOutput output, CancellationToken ct);
+
+    internal static void Write(OcsWordDocument document, OcsWordOutput output, CancellationToken ct) =>
+        Prepare(document, ct)(output, ct);
+
+    // Check eligibility and compute the formatting page boundaries without
+    // emitting any streams. The caller must keep the validated model unchanged.
+    internal static WritePrepared Prepare(OcsWordDocument document, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         ValidateSection(document.Section);
@@ -35,18 +42,24 @@ internal static partial class OcsWordBinaryWriter
             throw new InvalidDataException("The generated Word binary streams exceed the supported size.");
         ct.ThrowIfCancellationRequested();
 
-        WriteFib(output.Body, wordLength, textEnd, characterCount, layout, document.Defaults, paragraphs.Length,
-            fonts.ByteLength);
-        WriteText(output.Body, paragraphs, ct);
-        WriteZeros(output.Body, firstChpxPage * PageSize - textEnd);
-        WriteChpxPages(paragraphs, fonts, null, output.Body, ct);
-        WritePapxPages(paragraphs, null, output.Body, ct);
-        WriteSection(output.Body, document.Section);
+        return Emit;
 
-        ct.ThrowIfCancellationRequested();
-        using var table = new BinaryWriter(output.Table, Utf16, leaveOpen: true);
-        WriteTable(table, characterCount, sectionOffset, chpxEnds, firstChpxPage, papxEnds, firstPapxPage);
-        WriteExternalParts(output, document.Defaults, fonts, documentId, paragraphs, reservedIds, ct);
+        void Emit(OcsWordOutput output, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            WriteFib(output.Body, wordLength, textEnd, characterCount, layout, document.Defaults, paragraphs.Length,
+                fonts.ByteLength);
+            WriteText(output.Body, paragraphs, cancellationToken);
+            WriteZeros(output.Body, firstChpxPage * PageSize - textEnd);
+            WriteChpxPages(paragraphs, fonts, null, output.Body, cancellationToken);
+            WritePapxPages(paragraphs, null, output.Body, cancellationToken);
+            WriteSection(output.Body, document.Section);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            using var table = new BinaryWriter(output.Table, Utf16, leaveOpen: true);
+            WriteTable(table, characterCount, sectionOffset, chpxEnds, firstChpxPage, papxEnds, firstPapxPage);
+            WriteExternalParts(output, document.Defaults, fonts, documentId, paragraphs, reservedIds, cancellationToken);
+        }
     }
 
     private static (int Characters, HashSet<uint> ReservedIds) Validate(OcsWordParagraph[] paragraphs, FontCatalog fonts,

@@ -4,6 +4,8 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
+internal sealed record OfficeCollaborationAdmission(CellBridgeActor Actor, CollaborationControl Control);
+
 internal sealed record OfficeCollaborationScope(Guid Resource, long Generation, uint ContentVersion,
     DocumentAuthorizationBinding? Policy, string Path, DateTimeOffset Expires, CollaborationChange Change,
     Func<ulong, ValueTask<bool>> PrepareResponseAsync)
@@ -47,9 +49,10 @@ public sealed partial class CellBridgeDocumentService
         OfficeCollaborationOptions?.EnableOfficeCollaboration == true &&
         OfficeDocumentFormat.ForPath(path)?.Extension is ".xlsx" or ".pptx";
 
-    internal async ValueTask<(OfficeRealTimeAdmission Admission, DocumentAccess Access)?> AuthorizeOfficeCollaborationAsync(Guid resourceId,
+    internal async ValueTask<(OfficeCollaborationAdmission Admission, DocumentAccess Access)?> AuthorizeOfficeCollaborationAsync(Guid resourceId,
         long lifecycleGeneration, CellBridgeActor actor, CancellationToken cancellationToken,
-        DocumentAccess requiredAccess = DocumentAccess.None, Func<DocumentHead, bool>? matchesTicket = null)
+        DocumentAccess requiredAccess = DocumentAccess.None, Func<DocumentHead, bool>? matchesTicket = null,
+        CollaborationControl? selectedControl = null)
     {
         // Discovery probes both capabilities unless the host has already capped the actor at read.
         var requested = requiredAccess == DocumentAccess.None && actor.AccessLimit?.Access == DocumentAccess.Read
@@ -57,7 +60,9 @@ public sealed partial class CellBridgeDocumentService
         var required = DocumentAccess.Read | requiredAccess;
         for (var attempt = 0; attempt < 4; attempt++)
         {
-            var observed = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
+            var observed = selectedControl ??
+                await ReadControlAsync().ConfigureAwait(false);
+            selectedControl = null;
             if (!MatchesDocument(observed)) return null;
 
             var authorized = await AuthorizeActorAsync(actor, observed.Head, requested, cancellationToken,
@@ -66,18 +71,26 @@ public sealed partial class CellBridgeDocumentService
             // Stored grants and immutable policies are evaluated entirely from the
             // observed snapshot. Only an external authority can await a separate decision.
             var current = SupportsOfficeRealTimeSnapshots ? observed :
-                await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
+                await ReadControlAsync().ConfigureAwait(false);
             if (!MatchesDocument(current)) return null;
             if (!SameAuthorizationState(observed.Head, current.Head)) continue;
             var access = Access(authorized, current.Head);
             if ((access & required) != required) return null;
 
-            return (new(authorized, DocumentControlReducer.ExpireForPublication(current).Current), access);
+            var active = DocumentControlReducer.ActiveCoordination(current.Coordination, current.UtcNow);
+            return (new(authorized, current with { Coordination = active }), access);
         }
 
         throw new OfficeRealTimeAdmissionBusyException();
 
-        bool MatchesDocument([NotNullWhen(true)] DocumentControlRead? read) => read is { Head.IsDeleted: false } &&
+        async ValueTask<CollaborationControl?> ReadControlAsync()
+        {
+            var read = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
+            return read is null ? null : new(read.Head, read.UtcNow, read.Coordination,
+                read.Partitions.FirstOrDefault(p => p.Kind == 0)?.Knowledge);
+        }
+
+        bool MatchesDocument([NotNullWhen(true)] CollaborationControl? read) => read is { Head.IsDeleted: false } &&
             read.Head.ResourceId == resourceId && read.Head.LifecycleGeneration == lifecycleGeneration &&
             SupportsOfficeCollaboration(read.Head) && (matchesTicket is null || matchesTicket(read.Head));
     }

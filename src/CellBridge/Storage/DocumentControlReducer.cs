@@ -43,22 +43,32 @@ public static class DocumentControlReducer
     {
         var now = current.UtcNow;
         var state = current.Coordination;
-        if (!current.Editors.Any(editor => editor.ExpiresUtc <= now) &&
-            !state.SchemaOwners.Any(lease => lease.ExpiresUtc <= now) &&
-            (state.Exclusive is null || state.Exclusive.ExpiresUtc > now) &&
-            (state.HostLock is null || state.HostLock.ExpiresUtc > now)) return new(current, false);
+        if (!current.Editors.Any(editor => editor.ExpiresUtc <= now) && !HasExpiredLease(state, now))
+            return new(current, false);
         var document = StoredDocument.RestoreControl(current);
+        var coordination = CoordinationFencing.Capture(state, RemoveExpiredLeases(state, now));
+        return Finish(current, document.CaptureControl(current, coordination));
+    }
+
+    // OCS admission needs live leases without projecting editor metadata.
+    internal static CoordinationState ActiveCoordination(CoordinationState state, DateTime now) =>
+        HasExpiredLease(state, now) ? RemoveExpiredLeases(state, now) : state;
+
+    private static bool HasExpiredLease(CoordinationState state, DateTime now) =>
+        state.SchemaOwners.Any(lease => lease.ExpiresUtc <= now) ||
+        state.Exclusive?.ExpiresUtc <= now || state.HostLock?.ExpiresUtc <= now;
+
+    private static CoordinationState RemoveExpiredLeases(CoordinationState state, DateTime now)
+    {
         var owners = state.SchemaOwners.Where(lease => lease.ExpiresUtc > now).ToImmutableArray();
         var clients = state.CoauthorClients.Where(client => owners.Any(lease => SameClient(lease.Client, client))).ToImmutableArray();
-        var coordination = state with
+        return state with
         {
             SchemaOwners = owners, SchemaId = owners.IsEmpty ? null : state.SchemaId,
             Exclusive = state.Exclusive is { } exclusive && exclusive.ExpiresUtc > now ? exclusive : null,
             HostLock = state.HostLock is { } host && host.ExpiresUtc > now ? host : null,
             CoauthorClients = clients, CoauthorTransitionPending = state.CoauthorTransitionPending && !clients.IsEmpty,
         };
-        coordination = CoordinationFencing.Capture(state, coordination);
-        return Finish(current, document.CaptureControl(current, coordination));
     }
 
     public static DocumentAccess Access(DocumentControlRead current, DocumentActorAdmission admission) => Access(current.Head, admission);
