@@ -1039,6 +1039,15 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                 eligible.Add(recipient);
             }
             if (eligible.Count == 0) continue;
+
+            OfficeRealTimeBackplaneMembersResult? confirmationMembers = null;
+            async ValueTask ObserveBeforeConfirmationAsync(CancellationToken token)
+            {
+                confirmationMembers = null;
+                token.ThrowIfCancellationRequested();
+                confirmationMembers = await _backplane.ObserveMembersAsync(room.Key, ids, token).ConfigureAwait(false);
+            }
+
             long authorizationGeneration;
             List<OfficeRealTimeTicketCheck> checks;
             bool[] allowed;
@@ -1050,7 +1059,8 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                 if (requiresSender) checks.Add(new(currentSender!.Ticket, item.Kind == "notification" ? DocumentAccess.Write : DocumentAccess.Read, true));
                 checks.AddRange(eligible.Select(x => new OfficeRealTimeTicketCheck(x.Member.Ticket, DocumentAccess.Read, serverNotification)));
                 authorizationGeneration = _backplane.Generation;
-                allowed = await _authorizer.AuthorizeTogetherAsync(checks, cancellationToken).ConfigureAwait(false);
+                allowed = await _authorizer.AuthorizeTogetherAsync(checks, cancellationToken,
+                    serverNotification ? ObserveBeforeConfirmationAsync : null).ConfigureAwait(false);
                 if (allowed.Length != checks.Count) { InvalidateRoom(room); return false; }
                 senderAllowed = !requiresSender || allowed[0] && !IsExpired(currentSender!.Ticket);
                 if (senderAllowed) break;
@@ -1073,13 +1083,11 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             }
             if (serverNotification)
             {
-                // Authorization can outlast a Redis lease or a membership change.
-                // Recheck the same bounded batch before using the authorization results.
                 cancellationToken.ThrowIfCancellationRequested();
-                var refreshed = await _backplane.ObserveMembersAsync(room.Key, ids, cancellationToken).ConfigureAwait(false);
-                if (refreshed.Status != OfficeRealTimeBackplaneStatus.Ok || refreshed.Epoch != room.Epoch)
+                if (confirmationMembers is not { Status: OfficeRealTimeBackplaneStatus.Ok } ||
+                    confirmationMembers.Epoch != room.Epoch)
                 { InvalidateRoom(room); return false; }
-                observed = refreshed.Members.ToDictionary(member => member.Incarnation);
+                observed = confirmationMembers.Members.ToDictionary(member => member.Incarnation);
             }
             sends.Clear();
             for (int index = 0; index < eligible.Count; index++)

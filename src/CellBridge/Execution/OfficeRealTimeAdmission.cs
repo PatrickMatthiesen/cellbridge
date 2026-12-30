@@ -15,7 +15,8 @@ public sealed partial class CellBridgeDocumentService
     internal bool SupportsOfficeRealTimeSnapshots => _externalAuthorization is null && _access is null;
 
     internal async ValueTask<bool[]> AuthorizeOfficeRealTimeTogetherAsync(Guid resourceId, long generation,
-        IReadOnlyList<OfficeRealTimeAccessCheck> checks, CancellationToken cancellationToken)
+        IReadOnlyList<OfficeRealTimeAccessCheck> checks, CancellationToken cancellationToken,
+        Func<CancellationToken, ValueTask>? beforeConfirmation = null)
     {
         if (!SupportsOfficeRealTimeSnapshots)
             throw new NotSupportedException("Office RTC requires stored grants or an immutable versioned authorization policy without a legacy access evaluator.");
@@ -43,6 +44,11 @@ public sealed partial class CellBridgeDocumentService
                 }
             }
             catch (Exception) { return denied; }
+
+            // The Redis observation falls between two fresh document reads, outside
+            // repository guards. A state or authority change retries both stores.
+            if (beforeConfirmation is not null)
+                await beforeConfirmation(cancellationToken).ConfigureAwait(false);
 
             var current = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
             if (current is null || current.Head.IsDeleted || current.Head.LifecycleGeneration != generation) return denied;

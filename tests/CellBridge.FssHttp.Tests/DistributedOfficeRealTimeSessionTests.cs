@@ -345,11 +345,11 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
     }
 
     private static async Task<Connected> Connect(DistributedOfficeRealTimeSessionStore store, Guid resource, string subject,
-        DocumentAccessLimit? accessLimit = null)
+        DocumentAccessLimit? accessLimit = null, Guid? clientId = null)
     {
         var ticket = new OfficeRealTimeTicket(resource, 1,
             new CellBridgeActor(new SubjectIdentity(subject, subject, subject)) { AccessLimit = accessLimit },
-            Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(2));
+            clientId ?? Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(2));
         var context = new FakeHubCallerContext(Guid.NewGuid().ToString("N"));
         Assert.True(await store.ConnectAsync(ticket, context, CancellationToken.None));
         var field = typeof(DistributedOfficeRealTimeSessionStore).GetField("_connections", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -378,9 +378,14 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         internal Func<OfficeRealTimeTicket, DocumentAccess, bool>? Check { get; init; }
         public ValueTask<bool> AuthorizeAsync(OfficeRealTimeTicket ticket, DocumentAccess access,
             bool requireOwnedClient, CancellationToken cancellationToken) => ValueTask.FromResult(Check?.Invoke(ticket, access) ?? true);
-        public ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
-            CancellationToken cancellationToken) => Batch is { } batch ? new(batch(checks)) :
-                ValueTask.FromResult(checks.Select(check => Check?.Invoke(check.Ticket, check.RequiredAccess) ?? true).ToArray());
+        public async ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
+            CancellationToken cancellationToken, Func<CancellationToken, ValueTask>? beforeConfirmation = null)
+        {
+            var allowed = Batch is { } batch ? await batch(checks) :
+                checks.Select(check => Check?.Invoke(check.Ticket, check.RequiredAccess) ?? true).ToArray();
+            if (beforeConfirmation is not null) await beforeConfirmation(cancellationToken);
+            return allowed;
+        }
     }
 
     private sealed class FakeBackplane : IOfficeRealTimeBackplane, IOfficeRealTimeBackplaneWakeSource
@@ -396,6 +401,7 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         internal TaskCompletionSource FourReadsStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int _readCalls;
         internal int Observations;
+        internal Func<int, Task>? BeforeObservation { get; set; }
         public long Generation { get; set; } = 1;
         public bool IsHealthy => true;
         public event Action<OfficeRealTimeRoomKey>? RoomChanged;
@@ -443,12 +449,13 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
                 _sequence, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), events, false, false);
         }
 
-        public Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,
+        public async Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,
             CancellationToken cancellationToken)
         {
-            Interlocked.Increment(ref Observations);
-            return Task.FromResult(new OfficeRealTimeBackplaneMembersResult(
-                OfficeRealTimeBackplaneStatus.Ok, Epoch, _members.Values.Where(x => x.Room == room).ToArray(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+            int observation = Interlocked.Increment(ref Observations);
+            if (BeforeObservation is { } before) await before(observation);
+            return new OfficeRealTimeBackplaneMembersResult(
+                OfficeRealTimeBackplaneStatus.Ok, Epoch, _members.Values.Where(x => x.Room == room).ToArray(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
 
         public async Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,

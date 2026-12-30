@@ -607,7 +607,8 @@ public sealed class OfficeClassicSignalRLifecycleTests
             bool requireOwnedClient, CancellationToken cancellationToken) => ValueTask.FromResult(true);
 
         public ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
-            CancellationToken cancellationToken) => ValueTask.FromResult(checks.Select(_ => true).ToArray());
+            CancellationToken cancellationToken, Func<CancellationToken, ValueTask>? beforeConfirmation = null) =>
+            ValueTask.FromResult(checks.Select(_ => true).ToArray());
     }
 
     internal sealed class ManualClock : TimeProvider

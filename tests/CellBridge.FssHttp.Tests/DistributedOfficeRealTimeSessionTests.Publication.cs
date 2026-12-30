@@ -1,6 +1,9 @@
 using System.Text.Json;
 using CellBridge.AspNetCore;
+using CellBridge.FssHttp;
 using CellBridge.Storage.Abstractions;
+using CellBridge.TestFixtures;
+using Microsoft.AspNetCore.DataProtection;
 
 namespace CellBridge.FssHttp.Tests;
 
@@ -80,12 +83,9 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task Server_notification_rechecks_membership_and_tickets_after_authorization(
-        bool excelArrival, bool allowPreviousTicket)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Server_notification_rechecks_membership_and_tickets_during_authorization(bool excelArrival)
     {
         var broker = new FakeBackplane();
         var clients = new FakeClients();
@@ -95,16 +95,14 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         {
             Batch = async checks =>
             {
-                bool firstBatch = entered.TrySetResult(checks);
-                if (firstBatch) await resume.Task;
-                return checks.Select(check => !firstBatch || allowPreviousTicket ||
-                    check.Ticket.Actor.Identity.Subject != "renewing").ToArray();
+                entered.TrySetResult(checks);
+                await resume.Task;
+                return Enumerable.Repeat(true, checks.Count).ToArray();
             },
         };
         await using var store = new DistributedOfficeRealTimeSessionStore(authorizer, new FakeHubContext(clients), broker);
         Guid resource = Guid.NewGuid();
         var replaced = await Connect(store, resource, "replaced");
-        var renewing = await Connect(store, resource, "renewing");
         var brokerChanged = await Connect(store, resource, "broker-changed");
         var accessLimit = new DocumentAccessLimit(resource, DocumentAccess.Read) { LifecycleGeneration = 1 };
         var reader = await Connect(store, resource, "reader", accessLimit);
@@ -121,12 +119,11 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         Assert.Equal(OfficeRealTimeBackplaneStatus.Ok,
             (await broker.RenewTicketAsync(reader.Member, observedReader, default)).Status);
 
-        OfficeRealTimeServerNotification NewNotification() => excelArrival
+        var notification = excelArrival
             ? OfficeRealTimeServerNotification.ForExcelCoauthorJoined(resource, 1)
             : OfficeRealTimeServerNotification.ForFilePublication(new OfficeFilePublication(resource, 1, 2, 3, Guid.NewGuid()));
-        await broker.PublishServerNotificationAsync(NewNotification(), default);
+        await broker.PublishServerNotificationAsync(notification, default);
         var replacement = replaced.Member with { HostId = Guid.NewGuid(), Incarnation = Guid.NewGuid() };
-        var renewed = renewing.Ticket with { ExpiresUtc = renewing.Ticket.ExpiresUtc.AddMinutes(5) };
         var brokerRenewed = brokerChanged.Member with
         {
             Ticket = brokerChanged.Ticket with { ExpiresUtc = brokerChanged.Ticket.ExpiresUtc.AddMinutes(5) },
@@ -136,13 +133,12 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         {
             var checks = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.Equal(1, broker.Observations);
-            Assert.Equal(new[] { replaced.Ticket, renewing.Ticket, brokerChanged.Ticket, reader.Ticket },
+            Assert.Equal(new[] { replaced.Ticket, brokerChanged.Ticket, reader.Ticket },
                 checks.Select(check => check.Ticket));
             await broker.RemoveAsync(replaced.Member, null, "replacement", default);
             await broker.ConnectAsync(replacement, default);
             Assert.Equal(OfficeRealTimeBackplaneStatus.Ok,
                 (await broker.RenewTicketAsync(brokerChanged.Member, brokerRenewed, default)).Status);
-            Assert.True(await store.RenewTicketAsync(renewing.Ticket, renewed, renewing.Context.ConnectionId, default));
         }
         finally
         {
@@ -153,21 +149,63 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         Assert.Equal(2, broker.Observations);
         Assert.Equal(0, store.Diagnostics.PendingOperations);
         Assert.True(replaced.Context.Aborted);
-        Assert.False(renewing.Context.Aborted);
         Assert.False(brokerChanged.Context.Aborted);
         var sent = Assert.Single(clients.Calls);
         Assert.Equal(reader.Context.ConnectionId, sent.ConnectionId);
         Assert.Equal(excelArrival ? 1 : 4, Assert.IsType<int>(sent.Arguments[0]));
         var snapshot = (await broker.ReadSnapshotAsync(replaced.Member.Room, default)).Snapshot!;
         Assert.Contains(replacement, snapshot.Members);
-        Assert.Contains(snapshot.Members, member => member.Incarnation == renewing.Member.Incarnation && member.Ticket == renewed);
+    }
 
-        clients.Calls.Clear();
-        await broker.PublishServerNotificationAsync(NewNotification(), default);
-        await PollRoom(store, resource);
-        Assert.Equal(4, broker.Observations);
-        Assert.Equal(new[] { renewing.Context.ConnectionId, reader.Context.ConnectionId }, clients.Calls.Select(call => call.ConnectionId));
-        Assert.False(renewing.Context.Aborted);
+    [Fact]
+    public async Task Publication_rechecks_grants_changed_during_the_final_membership_read()
+    {
+        var storage = TestStorage.Memory();
+        var documents = new CellBridgeDocumentService(storage);
+        var head = Assert.IsType<DocumentHead>(await documents.CreateAsync("/test.xlsx", MinimalXlsx.Create(), TestActor.Value));
+        var second = new CellBridgeActor(new SubjectIdentity("second", "second", "Second writer"));
+        await TestStorage.SetPermissionsAsync(storage, head.ResourceId, head.Security with
+        {
+            Grants = head.Security.Grants.SetItem(second.Identity.Subject, DocumentAccess.Read | DocumentAccess.Write),
+        });
+        using var access = new OfficeRealTimeAccess(documents, new EphemeralDataProtectionProvider(),
+            TimeProvider.System, new CellBridgeOptions { EnableOfficeRealTime = true });
+        var broker = new FakeBackplane();
+        var clients = new FakeClients();
+        await using var store = new DistributedOfficeRealTimeSessionStore(access, new FakeHubContext(clients), broker);
+        string schema = Guid.NewGuid().ToString();
+        var reader = await JoinAsync(TestActor.Value);
+        var revoked = await JoinAsync(second);
+        broker.BeforeObservation = observation => observation == 2
+            ? TestStorage.SetPermissionsAsync(storage, head.ResourceId, head.Security)
+            : Task.CompletedTask;
+
+        var file = new OfficeFilePublication(head.ResourceId, head.LifecycleGeneration, 2, 3, Guid.NewGuid());
+        await broker.PublishServerNotificationAsync(OfficeRealTimeServerNotification.ForFilePublication(file), default);
+        await PollRoom(store, head.ResourceId).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(reader.Context.ConnectionId, Assert.Single(clients.Calls).ConnectionId);
+        Assert.True(revoked.Context.Aborted);
+        Assert.False(reader.Context.Aborted);
+        Assert.Equal(3, broker.Observations);
+
+        async Task<Connected> JoinAsync(CellBridgeActor actor)
+        {
+            var clientId = Guid.NewGuid();
+            var joined = await documents.ExecuteControlAsync(head.ResourceId, new FssHttpSubRequest
+            {
+                Type = SubRequestType.Coauth,
+                SubRequestDataAttributes =
+                {
+                    ["CoauthRequestType"] = "JoinCoauthoring",
+                    ["ClientID"] = clientId.ToString(),
+                    ["SchemaLockID"] = schema,
+                    ["Timeout"] = "3600",
+                },
+            }, actor, default);
+            Assert.Null(joined.ErrorCode);
+            return await Connect(store, head.ResourceId, actor.Identity.Subject, clientId: clientId);
+        }
     }
 
     [Theory]

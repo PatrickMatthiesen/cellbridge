@@ -974,7 +974,7 @@ public sealed partial class OfficeRealTimeHubTests
         }
 
         public async ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, Func<CancellationToken, ValueTask>? beforeConfirmation = null)
         {
             BatchSizes.Add(checks.Count);
             if (BeforeAuthorization is { } before)
