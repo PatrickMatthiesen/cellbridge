@@ -80,6 +80,97 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Server_notification_rechecks_membership_and_tickets_after_authorization(
+        bool excelArrival, bool allowPreviousTicket)
+    {
+        var broker = new FakeBackplane();
+        var clients = new FakeClients();
+        var entered = new TaskCompletionSource<IReadOnlyList<OfficeRealTimeTicketCheck>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var authorizer = new AllowAllAuthorizer
+        {
+            Batch = async checks =>
+            {
+                bool firstBatch = entered.TrySetResult(checks);
+                if (firstBatch) await resume.Task;
+                return checks.Select(check => !firstBatch || allowPreviousTicket ||
+                    check.Ticket.Actor.Identity.Subject != "renewing").ToArray();
+            },
+        };
+        await using var store = new DistributedOfficeRealTimeSessionStore(authorizer, new FakeHubContext(clients), broker);
+        Guid resource = Guid.NewGuid();
+        var replaced = await Connect(store, resource, "replaced");
+        var renewing = await Connect(store, resource, "renewing");
+        var brokerChanged = await Connect(store, resource, "broker-changed");
+        var accessLimit = new DocumentAccessLimit(resource, DocumentAccess.Read) { LifecycleGeneration = 1 };
+        var reader = await Connect(store, resource, "reader", accessLimit);
+        var observedReader = reader.Member with
+        {
+            Ticket = reader.Ticket with
+            {
+                Actor = reader.Ticket.Actor with
+                {
+                    AccessLimit = new DocumentAccessLimit(resource, DocumentAccess.Read) { LifecycleGeneration = 1 },
+                },
+            },
+        };
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Ok,
+            (await broker.RenewTicketAsync(reader.Member, observedReader, default)).Status);
+
+        OfficeRealTimeServerNotification NewNotification() => excelArrival
+            ? OfficeRealTimeServerNotification.ForExcelCoauthorJoined(resource, 1)
+            : OfficeRealTimeServerNotification.ForFilePublication(new OfficeFilePublication(resource, 1, 2, 3, Guid.NewGuid()));
+        await broker.PublishServerNotificationAsync(NewNotification(), default);
+        var replacement = replaced.Member with { HostId = Guid.NewGuid(), Incarnation = Guid.NewGuid() };
+        var renewed = renewing.Ticket with { ExpiresUtc = renewing.Ticket.ExpiresUtc.AddMinutes(5) };
+        var brokerRenewed = brokerChanged.Member with
+        {
+            Ticket = brokerChanged.Ticket with { ExpiresUtc = brokerChanged.Ticket.ExpiresUtc.AddMinutes(5) },
+        };
+        var dispatch = PollRoom(store, resource);
+        try
+        {
+            var checks = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(1, broker.Observations);
+            Assert.Equal(new[] { replaced.Ticket, renewing.Ticket, brokerChanged.Ticket, reader.Ticket },
+                checks.Select(check => check.Ticket));
+            await broker.RemoveAsync(replaced.Member, null, "replacement", default);
+            await broker.ConnectAsync(replacement, default);
+            Assert.Equal(OfficeRealTimeBackplaneStatus.Ok,
+                (await broker.RenewTicketAsync(brokerChanged.Member, brokerRenewed, default)).Status);
+            Assert.True(await store.RenewTicketAsync(renewing.Ticket, renewed, renewing.Context.ConnectionId, default));
+        }
+        finally
+        {
+            resume.TrySetResult();
+            await dispatch.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+
+        Assert.Equal(2, broker.Observations);
+        Assert.Equal(0, store.Diagnostics.PendingOperations);
+        Assert.True(replaced.Context.Aborted);
+        Assert.False(renewing.Context.Aborted);
+        Assert.False(brokerChanged.Context.Aborted);
+        var sent = Assert.Single(clients.Calls);
+        Assert.Equal(reader.Context.ConnectionId, sent.ConnectionId);
+        Assert.Equal(excelArrival ? 1 : 4, Assert.IsType<int>(sent.Arguments[0]));
+        var snapshot = (await broker.ReadSnapshotAsync(replaced.Member.Room, default)).Snapshot!;
+        Assert.Contains(replacement, snapshot.Members);
+        Assert.Contains(snapshot.Members, member => member.Incarnation == renewing.Member.Incarnation && member.Ticket == renewed);
+
+        clients.Calls.Clear();
+        await broker.PublishServerNotificationAsync(NewNotification(), default);
+        await PollRoom(store, resource);
+        Assert.Equal(4, broker.Observations);
+        Assert.Equal(new[] { renewing.Context.ConnectionId, reader.Context.ConnectionId }, clients.Calls.Select(call => call.ConnectionId));
+        Assert.False(renewing.Context.Aborted);
+    }
+
+    [Theory]
     [InlineData("method")]
     [InlineData("resource")]
     [InlineData("lifecycle")]

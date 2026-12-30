@@ -25,24 +25,37 @@ internal sealed class OcsExcelPublisher(StorageProvider provider, ICollaboration
             bool opening = (edit.Previous is not null || control.Coordination.CoauthorTransitionPending) &&
                 control.Editors.Any(e => e.ClientId != writer && e.AsEditor && e.ExpiresUtc > control.UtcNow &&
                     e.Metadata.Count != 0);
-            for (int attempt = 0; ; attempt++)
+            int waits = 0, collisions = 0;
+            while (true)
             {
-                if (attempt != 0) await Task.Delay(TimeSpan.FromMilliseconds(75 << (attempt - 1)), ct);
-                using var lease = await registry.EnterAsync(head.ResourceId, ct);
-                var room = lease.Room;
-                var read = await repository.ReadCollaborationAsync(head.ResourceId, room.Cursor, ct);
-                if (read.State is { Pending: true }) return null;
-                try { lease.Refresh(read, budget, ct); }
-                catch
+                // A projection needs only committed parts and members. The poll
+                // view omits private staged uploads and past response pages.
+                using (var reader = registry.OpenReader(head.ResourceId, ct))
                 {
-                    room.Clear();
-                    throw;
+                    var after = reader.ReadCursor();
+                    var read = repository is ICollaborationSnapshotRepository snapshots
+                        ? (await snapshots.ReadCollaborationPollAsync(head.ResourceId, after, ct))?.Room
+                        : await repository.ReadCollaborationAsync(head.ResourceId, after, ct);
+                    if (read is null || read.State is { Pending: true }) return null;
+                    if (read.State is not null)
+                    {
+                        if (!reader.TryRead(after, read, budget, ct, out var lease))
+                        {
+                            if (++collisions == 4) return null;
+                            continue;
+                        }
+                        using (lease)
+                        {
+                            var room = lease.Room;
+                            if (!room.Matches(head) || room.Format != OcsFormats.Excel) return null;
+                            var now = time.GetUtcNow();
+                            if (room.ActiveExcelWriter(control, writer, now) is { } excel)
+                                return room.PrepareExcelEdit(edit, excel, candidate.Entries.Length, budget, now, ct);
+                        }
+                    }
                 }
-                if (!room.IsEmpty && (!room.Matches(head) || room.Format != OcsFormats.Excel)) return null;
-                var now = time.GetUtcNow();
-                if (room.ActiveExcelWriter(control, writer, now) is { } excel)
-                    return room.PrepareExcelEdit(edit, excel, candidate.Entries.Length, budget, now, ct);
-                if (!opening || attempt == 3) return null;
+                if (!opening || waits == 3) return null;
+                await Task.Delay(TimeSpan.FromMilliseconds(75 << waits++), ct);
             }
         }
         catch (Exception error) when (error is OcsCapacityException or OcsUnsupportedException or XmlException)
@@ -56,24 +69,25 @@ internal sealed class OcsExcelPublisher(StorageProvider provider, ICollaboration
 
 internal sealed partial class OcsRoom
 {
-    private sealed record ExcelBaseline(long Sequence, DateTime? WriterJoinedUtc);
+    private sealed record ExcelBaseline(long Sequence, DateTime? WriterJoinedUtc, long StateVersion);
     private long? excelBase;
 
-    internal bool NeedsExcelBaseline(OcsCommand command)
+    internal bool NeedsExcelBaseline(OcsCommand command, long stateVersion)
     {
         if (Format != OcsFormats.Excel || command.Operation != "GET_REVISION") return false;
-        // A full read after a projected edit replaces the original merge base.
-        // Repeated reads of the same workbook and ordinary overlays stay on the
-        // committed view even when a checkpoint is stalled on the writer.
-        var prior = members[command.Participant].Baseline;
-        if (prior is not null && (excelBase is null || prior.Sequence > excelBase)) return false;
+        // A full read replaces the merge base after a projected edit. The
+        // editor can also obtain or replace its lease without rejoining OCS.
+        // Unchanged reads and overlays stay on the committed view.
+        var member = members[command.Participant];
+        if (member.Baseline is { } prior && (excelBase is null || prior.Sequence > excelBase) &&
+            (!member.CanWrite || prior.StateVersion == stateVersion)) return false;
         return !IsOverlay(OcsControl.ReadBase(command.Control.RootElement)?.SequenceNumber);
     }
 
-    internal void RecordExcelBaseline(string participant, DateTime? joined)
+    internal void RecordExcelBaseline(string participant, DateTime? joined, long stateVersion)
     {
         var member = members[participant];
-        var baseline = new ExcelBaseline(Sequence, joined);
+        var baseline = new ExcelBaseline(Sequence, joined, stateVersion);
         if (member.Baseline == baseline) return;
         member.Baseline = baseline;
         RecordMember(participant);

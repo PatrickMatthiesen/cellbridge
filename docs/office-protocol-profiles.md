@@ -178,7 +178,8 @@ from revision streams.
 #### Excel cell edits from other writers
 
 With RTC and OCS enabled, a second writer joining an `.xlsx` file can
-wake the first writer through `updateNotification(1, "")`. Excel can then
+wake the first writer through `updateNotification(1, "")`. The server counts
+only unexpired coauthor leases before the join. Excel can then
 join OCS and request the current workbook. A browser save participates as
 a coauthor only for the write. It leaves an existing Office transition
 alone. Without a live merge the browser still uses the per-lease refresh
@@ -197,9 +198,11 @@ shared string contents falls back to ordinary file publication.
 
 The room needs a writer who fetched the full dictionary under the matching
 editor and schema lease. The server checks the response size before recording
-that read. Repeated reads of the same workbook and ordinary revision polls
-do not record another merge base. For an initial edit or a pending transition,
-the server allows up to three short waits totaling 525 ms for that first read,
+that read. A full read after a change to the document state checks the
+writer's leases again, including leases acquired or replaced after joining
+OCS. Repeated reads at the same state and ordinary revision polls do not
+write another merge base. For an initial edit or a pending transition, the
+server allows up to three short waits totaling 525 ms for that first read,
 outside the document and room locks. When those two writers are the only
 coauthors, the verified read lets the file commit finish their pending
 transition. A join alone or another user's client ID cannot do this. This
@@ -212,14 +215,20 @@ only when the directory and prior save pointer agree. Each change has a new
 revision number and UID, the worksheet UID and the new literal value. The
 index keeps Excel's last `savedRev`. The server stops appending at 128 streams.
 
-The repository compares the room cursor and commits the file and revision
-stream together. Existing clients receive the added stream and updated
+The server prepares the stream from committed room data. It skips other
+participants' staged uploads and past responses. The repository checks
+the room cursor and commits the file and revision stream together. If a
+membership change moves the cursor while the file remains unchanged, the
+server can rebuild the stream within the file save's retry limit. Pending
+native edits still block the save.
+
+Existing clients receive the added stream and updated
 index, relationships and content types. A full read takes `main/` from the
 committed file. The server never inserts the stream into the downloaded
 workbook. The writer omits the [Excel runtime pointer](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/5082e3cf-b020-4599-b656-3b4207f0470d).
 A client that opened the newer file without the original pointer cannot
 share the earlier merge base. A subsequent unsupported edit closes the
-old room. Pending native edits still block a competing file save.
+old room.
 See the [desktop results](interoperability.md#excel-cell-edits-from-other-writers).
 
 #### PowerPoint updates

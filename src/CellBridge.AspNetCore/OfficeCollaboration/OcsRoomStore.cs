@@ -57,7 +57,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     if (!room.IsMember(command.Client, command.Session, command.Participant, command.ProofTicket, now))
                         return new(409);
                     if (room.NeedsRenewalAcknowledgement(command.Participant) ||
-                        access.TracksExcelBaselines && room.NeedsExcelBaseline(command)) return null;
+                        access.TracksExcelBaselines && room.NeedsExcelBaseline(command, head.StateVersion)) return null;
                     if (!room.HasManifest)
                     {
                         if (retriedManifest) return new(409);
@@ -396,13 +396,14 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
         var reply = SelectRevision(room, serial, command, ct, admission);
         if (reply is not null)
         {
-            if (reply.Status == 200 && access.TracksExcelBaselines && room.NeedsExcelBaseline(command))
+            if (reply.Status == 200 && access.TracksExcelBaselines &&
+                room.NeedsExcelBaseline(command, admission.Control.Head.StateVersion))
             {
                 try
                 {
                     var joined = room.CanWrite(command.Participant)
                         ? await access.ReadExcelWriterAsync(admission, command.Client, ct) : null;
-                    room.RecordExcelBaseline(command.Participant, joined);
+                    room.RecordExcelBaseline(command.Participant, joined, admission.Control.Head.StateVersion);
                 }
                 catch
                 {

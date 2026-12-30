@@ -179,6 +179,23 @@ public sealed record PreparedDocumentPublication(Guid ResourceId, DocumentActorA
     internal Guid? ActiveExcelWriter { get; init; }
     /// <summary>The room transition to commit atomically with an Office checkpoint.</summary>
     public CollaborationChange? Collaboration { get; internal init; }
+
+    internal PublicationResult CollaborationConflict(DocumentHead head, CollaborationState? current)
+    {
+        // A clean room can move while a server-generated projection is staged.
+        // Validate the projection against its original cursor before asking for a fresh one.
+        if (ActiveExcelWriter is not null && Receipt.ContentVersion > head.ContentVersion &&
+            Collaboration is { Expected: { } expected, Next: { Pending: false } } projection &&
+            current is { Pending: false } && current.Cursor != expected &&
+            current.LifecycleGeneration == head.LifecycleGeneration && current.ContentVersion == head.ContentVersion &&
+            projection.Matches(current with { Cursor = expected }, head, Receipt.ContentVersion))
+            return new(PublicationStatus.Reprepare, head);
+
+        return new(PublicationStatus.ProtocolError, head)
+        {
+            ErrorCode = "CoherencyFailure", ErrorMessage = "The collaboration room changed.",
+        };
+    }
 }
 public sealed record DocumentCounterChange
 {

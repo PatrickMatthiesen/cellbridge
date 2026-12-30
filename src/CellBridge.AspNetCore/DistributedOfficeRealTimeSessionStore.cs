@@ -1030,20 +1030,23 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             for (int i = start; i < end; i++)
             {
                 var recipient = recipients[i];
-                if (!observed.TryGetValue(recipient.Member.Incarnation, out var membership) || IsExpired(recipient.Member.Ticket) ||
-                    (serverNotification && (membership.Room != room.Key || membership.ConnectionId != recipient.Context.ConnectionId ||
-                        membership.HostId != _hostId || IsExpired(membership.Ticket) || recipient.Context.ConnectionAborted.IsCancellationRequested)))
+                var membership = observed.GetValueOrDefault(recipient.Member.Incarnation);
+                if (serverNotification && (membership is null || !MatchesRecipientMembership(recipient, membership)))
+                { DetachAndAbort(recipient, queueCleanup: false); continue; }
+                if (membership is null || IsExpired(recipient.Member.Ticket) ||
+                    (serverNotification && (IsExpired(membership.Ticket) || recipient.Context.ConnectionAborted.IsCancellationRequested)))
                 { DetachAndAbort(recipient); continue; }
                 eligible.Add(recipient);
             }
             if (eligible.Count == 0) continue;
             long authorizationGeneration;
+            List<OfficeRealTimeTicketCheck> checks;
             bool[] allowed;
             bool senderAllowed;
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var checks = new List<OfficeRealTimeTicketCheck>(eligible.Count + 1);
+                checks = new List<OfficeRealTimeTicketCheck>(eligible.Count + 1);
                 if (requiresSender) checks.Add(new(currentSender!.Ticket, item.Kind == "notification" ? DocumentAccess.Write : DocumentAccess.Read, true));
                 checks.AddRange(eligible.Select(x => new OfficeRealTimeTicketCheck(x.Member.Ticket, DocumentAccess.Read, serverNotification)));
                 authorizationGeneration = _backplane.Generation;
@@ -1068,27 +1071,40 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
                 // A remote host owns its sender's authorization sweep. Removing
                 // its incarnation here could delete a ticket renewed after our observation.
             }
+            if (serverNotification)
+            {
+                // Authorization can outlast a Redis lease or a membership change.
+                // Recheck the same bounded batch before using the authorization results.
+                cancellationToken.ThrowIfCancellationRequested();
+                var refreshed = await _backplane.ObserveMembersAsync(room.Key, ids, cancellationToken).ConfigureAwait(false);
+                if (refreshed.Status != OfficeRealTimeBackplaneStatus.Ok || refreshed.Epoch != room.Epoch)
+                { InvalidateRoom(room); return false; }
+                observed = refreshed.Members.ToDictionary(member => member.Incarnation);
+            }
             sends.Clear();
             for (int index = 0; index < eligible.Count; index++)
             {
                 var recipient = eligible[index];
-                if (!allowed[index + (requiresSender ? 1 : 0)] || !observed.ContainsKey(recipient.Member.Incarnation))
-                { DetachAndAbort(recipient); continue; }
-                if (!senderAllowed) continue;
-                // No broker await or another recipient's send await after the
-                // common authorization. Remote membership is valid at observation.
-                lock (_sync)
+                if (serverNotification)
                 {
-                    if (!IsCurrentLocked(recipient) || IsExpired(recipient.Member.Ticket) || room.Epoch != item.Epoch ||
-                        !_backplane.IsHealthy || _backplane.Generation != authorizationGeneration) continue;
-                    if (serverNotification && recipient.Context.ConnectionAborted.IsCancellationRequested) continue;
-                    if (requiresSender && (IsExpired(currentSender!.Ticket) ||
-                        (sender!.HostId == _hostId &&
-                            (!room.Connections.TryGetValue(sender.ConnectionId, out var localSender) ||
-                             localSender.Member.Incarnation != sender.Incarnation)))) continue;
-                    // Departures precede any replacement presence in the room
-                    // log. Snapshot watermarks suppress departures already
-                    // superseded by that recipient's snapshot, not membership.
+                    if (!RecheckServerNotificationRecipient(recipient, observed.GetValueOrDefault(recipient.Member.Incarnation),
+                        checks[index].Ticket, allowed[index], item.Epoch, authorizationGeneration, cancellationToken)) continue;
+                }
+                else
+                {
+                    if (!allowed[index + (requiresSender ? 1 : 0)] || !observed.ContainsKey(recipient.Member.Incarnation))
+                    { DetachAndAbort(recipient); continue; }
+                    if (!senderAllowed) continue;
+                    // Client relays use remote membership at the observation preceding authorization.
+                    lock (_sync)
+                    {
+                        if (!IsCurrentLocked(recipient) || IsExpired(recipient.Member.Ticket) || room.Epoch != item.Epoch ||
+                            !_backplane.IsHealthy || _backplane.Generation != authorizationGeneration) continue;
+                        if (requiresSender && (IsExpired(currentSender!.Ticket) ||
+                            (sender!.HostId == _hostId &&
+                                (!room.Connections.TryGetValue(sender.ConnectionId, out var localSender) ||
+                                 localSender.Member.Incarnation != sender.Incarnation)))) continue;
+                    }
                 }
                 var deadline = serverNotification
                     ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, recipient.Context.ConnectionAborted)
@@ -1113,6 +1129,43 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         }
         return true;
     }
+
+    private bool RecheckServerNotificationRecipient(LocalConnection recipient, OfficeRealTimeBackplaneMember? membership,
+        OfficeRealTimeTicket authorizedTicket, bool allowed, string epoch, long authorizationGeneration,
+        CancellationToken cancellationToken)
+    {
+        bool queueCleanup;
+        lock (_sync)
+        {
+            if (!IsCurrentLocked(recipient) || recipient.Member.Ticket != authorizedTicket ||
+                recipient.Room.Epoch != epoch || _backplane.Generation != authorizationGeneration ||
+                cancellationToken.IsCancellationRequested || recipient.Context.ConnectionAborted.IsCancellationRequested) return false;
+
+            queueCleanup = membership is not null && MatchesRecipientMembership(recipient, membership);
+            if (queueCleanup)
+            {
+                // A renewed ticket needs a fresh authorization result.
+                if (!MatchesObservedTicket(authorizedTicket, membership!.Ticket)) return false;
+                if (allowed && !IsExpired(authorizedTicket)) return true;
+            }
+            RemoveLocalLocked(recipient);
+        }
+        recipient.Context.Abort();
+        if (queueCleanup) QueueCleanup(recipient.Member);
+        return false;
+    }
+
+    private bool MatchesRecipientMembership(LocalConnection recipient, OfficeRealTimeBackplaneMember membership) =>
+        membership.Room == recipient.Room.Key && membership.HostId == _hostId &&
+        membership.ConnectionId == recipient.Context.ConnectionId && membership.Incarnation == recipient.Member.Incarnation;
+
+    private static bool MatchesObservedTicket(OfficeRealTimeTicket authorized, OfficeRealTimeTicket observed) =>
+        authorized == observed ||
+        // Redis deserializes the optional access limit into a separate instance.
+        (authorized.Actor.AccessLimit is { } limit && observed.Actor.AccessLimit is { } observedLimit &&
+            limit.ResourceId == observedLimit.ResourceId && limit.Access == observedLimit.Access &&
+            limit.LifecycleGeneration == observedLimit.LifecycleGeneration &&
+            authorized == (observed with { Actor = observed.Actor with { AccessLimit = limit } }));
 
     private void SendFailed(LocalConnection recipient, Exception error)
     {

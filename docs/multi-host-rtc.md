@@ -106,7 +106,12 @@ epoch only if an unexpired member exists. It uses the room's existing
 sequence, log limits and wake channel. It creates no room, client or ticket.
 The receiving host observes each recipient's membership and checks its
 connection, expiry, current read grant and ownership of the active Office
-client for that document generation. There is no sending client to authorize.
+client for that document generation. For both server events the host reads
+Redis membership again after authorization, in groups of up to four.
+It skips sockets that expired or changed hosts, connections or tickets.
+A renewed socket can receive the next event. Membership can still change
+between the final Redis read and the socket write. There is no sending
+client to authorize.
 
 The [channel 4 hint](interoperability.md#file-publication-notifications)
 can reach the writer too. It may arrive before the save response. A lost

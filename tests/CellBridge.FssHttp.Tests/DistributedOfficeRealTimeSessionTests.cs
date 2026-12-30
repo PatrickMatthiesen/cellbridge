@@ -344,10 +344,12 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
             call.Method == "presenceUpdated");
     }
 
-    private static async Task<Connected> Connect(DistributedOfficeRealTimeSessionStore store, Guid resource, string subject)
+    private static async Task<Connected> Connect(DistributedOfficeRealTimeSessionStore store, Guid resource, string subject,
+        DocumentAccessLimit? accessLimit = null)
     {
         var ticket = new OfficeRealTimeTicket(resource, 1,
-            new CellBridgeActor(new SubjectIdentity(subject, subject, subject)), Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(2));
+            new CellBridgeActor(new SubjectIdentity(subject, subject, subject)) { AccessLimit = accessLimit },
+            Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(2));
         var context = new FakeHubCallerContext(Guid.NewGuid().ToString("N"));
         Assert.True(await store.ConnectAsync(ticket, context, CancellationToken.None));
         var field = typeof(DistributedOfficeRealTimeSessionStore).GetField("_connections", BindingFlags.Instance | BindingFlags.NonPublic)!;

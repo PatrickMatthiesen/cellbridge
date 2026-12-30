@@ -8,6 +8,7 @@ using System.Xml.Linq;
 using CellBridge.AspNetCore;
 using CellBridge.Client;
 using CellBridge.Client.Excel;
+using CellBridge.FssHttp;
 using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage.Abstractions;
 using CellBridge.TestFixtures;
@@ -49,6 +50,71 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
+    public async Task Replacing_an_expired_Excel_coauthor_signals_the_remaining_writer_once()
+    {
+        var clock = new TicketClock();
+        await using var fixture = await StartExcelPublicationFixtureAsync(clock);
+        var first = Guid.NewGuid();
+        var replacement = Guid.NewGuid();
+        await ChangeExcelLeaseAsync(fixture, first, timeout: "7200");
+        await ChangeExcelLeaseAsync(fixture, Guid.NewGuid());
+        clock.Now += TimeSpan.FromMinutes(61);
+
+        int arrivals = 0;
+        fixture.Documents.ExcelCoauthorJoined += (_, _) => arrivals++;
+        await ChangeExcelLeaseAsync(fixture, replacement);
+        await ChangeExcelLeaseAsync(fixture, replacement);
+        Assert.Equal(1, arrivals);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_full_Excel_read_can_confirm_a_new_or_replaced_writer_lease(bool previouslyOwned)
+    {
+        var clock = new TicketClock();
+        await using var fixture = await StartExcelPublicationFixtureAsync(clock);
+        using var owner = fixture.Client("writer");
+        using var editor = fixture.Client("editor");
+        using var ocs = fixture.Client();
+        var client = Guid.NewGuid();
+        if (previouslyOwned) await ChangeExcelLeaseAsync(fixture, client);
+        var ticket = await fixture.GetTicketAsync(owner);
+        var native = await JoinAsync(ocs, ticket, client.ToString("B"));
+        var (first, _) = await GetRevisionAsync(ocs, ticket, native);
+
+        if (previouslyOwned) await ChangeExcelLeaseAsync(fixture, client, "ExitCoauthoring");
+        clock.Now += TimeSpan.FromSeconds(1);
+        await ChangeExcelLeaseAsync(fixture, client);
+        var (reopened, _) = await GetRevisionAsync(ocs, ticket, native);
+        var revision = reopened.GetProperty("NewRevisionId");
+        Assert.True(JsonElement.DeepEquals(first.GetProperty("NewRevisionId"), revision));
+
+        await using var external = await OpenExcelWriterAsync(editor);
+        await SaveExcelCellsAsync(new ExcelWorkbookSession(external), new ExcelCellEdit("B2", ExcelCellValue.Number(43)));
+        var (next, _) = await GetRevisionAsync(ocs, ticket, native, PollControl(revision));
+        AssertNextRevision(revision, next);
+        Assert.Equal(1, next.GetProperty("RevisionContentFormat").GetInt32());
+    }
+
+    private static async Task ChangeExcelLeaseAsync(Fixture fixture, Guid client,
+        string operation = "JoinCoauthoring", string timeout = "3600")
+    {
+        var result = await fixture.Documents.ExecuteControlAsync(fixture.Head.ResourceId, new FssHttpSubRequest
+        {
+            Type = SubRequestType.Coauth,
+            SubRequestDataAttributes =
+            {
+                ["CoauthRequestType"] = operation,
+                ["ClientID"] = client.ToString("B"),
+                ["SchemaLockID"] = CellBridgeDocumentSession.ExcelSchemaLockId,
+                ["Timeout"] = timeout,
+            },
+        }, TestActor.Value, default);
+        Assert.Null(result.ErrorCode);
+    }
+
+    [Fact]
     public async Task Only_a_successful_initial_Excel_read_advances_the_room_cursor_for_the_merge_base()
     {
         await using var fixture = await StartExcelPublicationFixtureAsync();
@@ -79,6 +145,35 @@ public sealed partial class OcsEndpointTests
 
         async Task<CollaborationCursor> CursorAsync() =>
             Assert.IsType<CollaborationState>((await rooms.ReadCollaborationAsync(fixture.Head.ResourceId, null)).State).Cursor;
+    }
+
+    [Fact]
+    public async Task A_cold_Excel_publisher_skips_private_uploads_larger_than_its_room_budget()
+    {
+        await using var fixture = await StartExcelPublicationFixtureAsync();
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        await using var excel = await OpenExcelWriterAsync(owner);
+        var ticket = await fixture.GetTicketAsync(owner);
+        var native = await JoinAsync(ocs, ticket, excel.ClientId.ToString("B"));
+        var (baseline, _) = await GetRevisionAsync(ocs, ticket, native);
+        var revision = baseline.GetProperty("NewRevisionId");
+        const int budget = 256 * 1024;
+        var upload = new byte[2 * budget];
+        await StageAsync(ocs, ticket, native, [new("", BlobChecksum(upload), "", upload)]);
+
+        await using var cold = await Fixture.StartAsync(shared: fixture, roomBudgetBytes: budget,
+            configure: options => options.EnableOfficeRealTime = true);
+        using var editor = cold.Client("editor");
+        await using var external = await OpenExcelWriterAsync(editor);
+        await SaveExcelCellsAsync(new ExcelWorkbookSession(external), new ExcelCellEdit("B2", ExcelCellValue.Number(43)));
+        var (next, _) = await GetRevisionAsync(ocs, ticket, native, PollControl(revision));
+        AssertNextRevision(revision, next);
+
+        var rooms = Assert.IsAssignableFrom<ICollaborationRepository>(fixture.Documents.Provider.Documents);
+        var current = await rooms.ReadCollaborationAsync(fixture.Head.ResourceId, null);
+        var staged = Assert.Single(current.Records, record => record.Key.StartsWith("s:", StringComparison.Ordinal));
+        Assert.Equal(upload.Length, staged.Pages.Sum(page => page.Length));
     }
 
     [Fact]
@@ -388,7 +483,7 @@ public sealed partial class OcsEndpointTests
         Assert.Equal(value, Assert.Single(ExcelWorkbook.ReadRange(download, 1, "C2")).Value);
     }
 
-    private static async Task<Fixture> StartExcelPublicationFixtureAsync()
+    private static async Task<Fixture> StartExcelPublicationFixtureAsync(TimeProvider? clock = null)
     {
         using var bytes = new MemoryStream();
         bytes.Write(MinimalXlsx.Create());
@@ -413,7 +508,7 @@ public sealed partial class OcsEndpointTests
                 root.Save(replacement, SaveOptions.DisableFormatting);
             }
         }
-        var fixture = await Fixture.StartAsync(enabled: true, originalWorkbook: bytes.ToArray(),
+        var fixture = await Fixture.StartAsync(enabled: true, originalWorkbook: bytes.ToArray(), clock: clock,
             configure: options => options.EnableOfficeRealTime = true);
         await fixture.SetEditorAccessAsync(DocumentAccess.Read | DocumentAccess.Write);
         return fixture;

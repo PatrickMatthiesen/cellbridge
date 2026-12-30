@@ -249,7 +249,8 @@ public static class DocumentControlReducer
             ErrorCode = response.ErrorCode == "Success" ? null : response.ErrorCode,
             EnteredCoauthoring = response.ErrorCode == "Success" && request.Type == SubRequestType.Coauth &&
                 request.SubRequestDataAttributes.GetValueOrDefault("CoauthRequestType") == "JoinCoauthoring" &&
-                current.Coordination.CoauthorClients.Length == 1 && next.Coordination.CoauthorClients.Length == 2,
+                next.Coordination.CoauthorClients.Length == 2 &&
+                ActiveCoordination(current.Coordination, current.UtcNow).CoauthorClients.Length == 1,
         };
     }
 
