@@ -363,6 +363,43 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
+    public async Task Word_rejects_an_invalid_projection_before_acknowledgement_and_flushes_the_prior_edit()
+    {
+        var package = RewriteWordDocument(document =>
+            Assert.Single(document.Descendants(WordXml + "body")).AddFirst(new XElement(WordXml + "p",
+                Enumerable.Range(1, OcsWordDocument.MaxRuns - 1).Select(_ => new XElement(WordXml + "r")))));
+        await using var fixture = await StartWordAsync(document: package, clock: new TicketClock());
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        await using var native = await OpenWordWriterAsync(owner);
+        var ticket = await fixture.GetTicketAsync(owner);
+        var writer = await JoinWordAsync(ocs, ticket, native.ClientId.ToString("B"));
+        var (snapshot, blobs) = await GetRevisionAsync(ocs, ticket, writer, WordPoll());
+        var baseline = snapshot.GetProperty("NewRevisionId");
+        var model = ReadWordDocument(PresentationParts(snapshot), blobs);
+        model.Paragraphs[1] = model.Paragraphs[1] with { Runs = [new(EditedWordText)] };
+        var parts = CreateWordStreams(model);
+        await StageAsync(ocs, ticket, writer, parts);
+        var pending = AssertNextRevision(baseline, await AcceptUpdateAsync(ocs, ticket, writer, WordUpdate(baseline, parts)));
+
+        // The extra run fits in the binary model. It exceeds the XML run limit
+        // when combined with the empty runs preserved in the first paragraph.
+        var invalid = CreateWordStreams(model with { Paragraphs = [.. model.Paragraphs, new([new("Rejected text")])] });
+        using (var request = SessionRequestWithBlobs(ticket, writer, "UPDATE", WordUpdate(pending, invalid), invalid))
+            await AssertRejectedAsync(ocs, request, HttpStatusCode.BadRequest);
+
+        Assert.Equal(package, await owner.GetByteArrayAsync(WordPath));
+        var (saved, _) = await GetRevisionAsync(ocs, ticket, writer, WordPoll(pending, synchronize: true));
+        Assert.True(JsonElement.DeepEquals(pending, saved.GetProperty("LastKnownHostState").GetProperty("OCSRevisionId")));
+        var downloaded = await owner.GetByteArrayAsync(WordPath);
+        using var archive = new ZipArchive(new MemoryStream(downloaded));
+        using var input = archive.GetEntry(WordDocumentPart)!.Open();
+        var published = XDocument.Load(input);
+        Assert.Equal(EditedWordText, Assert.Single(published.Descendants(WordXml + "t")).Value);
+        Assert.Equal(OcsWordDocument.MaxRuns, published.Descendants(WordXml + "r").Count());
+    }
+
+    [Fact]
     public async Task Undoing_an_edit_before_the_checkpoint_releases_the_fence_without_publishing_a_copy()
     {
         await using var fixture = await StartWordAsync(clock: new TicketClock());
@@ -683,7 +720,11 @@ public sealed partial class OcsEndpointTests
 
     private static UpdatePart CreateWordRawPart(string key, byte[] payload) => new(key, BlobChecksum(payload), "", payload);
 
-    private static byte[] CreateWordPackageWithDirectFont()
+    private static byte[] CreateWordPackageWithDirectFont() => RewriteWordDocument(document =>
+        Assert.Single(document.Descendants(WordXml + "r")).AddFirst(new XElement(WordXml + "rPr",
+            new XElement(WordXml + "rFonts", new XAttribute(WordXml + "ascii", "Courier New")))));
+
+    private static byte[] RewriteWordDocument(Action<XDocument> edit)
     {
         using var stream = new MemoryStream();
         stream.Write(MinimalDocx.Create(OriginalWordText));
@@ -691,8 +732,7 @@ public sealed partial class OcsEndpointTests
         using (var entry = zip.GetEntry(WordDocumentPart)!.Open())
         {
             var document = XDocument.Load(entry);
-            Assert.Single(document.Descendants(WordXml + "r")).AddFirst(new XElement(WordXml + "rPr",
-                new XElement(WordXml + "rFonts", new XAttribute(WordXml + "ascii", "Courier New"))));
+            edit(document);
             entry.SetLength(0);
             document.Save(entry);
         }

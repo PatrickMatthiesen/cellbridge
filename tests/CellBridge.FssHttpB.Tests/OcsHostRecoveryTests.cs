@@ -10,11 +10,20 @@ public sealed class OcsHostRecoveryTests
     private const ulong RequestId = 7;
     private const string Session = "124e4567-e89b-12d3-a456-426614174000";
 
-    [Fact]
-    public void QueryChangesRoundTripsNativeSessionProperties()
+    [Theory]
+    [InlineData(0x00)]
+    [InlineData(0xF0)]
+    [InlineData(0xB8)]
+    [InlineData(0x04)]
+    [InlineData(0xC0)]
+    [InlineData(0x38)]
+    [InlineData(0x14)]
+    [InlineData(0x88)]
+    public void QueryChangesReadsNativeSessionProperties(int prefix)
     {
         byte[] payload = QueryPayload();
-        Assert.Equal(137, payload.Length);
+        Assert.Equal(136, payload.Length - 1); // The extension follows the QueryChanges flags.
+        payload[1] = (byte)prefix;
         byte[] wire = Request(QueryChangesOperation, QueryChild(payload));
 
         var reader = new BinaryReaderEx(wire);
@@ -27,7 +36,7 @@ public sealed class OcsHostRecoveryTests
         Assert.Equal(RequestTypes.QueryChanges, subRequest.RequestType);
         var query = Assert.IsType<QueryChangesSubRequestData>(subRequest.Data);
         Assert.Equal(Guid.Parse(Session), query.CollaborationSessionId);
-        Assert.Equal(wire, request.ToByteArray());
+        Assert.Equal(Request(QueryChangesOperation, QueryChild(QueryPayload())), request.ToByteArray());
     }
 
     [Theory]
@@ -41,6 +50,7 @@ public sealed class OcsHostRecoveryTests
     public void QueryChangesRejectsInvalidSessionProperties(int offset, byte value)
     {
         byte[] payload = QueryPayload();
+        payload[1] = 0xF0;
         payload[offset] = value;
         var reader = new BinaryReaderEx(Request(QueryChangesOperation, QueryChild(payload)));
 
@@ -51,6 +61,7 @@ public sealed class OcsHostRecoveryTests
     public void QueryChangesRejectsTruncatedAndTrailingPropertyBytes()
     {
         byte[] payload = QueryPayload();
+        payload[1] = 0xF0;
         var truncated = new BinaryReaderEx(Request(QueryChangesOperation, QueryChild(payload[..^1])));
         var trailing = new BinaryReaderEx(Request(QueryChangesOperation, QueryChild([..payload, 0x00])));
 

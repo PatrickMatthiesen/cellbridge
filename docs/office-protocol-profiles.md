@@ -276,6 +276,11 @@ preserves the other parts. It retains the session's dictionary and blob
 bytes so another host can serve the same revision. Other Word documents
 use MS-FSSHTTP.
 
+Word can request font substitution with `sprmCNeedFontFixup`. The reader
+accepts [FFM](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/cc7cf617-66be-4cd4-a850-1a0081929aca)
+value zero without changing formatting. Values 1, 2 and 4 request substitution
+and trigger the unsupported-edit path. The reader rejects other values.
+
 Word can include a [language auto-detection table](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/9bf2a120-1c29-49fe-b54c-f9be4398d87c)
 in `1Table`. The reader checks the range positions and detection states.
 These entries describe Word's language checks and do not change the
@@ -303,7 +308,10 @@ change through MS-FSSHTTP. The host never publishes the rejected streams.
 HTTP 410 tells Office the session is gone. In the observed protocol 14
 recovery request, Office sent two file-partition `Cell` subrequests.
 `QueryChanges` included the named properties `HostOcsWaterline_<session>`
-and `OcsMatch_<session>` for the same GUID. `GetCollabVectorClock`
+and `OcsMatch_<session>` for the same GUID. The byte before the property
+count varies across native Word requests. The reader skips that byte and
+still requires both names in order with the same nonempty session GUID.
+`GetCollabVectorClock`
 used operation 26 and an empty stream object of type `0xA0`. CellBridge
 serves the current file with no stored session properties and returns
 an empty Binary Item in `0xA1`. Both reads require normal document read

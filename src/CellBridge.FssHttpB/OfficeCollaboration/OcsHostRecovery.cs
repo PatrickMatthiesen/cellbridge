@@ -15,7 +15,9 @@ internal static class OcsHostProperties
     internal static Guid Read(ReadOnlyMemory<byte> extension)
     {
         var reader = new BinaryReaderEx(extension);
-        if (reader.ReadByte() != 0 || Compact64bitInt.ReadValue(reader) != 2)
+        // Native Word varies the byte before the property count.
+        reader.Skip(1);
+        if (Compact64bitInt.ReadValue(reader) != 2)
             throw new InvalidDataException("Invalid collaboration property count.");
         var first = ReadName(reader, Waterline);
         var second = ReadName(reader, Match);

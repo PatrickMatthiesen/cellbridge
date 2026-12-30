@@ -284,6 +284,12 @@ Lookups and insertions discard prepared inputs at least 30 seconds old.
 The parsed models and layout indexes add managed memory.
 Discovery releases its scratch pages and rents no room pages.
 
+For a changed Word projection, the host serializes `word/document.xml`
+once into a bounded buffer. It parses the result before acknowledging
+the update. Preserved XML can include empty runs that count toward the
+reader's limits but do not appear in the edited text model. The host
+reuses the validated projection when it publishes that revision.
+
 Excel checkpoints store changed workbook entries with the existing
 revision history. A peer can apply additions, replacements and removals
 without opening the ZIP. A history gap or missing attributes requires a

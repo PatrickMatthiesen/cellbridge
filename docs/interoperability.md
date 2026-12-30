@@ -662,6 +662,19 @@ text and the list. The downloaded documents passed Open XML validation.
 In a separate MS-FSSHTTP and RTC check, Word and a `WordDocumentSession`
 exchanged edits. A fresh Word process and a download showed all three edits.
 
+On Snowfall, two Word 16.0.20625.20254 processes used distinct writers
+against a local HTTPS host backed by SQL Server LocalDB. With Word OCS
+enabled, one writer applied bold red formatting and the other edited a
+different paragraph. Both saw the edits. In a separate session a writer
+inserted a table after both writers had exchanged text. Word returned to
+MS-FSSHTTP and both writers saw the table. An early save during discovery
+also returned both writers to the host. Fresh Word processes reopened the
+three downloads with the expected changes. Restarting the host produced
+byte-identical downloads from the same databases.
+In a repeat of the formatting test, both Word processes reported the
+document saved while a download still lacked the second writer's edit.
+Another download 15 seconds later included it with both editors still open.
+
 ## Remaining collaboration work
 
 This inventory separates missing implementation from observed defects and missing

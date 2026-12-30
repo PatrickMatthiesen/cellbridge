@@ -366,6 +366,39 @@ public sealed partial class OcsWordXmlTests
         Assert.Throws<OperationCanceledException>(() => original.Write(original.Document, output, cancellation.Token));
     }
 
+    [Fact]
+    public void BoundedPartMatchesStreamOutputAndSkipsUnchangedDocument()
+    {
+        var original = Read(DocumentXml("<w:p><w:r><w:t>Untouched</w:t></w:r></w:p><w:p/>"));
+        var document = original.Document;
+        var budget = new OcsBlobBudget();
+        Assert.Null(original.WritePart(document, budget, default));
+        Assert.Equal(0, budget.ReservedBytes);
+
+        document.Paragraphs[1] = document.Paragraphs[1] with { Runs = [new(" Changed & 😀\ttext ")] };
+        var expected = Write(original, document);
+        var part = Assert.IsType<OcsStoredPart>(original.WritePart(document, budget, default));
+        using var blob = part.Blob;
+        using var input = OcsPartBuffer.Open(part, default);
+        using var reader = new StreamReader(input);
+        Assert.Equal(expected, reader.ReadToEnd());
+    }
+
+    [Fact]
+    public void BoundedPartReleasesPagesWhenXmlOrBudgetLimitIsExceeded()
+    {
+        var original = Read(DocumentXml("<w:p/>"));
+        var run = new OcsWordRun(new string('&', OcsWordDocument.MaxRunCharacters));
+        var oversized = new OcsWordDocument([new(Enumerable.Repeat(run, 27).ToArray())]);
+        var budget = new OcsBlobBudget();
+        Assert.Throws<InvalidDataException>(() => original.WritePart(oversized, budget, default));
+        Assert.Equal(0, budget.ReservedBytes);
+
+        var smallBudget = new OcsBlobBudget(capacity: 512);
+        Assert.Throws<OcsCapacityException>(() => original.WritePart(new([new([run])]), smallBudget, default));
+        Assert.Equal(0, smallBudget.ReservedBytes);
+    }
+
     private static string DocumentXml(string content) =>
         $"<w:document xmlns:w='{Word}' xmlns:w14='{Word14}'><w:body>{content}</w:body></w:document>";
 

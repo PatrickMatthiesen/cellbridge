@@ -311,14 +311,22 @@ internal sealed class OcsWord : IDisposable
                 prior.Value.BlobReference != styles.Value.BlobReference
                 ? prior.Blob.OpenRead() : null;
             var document = OcsWordBinaryReader.Read(body, table, ct, Resolve, defaults, documentId, previousStyles);
-            using var output = new OcsPartBuffer(budget);
             ClearProjection();
             var source = original ?? throw new InvalidOperationException("The Word checkpoint source was not selected.");
-            if (source.Write(document, output, ct))
+            if (source.WritePart(document, budget, ct) is { } candidate)
             {
-                projected = output.Finish();
-                using var input = projected.Blob.OpenRead();
-                projectedXml = OcsWordXml.Read(input, ct);
+                try
+                {
+                    // Copied markup can count toward XML limits even when it is absent from the model.
+                    using var input = candidate.Blob.OpenRead();
+                    projectedXml = OcsWordXml.Read(input, ct);
+                    projected = candidate;
+                }
+                catch
+                {
+                    candidate.Blob.Dispose();
+                    throw;
+                }
             }
             preparedSequence = sequence;
         }

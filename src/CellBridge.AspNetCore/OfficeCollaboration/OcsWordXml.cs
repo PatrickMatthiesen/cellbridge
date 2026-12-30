@@ -80,7 +80,17 @@ internal sealed partial class OcsWordXml
         }
     }
 
-    internal bool Write(OcsWordDocument edited, Stream output, CancellationToken ct)
+    internal bool Write(OcsWordDocument edited, Stream output, CancellationToken ct) =>
+        Write(edited, output, preflight: true, ct);
+
+    internal OcsStoredPart? WritePart(OcsWordDocument edited, OcsBlobBudget budget, CancellationToken ct)
+    {
+        // The buffer owns all pages until serialization succeeds.
+        using var output = new OcsPartBuffer(budget);
+        return Write(edited, output, preflight: false, ct) ? output.Finish() : null;
+    }
+
+    private bool Write(OcsWordDocument edited, Stream output, bool preflight, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var reservedIds = Validate(edited, ct);
@@ -90,7 +100,8 @@ internal sealed partial class OcsWordXml
         var matches = MatchParagraphs(edited.Paragraphs, ct);
         var placements = PlaceParagraphs(edited.Paragraphs, matches, reservedIds, ct);
         // Preflight the UTF-8 byte limit while leaving the caller's forward-only stream untouched.
-        WriteDocument(edited, placements, Stream.Null, ct);
+        if (preflight)
+            WriteDocument(edited, placements, Stream.Null, ct);
         WriteDocument(edited, placements, output, ct);
         return true;
     }
