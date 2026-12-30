@@ -347,11 +347,11 @@ the shared Linux machine `dev` with .NET SDK 11.0.101, Release builds and
 used separate connection pools. The containers ran PostgreSQL 18.7 or
 SQL Server 2022 Developer 16.0.4305.5, plus Redis 7.4.12.
 
-The diagnostic used identical client and measurement code for the original
-reference `cf69e6b`, the updated parent `ce83488`, the first implementation
-on that parent and the revised implementation. Each build ran once in
-each of four positions per database. The first implementation already
-had concurrent polls, a manifest cache and individual receipt slots.
+The diagnostic used the same clients and measurement code for four
+builds. These were the original reference `cf69e6b`, the updated parent
+`ce83488` with room limits and recovery, an intermediate build before
+polls shared page reads, and the revised implementation. Each build ran
+once in each of four positions per database.
 
 Each run filled the 64-entry replay window for 52 participants and
 replayed the oldest request on the other host. Each concurrent workload
@@ -361,9 +361,10 @@ round starting at the same revision. The 60 write attempts included
 alternated hosts for 64 accepted edits.
 
 All 32 runs ended at revision 123 with both edited streams for every
-client. All 640 retries succeeded. The published file stayed at revision 1.
+client. The 104,960 timed HTTP attempts included 640 conflicts. All 640
+retries succeeded. The published file stayed at revision 1.
 
-Each cell shows **`cf69e6b` → first implementation → revised implementation**.
+Each cell shows **`cf69e6b` → `ce83488` → revised implementation**.
 Figures are medians of four runs per build and database. SQL commands and
 managed allocations are averages per HTTP attempt. One batch counts as one
 command. The count excludes transaction API calls and background work.
@@ -373,23 +374,27 @@ validation.
 
 | Database | Workload | SQL commands | Allocated KiB | p50 ms | p95 ms |
 | --- | --- | ---: | ---: | ---: | ---: |
-| PostgreSQL | 50 revision polls | 4 → 2 → 1 | 455 → 97 → 92 | 38.04 → 10.16 → 7.06 | 75.96 → 14.68 → 9.25 |
-| PostgreSQL | 50 blob reads | 15 → 4 → 2 | 710 → 142 → 126 | 92.38 → 18.62 → 12.6 | 172.24 → 24.93 → 18.12 |
-| PostgreSQL | One writer | 15.98 → 12 → 8 | 726 → 685 → 428 | 7.97 → 7.42 → 5.31 | 9.34 → 9.21 → 6.57 |
-| PostgreSQL | Mixed polls | 10.28 → 2.95 → 2.43 | 824 → 254 → 239 | 96.51 → 15.73 → 12.13 | 168.45 → 22.85 → 18.35 |
-| PostgreSQL | Mixed writes | 19.12 → 10.33 → 7.67 | shared | 71.18 → 20.41 → 17.87 | 111.36 → 34.01 → 30.54 |
-| SQL Server | 50 revision polls | 4 → 2 → 1 | 535 → 114 → 91 | 47.25 → 19.21 → 5.8 | 86.19 → 27.34 → 11.06 |
-| SQL Server | 50 blob reads | 15 → 4 → 2 | 885 → 176 → 139 | 120.96 → 29.19 → 11.87 | 225.47 → 37.37 → 18.47 |
-| SQL Server | One writer | 13.98 → 10 → 8 | 866 → 799 → 536 | 10.04 → 8.45 → 7.09 | 15.27 → 13.5 → 11.21 |
-| SQL Server | Mixed polls | 10.3 → 2.82 → 2.43 | 1,004 → 309 → 287 | 114.7 → 26.04 → 16.41 | 194.55 → 35.3 → 25.66 |
-| SQL Server | Mixed writes | 17.83 → 9 → 7.33 | shared | 80.97 → 31.14 → 23.58 | 132.13 → 49.09 → 40.22 |
+| PostgreSQL | 50 revision polls | 4 → 4 → 1 | 455 → 455 → 93 | 39.44 → 38.02 → 7.41 | 72.87 → 71.73 → 11.06 |
+| PostgreSQL | 50 blob reads | 15 → 15 → 2 | 710 → 710 → 126 | 90.99 → 92.43 → 13.3 | 168.34 → 171.17 → 18.37 |
+| PostgreSQL | One writer | 15.98 → 15.98 → 8 | 726 → 737 → 429 | 7.96 → 7.92 → 5.71 | 9.56 → 9.34 → 6.93 |
+| PostgreSQL | Mixed polls | 10.29 → 10.32 → 1.99 | 825 → 826 → 230 | 96.03 → 95.79 → 11.48 | 166.08 → 161.84 → 18.85 |
+| PostgreSQL | Mixed writes | 19.22 → 18.93 → 7.67 | shared | 70.95 → 9.45 → 16.93 | 112.56 → 178.35 → 30.09 |
+| SQL Server | 50 revision polls | 4 → 4 → 1 | 535 → 535 → 91 | 47.99 → 47.87 → 6.03 | 88.37 → 88.09 → 9.11 |
+| SQL Server | 50 blob reads | 15 → 15 → 2 | 885 → 885 → 139 | 119.89 → 123.32 → 11.5 | 223.13 → 230.28 → 17.27 |
+| SQL Server | One writer | 13.98 → 13.98 → 8 | 866 → 877 → 538 | 9.96 → 10.35 → 7.07 | 14.97 → 16.15 → 10.79 |
+| SQL Server | Mixed polls | 10.28 → 10.32 → 2 | 1,004 → 1,005 → 274 | 113.73 → 116.29 → 15.53 | 194.27 → 194.64 → 22.75 |
+| SQL Server | Mixed writes | 17.86 → 17.51 → 7.33 | shared | 80.25 → 12.83 → 21.36 | 135.81 → 218.43 → 37.47 |
 
-The revised implementation halved command counts for unchanged revision
-polls and worksheet reads compared with the first implementation. For a
-single writer, PostgreSQL dropped from 12 to 8 commands per accepted
-update and SQL Server dropped from 10 to 8. Across the four runs,
-single-writer p95 ranged from 6.08 to 6.62 ms on PostgreSQL and from
-8.41 to 11.56 ms on SQL Server.
+Both databases used one command for an unchanged revision poll, two
+for a worksheet read and eight for a single writer's accepted update
+in every revised run. Single-writer p95 ranged from 5.90 to 7.82 ms
+on PostgreSQL and from 9.92 to 12.65 ms on SQL Server.
+
+The intermediate build already used those command counts. In the mixed
+workload, it averaged 2.43 commands per poll on both engines. Sharing
+overlapping page reads brought that to 1.99 on PostgreSQL and 2.00 on
+SQL Server. Allocations per mixed attempt fell from 239 to 230 KiB on
+PostgreSQL and from 287 to 274 KiB on SQL Server.
 
 For each of 16 additional edits per run, 50 clients polled while one
 writer updated a revision stream. Before the next edit, the diagnostic
@@ -400,20 +405,11 @@ receipt slots wrote about 1,253 bytes, down 87.8%. The receipt portion
 fell from 9,155 to 156 bytes, down 98.3%. These figures exclude keys,
 row overhead, indexes and transaction logs.
 
-The unmodified parent `ce83488` includes the room limits and recovery
-changes. It used four commands for an unchanged poll and 15 for a
-worksheet read. Its median p95 latencies in milliseconds were as follows.
-
-| Database | 50 revision polls | 50 blob reads | One writer | Mixed polls | Mixed writes |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| PostgreSQL | 70.16 | 170.88 | 9.06 | 160.83 | 173.89 |
-| SQL Server | 101.94 | 225.58 | 15.06 | 193.45 | 208.89 |
-
 Compared with `ce83488`, individual mixed write attempts took longer at
-the median. PostgreSQL p50 rose from 9.73 to 17.87 ms and SQL Server
-p50 rose from 12.08 to 23.58 ms. The 20 mixed rounds finished sooner.
-Median elapsed time fell from 3.54 to 0.68 seconds on PostgreSQL and
-from 4.27 to 0.86 seconds on SQL Server. Each round waited for all
+the median. PostgreSQL p50 rose from 9.45 to 16.93 ms and SQL Server
+p50 rose from 12.83 to 21.36 ms. The 20 mixed rounds finished sooner.
+Median elapsed time fell from 3.59 to 0.65 seconds on PostgreSQL and
+from 4.29 to 0.81 seconds on SQL Server. Each round waited for all
 50 polls and the losing writer's retry.
 
 These measurements cover simulated clients on one shared machine.
