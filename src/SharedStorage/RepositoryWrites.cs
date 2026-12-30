@@ -446,10 +446,7 @@ internal sealed partial class RelationalDocumentRepository<TContext> where TCont
             {
                 if (!collaboration.Matches(room, head, publication.Receipt.ContentVersion) ||
                     !await WriteCollaborationAsync(db, head.ResourceId, room, collaboration, cancellationToken))
-                    return new PublicationResult(PublicationStatus.ProtocolError, head)
-                    {
-                        ErrorCode = "CoherencyFailure", ErrorMessage = "The collaboration room changed.",
-                    };
+                    return publication.CollaborationConflict(head, room);
             }
             else if (room is { Pending: true })
                 return new PublicationResult(PublicationStatus.ProtocolError, head)

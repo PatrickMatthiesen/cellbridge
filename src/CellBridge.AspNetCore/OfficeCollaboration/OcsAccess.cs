@@ -175,6 +175,22 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         return IsLive(ticket.ExpiresUtc) ? admission?.Admission : null;
     }
 
+    internal bool TracksExcelBaselines => documents.ExcelCollaboration is not null;
+
+    internal async ValueTask<DateTime?> ReadExcelWriterAsync(OfficeCollaborationAdmission admission,
+        string client, CancellationToken ct)
+    {
+        // JOIN_SESSION accepts a client ID supplied by the caller. Match the
+        // editor and schema owner at the same head as the checked room write.
+        if (!OcsCheckpoint.IsWriter(admission, client) || !Guid.TryParse(client, out var id)) return null;
+        var head = admission.Control.Head;
+        var current = await documents.Provider.Documents.ReadControlAsync(head.ResourceId, ct);
+        if (current is null || current.Head.StateVersion != head.StateVersion ||
+            current.Head.LifecycleGeneration != head.LifecycleGeneration) return null;
+        return current.Editors.FirstOrDefault(e => e.ClientId == id && e.AsEditor &&
+            e.ExpiresUtc > current.UtcNow && e.Owner?.Subject == admission.Actor.Identity.Subject)?.JoinedUtc;
+    }
+
     internal string IssueSession(OcsTicket ticket, string clientId, string sessionId, string clientSessionId)
     {
         if (!options.EnableOfficeCollaboration || !IsLive(ticket.ExpiresUtc))

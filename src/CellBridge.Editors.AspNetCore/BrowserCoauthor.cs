@@ -77,15 +77,20 @@ internal static class BrowserCoauthor
                 if (delta is not null && delta.ParentPackage != expected)
                     throw Failure(HttpStatusCode.Conflict);
 
-                await using var session = await CellBridgeDocumentSession.OpenCoreAsync(transport, new Uri(document.CanonicalUrl),
+                var documentUri = new Uri(document.CanonicalUrl);
+                await using var session = await CellBridgeDocumentSession.OpenCoreAsync(transport, documentUri,
                     new()
                     {
                         Mode = CellBridgeDocumentSessionMode.EagerWriter,
                         AutomaticallyRenewParticipation = false,
+                        // The server notifies connected peers after the file commits.
+                        EnableRealTime = false,
                         LeaseTimeoutSeconds = 60,
                         MaxPackageBytes = MaxPackageBytes,
                         MaxGraphBytes = 128L * 1024 * 1024,
                         HostManagedCommit = (clientId, expected),
+                        JoinExcelCoauthoring = documentUri.AbsolutePath.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase) &&
+                            services.GetService<CellBridgeOptions>() is { EnableOfficeRealTime: true, EnableOfficeCollaboration: true },
                     }, synchronize: delta is null, deadline.Token);
                 var storageIndex = expected.Root.StorageIndex;
                 var expectedRevision = new ExGuid(storageIndex.Value, storageIndex.Guid).ToString();
@@ -110,8 +115,6 @@ internal static class BrowserCoauthor
                     accepted.Package.Length != updated.Length ||
                     expectedDigest is null || accepted.Package.PackageDigest != expectedDigest)
                     throw Failure(HttpStatusCode.ServiceUnavailable, outcomeUnknown: true);
-                if (!accepted.IsReplay)
-                    await session.NotifySavedAsync(deadline.Token);
                 return accepted.Package;
             }
             finally
@@ -318,7 +321,9 @@ internal static class BrowserCoauthor
             file.UseResourceId = true;
             file.ResourceId = expected.ResourceId.ToString("D");
             var operation = file.SubRequests.Single();
-            if (operation.Type == SubRequestType.SchemaLock &&
+            operation.IsBrowserCoauthor = operation.Type == SubRequestType.Coauth &&
+                operation.SubRequestDataAttributes.GetValueOrDefault("CoauthRequestType") == "JoinCoauthoring";
+            if (operation.IsBrowserCoauthor || operation.Type == SubRequestType.SchemaLock &&
                 operation.SubRequestDataAttributes.GetValueOrDefault("SchemaLockRequestType") == "GetLock")
                 LeaseAttempted = true;
 

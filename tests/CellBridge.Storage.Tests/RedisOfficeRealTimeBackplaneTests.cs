@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Testing;
@@ -119,6 +120,72 @@ public sealed class RedisOfficeRealTimeBackplaneTests(RedisOfficeRealTimeBackpla
         var events = await f.Broker.ReadEventsAsync(member.Room, epoch, 0, 32, 256 * 1024, default);
         Assert.Equal(["one", "two", "three"], events.Events.Select(item => item.EventId));
         Assert.Equal(0, f.Broker.Generation);
+    }
+
+    [Fact]
+    public async Task Server_publication_uses_current_epoch_and_ordered_log_and_wakes_the_room()
+    {
+        await using var f = await Fixture.Start(backend);
+        var room = new OfficeRealTimeRoomKey(Guid.NewGuid(), 1);
+        var member = Member(room, "writer");
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
+        var arrived = new TaskCompletionSource<OfficeRealTimeRoomKey>(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Broker.RoomChanged += changed => arrived.TrySetResult(changed);
+        Assert.Equal(1, (await f.Broker.MutateAsync(member, epoch, "first", "presence", ClientKey(member),
+            "presenceUpdated", "{}", default)).Sequence);
+        Assert.Equal(room, await arrived.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        arrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var file = new OfficeFilePublication(room.ResourceId, room.LifecycleGeneration, uint.MaxValue, ulong.MaxValue,
+            Guid.NewGuid());
+        var rejected = await f.Broker.MutateAsync(member, epoch, file.Id.ToString("N"), "publication", ClientKey(member),
+            "updateNotification", JsonSerializer.Serialize(file), default);
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Denied, rejected.Status);
+        var published = await f.Broker.PublishServerNotificationAsync(OfficeRealTimeServerNotification.ForFilePublication(file), default);
+
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Ok, published.Status);
+        Assert.Equal(epoch, published.Epoch);
+        Assert.Equal(2, published.Sequence);
+        Assert.Equal(room, await arrived.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        var events = await f.Broker.ReadEventsAsync(room, epoch, 0, 32, 256 * 1024, default);
+        Assert.Equal(new[] { "presence", "publication" }, events.Events.Select(item => item.Kind));
+        var publication = events.Events[1];
+        Assert.Equal(file.Id.ToString("N"), publication.EventId);
+        Assert.Equal("updateNotification", publication.Method);
+        Assert.Null(publication.Sender);
+        Assert.Equal(file, JsonSerializer.Deserialize<OfficeFilePublication>(publication.PayloadJson));
+        var raw = await f.Database.ListGetByIndexAsync(f.RoomPrefix(room) + ":events", 1);
+        using var encoded = JsonDocument.Parse((string)raw!);
+        Assert.False(encoded.RootElement.TryGetProperty("sender", out _));
+    }
+
+    [Fact]
+    public async Task Publication_requires_a_live_member_in_the_matching_lifecycle()
+    {
+        await using var f = await Fixture.Start(backend);
+        var room = new OfficeRealTimeRoomKey(Guid.NewGuid(), long.MaxValue - 1);
+        var file = new OfficeFilePublication(room.ResourceId, room.LifecycleGeneration, 2, 3, Guid.NewGuid());
+        string prefix = f.RoomPrefix(room);
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Missing, (await f.Broker.PublishServerNotificationAsync(
+            OfficeRealTimeServerNotification.ForFilePublication(file), default)).Status);
+        Assert.False(await f.Database.KeyExistsAsync(prefix + ":meta"));
+        Assert.False(await f.Database.KeyExistsAsync(prefix + ":events"));
+
+        var member = Member(room, "reader");
+        string epoch = (await f.Broker.ConnectAsync(member, default)).Epoch!;
+        var otherLifecycle = file with { LifecycleGeneration = long.MaxValue };
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Missing, (await f.Broker.PublishServerNotificationAsync(
+            OfficeRealTimeServerNotification.ForFilePublication(otherLifecycle), default)).Status);
+        Assert.False(await f.Database.KeyExistsAsync(f.RoomPrefix(new(room.ResourceId, long.MaxValue)) + ":meta"));
+        Assert.Equal(1, (await f.Broker.PublishServerNotificationAsync(
+            OfficeRealTimeServerNotification.ForFilePublication(file), default)).Sequence);
+        var read = await f.Broker.ReadEventsAsync(room, epoch, 0, 32, 256 * 1024, default);
+        Assert.Equal(file, JsonSerializer.Deserialize<OfficeFilePublication>(Assert.Single(read.Events).PayloadJson));
+
+        await f.Database.SortedSetAddAsync(prefix + ":expiry", member.ConnectionId, 0);
+        Assert.Equal(OfficeRealTimeBackplaneStatus.Missing, (await f.Broker.PublishServerNotificationAsync(
+            OfficeRealTimeServerNotification.ForFilePublication(file with { Id = Guid.NewGuid() }), default)).Status);
+        Assert.Equal(1, await f.Database.ListLengthAsync(prefix + ":events"));
     }
 
     [Fact]

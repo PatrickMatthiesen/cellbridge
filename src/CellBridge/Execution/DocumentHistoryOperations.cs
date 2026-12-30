@@ -239,8 +239,10 @@ public sealed partial class CellBridgeDocumentService
             }
             catch (Exception exception) when (exception is StorageUnavailableException || exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
             {
-                if (await RestoreReplayAsync(CancellationToken.None) is { } accepted) return accepted;
-                throw;
+                if (await RestoreReplayAsync(CancellationToken.None) is not { } accepted) throw;
+                NotifyFilePublished(combined, accepted.Revision.Package, accepted.Revision.ContentVersion,
+                    accepted.Revision.RevisionNumber);
+                return accepted;
             }
         }
         throw new InvalidOperationException("The document changed while preparing restore.");

@@ -299,7 +299,7 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                 if (!_joinedAsWriter)
                     await JoinWriterAsync(cancellationToken);
 
-                // A host-managed save holds a shared schema lease without joining coauthoring.
+                // The host manages the lease and version check for a browser save.
                 bool coauthoring = false;
                 if (!_options.HostManagedCommit.HasValue)
                 {
@@ -313,8 +313,6 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
                 _pending = pending = new(expectedRevision, bytes, binary, request);
             }
             var result = await ExecuteSaveAsync(current, pending, cancellationToken);
-            if (result.Succeeded && !_options.HostManagedCommit.HasValue)
-                await NotifySavedAsync(CancellationToken.None);
             // Capture the verified bytes under the gate, before another sync can replace them.
             return (result, result.Succeeded ? OfficeRevision(State) : null);
         }
@@ -520,22 +518,6 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
         return current with { File = file, FileCell = cell, Package = package, PackageDigest = null };
     }
 
-    internal async Task NotifySavedAsync(CancellationToken cancellationToken)
-    {
-        if (_realTime is not { } channel) return;
-        try
-        {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
-            deadline.CancelAfter(TimeSpan.FromSeconds(2));
-            await channel.SendUpdateNotificationAsync(14, """{"etts":["PersistedContentUpdate"],"osn":"Win32","cr":"CC"}""",
-                deadline.Token);
-        }
-        catch (Exception error) when (error is not OutOfMemoryException)
-        {
-            // The save is committed even if the peer hint could not be delivered.
-        }
-    }
-
     private async Task DiscoverAsync(CancellationToken cancellationToken)
     {
         var request = CreateRequest(new FssHttpSubRequest { Type = SubRequestType.WhoAmI });
@@ -557,7 +539,7 @@ public sealed partial class CellBridgeDocumentSession : IAsyncDisposable
         _writerMayExist = true;
         try
         {
-            if (_options.HostManagedCommit.HasValue)
+            if (_options.HostManagedCommit.HasValue && !_options.JoinExcelCoauthoring)
             {
                 var request = new FssHttpSubRequest
                 {

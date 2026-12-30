@@ -17,16 +17,36 @@ public static class DocumentControlReducer
         var expiration = ExpireForPublication(current);
         var active = expiration.Current;
         var coordination = active.Coordination;
-        if (!publication.SignalBrowserSave || publication.Revision is null ||
+        // A successful OCS baseline is evidence that the first editor already
+        // entered coauthoring. With a short-lived peer Excel can otherwise keep
+        // asking IsOnlyClient after the peer leaves, even on a file refresh.
+        // Limit this to the two leases verified for this changed file.
+        if (!publication.SignalBrowserSave && publication.ActiveExcelWriter is { } excel &&
+            publication.Revision is not null && publication.Receipt.ContentVersion != current.Head.ContentVersion &&
+            publication.Collaboration is not { Next.Pending: true } &&
+            coordination.CoauthorTransitionPending && coordination.CoauthorClients.Length == 2 &&
+            Guid.TryParse(publication.LockAttributes.GetValueOrDefault("ClientID"), out var writer) && writer != excel &&
+            coordination.CoauthorClients.Any(c => Guid.TryParse(c, out var id) && id == writer) &&
+            coordination.CoauthorClients.Any(c => Guid.TryParse(c, out var id) && id == excel))
+        {
+            var completed = CoordinationFencing.Capture(coordination, coordination with { CoauthorTransitionPending = false });
+            return Finish(current, active with { Coordination = completed });
+        }
+        if (!publication.SignalBrowserSave || publication.Revision is null || publication.Collaboration is not null ||
             publication.Receipt.ContentVersion == current.Head.ContentVersion ||
-            coordination.CoauthorTransitionPending || coordination.CoauthorClients.Length != 1 ||
+            coordination.CoauthorTransitionPending || coordination.CoauthorClients.Length is < 1 or > 2 ||
             !publication.LockAttributes.TryGetValue("ClientID", out var browserClient) ||
             !publication.LockAttributes.TryGetValue("SchemaLockID", out var schemaId))
             return expiration;
 
-        var coauthorClient = coordination.CoauthorClients[0];
-        if (SameClient(coauthorClient, browserClient) ||
-            !coordination.SchemaOwners.Any(lease => lease.OwnerSubject == publication.Admission.Actor.Subject &&
+        string? coauthorClient = null;
+        foreach (var client in coordination.CoauthorClients)
+        {
+            if (SameClient(client, browserClient)) continue;
+            if (coauthorClient is not null) return expiration;
+            coauthorClient = client;
+        }
+        if (coauthorClient is null || !coordination.SchemaOwners.Any(lease => lease.OwnerSubject == publication.Admission.Actor.Subject &&
                 SameClient(lease.Client, browserClient) && StringComparer.OrdinalIgnoreCase.Equals(lease.Id, schemaId)))
             return expiration;
 
@@ -223,7 +243,15 @@ public static class DocumentControlReducer
         next = next with { Coordination = CoordinationFencing.Capture(current.Coordination, next.Coordination) };
         // Inline editor data is bounded independently of retained file history.
         StorageLimits.Check("editors partition bytes", next.Partitions.Single(p => p.Kind == 2).InlineContent.Length, limits.MaxObjectBytes);
-        return Finish(current, next) with { Response = response, ErrorCode = response.ErrorCode == "Success" ? null : response.ErrorCode };
+        return Finish(current, next) with
+        {
+            Response = response,
+            ErrorCode = response.ErrorCode == "Success" ? null : response.ErrorCode,
+            EnteredCoauthoring = response.ErrorCode == "Success" && request.Type == SubRequestType.Coauth &&
+                request.SubRequestDataAttributes.GetValueOrDefault("CoauthRequestType") == "JoinCoauthoring" &&
+                next.Coordination.CoauthorClients.Length == 2 &&
+                ActiveCoordination(current.Coordination, current.UtcNow).CoauthorClients.Length == 1,
+        };
     }
 
     private static ControlResult Permissions(DocumentControlRead current, DocumentSecurity security, Func<string, DocumentAccess> accessFor)

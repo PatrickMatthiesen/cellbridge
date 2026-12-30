@@ -131,7 +131,7 @@ internal sealed class OfficeRealTimeAccess(CellBridgeDocumentService documents,
     }
 
     public async ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<CancellationToken, ValueTask>? beforeConfirmation = null)
     {
         if (checks.Count is < 1 or > IOfficeRealTimeAuthorizer.BatchSize + 1)
             throw new ArgumentOutOfRangeException(nameof(checks));
@@ -149,7 +149,8 @@ internal sealed class OfficeRealTimeAccess(CellBridgeDocumentService documents,
         {
             var allowed = await documents.AuthorizeOfficeRealTimeTogetherAsync(first.ResourceId, first.LifecycleGeneration,
                 checks.Select(check => new OfficeRealTimeAccessCheck(check.Ticket.Actor, check.Ticket.ClientId,
-                    check.RequiredAccess, check.RequireOwnedClient)).ToArray(), cancellationToken).ConfigureAwait(false);
+                    check.RequiredAccess, check.RequireOwnedClient)).ToArray(), cancellationToken, beforeConfirmation)
+                .ConfigureAwait(false);
             var now = time.GetUtcNow();
             for (int i = 0; i < allowed.Length; i++) allowed[i] &= checks[i].Ticket.ExpiresUtc > now;
             return allowed;

@@ -18,6 +18,48 @@ public sealed class WordDocumentTests
     private const string Main = "word/document.xml";
     private const string Relationships = "word/_rels/document.xml.rels";
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SameLengthReplacementChangesOnlyTheEditedParagraphTextId(bool browser)
+    {
+        var original = Create("""
+            <w:p w14:paraId="00000001" w14:textId="77777777"><w:r><w:t>before</w:t></w:r></w:p>
+            <w:p w14:paraId="00000002" w14:textId="00000023"><w:r><w:t>static</w:t></w:r></w:p>
+            <w:p><w:r><w:t>unmarked</w:t></w:r></w:p>
+            """);
+        byte[] result;
+        if (browser)
+        {
+            using var input = new MemoryStream(original);
+            var paragraphs = WordEditingPackage.Read(input);
+            paragraphs[0] = paragraphs[0] with { Runs = [paragraphs[0].Runs[0] with { Text = "edited" }] };
+            paragraphs[1] = paragraphs[1] with { Runs = [paragraphs[1].Runs[0] with { Bold = true }] };
+            paragraphs[2] = paragraphs[2] with { Runs = [paragraphs[2].Runs[0] with { Text = "plain" }] };
+            input.Position = 0;
+            using var saved = WordEditingPackage.Apply(input, paragraphs);
+            result = saved.ToArray();
+        }
+        else
+        {
+            var document = WordDocument.Open(original);
+            document.ApplyEdits([new WordReplaceParagraph(new(0), "edited"),
+                new WordReplaceParagraph(new(1), "static"), new WordReplaceParagraph(new(2), "plain")]);
+            result = document.ToArray();
+        }
+
+        var savedParagraphs = Part(result, Main).Descendants(W + "p").ToArray();
+        Assert.Equal("00000001", (string?)savedParagraphs[0].Attribute(W14 + "paraId"));
+        var textId = (string?)savedParagraphs[0].Attribute(W14 + "textId");
+        Assert.Matches("^[0-7][0-9A-F]{7}$", textId);
+        Assert.NotEqual("00000000", textId);
+        Assert.NotEqual("77777777", textId);
+        Assert.Equal("00000023", (string?)savedParagraphs[1].Attribute(W14 + "textId"));
+        Assert.Null(savedParagraphs[2].Attribute(W14 + "textId"));
+        Assert.Equal(["edited", "static", "plain"], WordDocument.Open(result).ReadParagraphs().Select(p => p.Text));
+        Validate(result);
+    }
+
     [Fact]
     public void ReadsDirectBodyParagraphsWithStyleInheritanceAndVisibleRevisionText()
     {

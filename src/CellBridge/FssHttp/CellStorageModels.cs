@@ -160,6 +160,8 @@ public sealed class FssHttpSubRequest
     private ReadOnlyMemory<byte>? _binary;
     private byte[]? _binaryArray;
     internal bool? IsCellUpload { get; set; }
+    // Set only by the in-process editor. A SOAP client cannot set this flag.
+    internal bool IsBrowserCoauthor { get; set; }
     /// <summary>The raw Cell payload to encode inline or as an XOP attachment.</summary>
     public ReadOnlyMemory<byte>? SubRequestDataBinaryMemory
     {

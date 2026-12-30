@@ -5,6 +5,8 @@ namespace CellBridge.AspNetCore;
 
 public sealed partial class CellBridgeDocumentService
 {
+    internal event Action<Guid, long>? ExcelCoauthorJoined;
+
     internal async ValueTask<ControlResult> ExecuteControlAsync(Guid resourceId, FssHttpSubRequest request,
         CellBridgeActor actor, CancellationToken cancellationToken,
         (long LifecycleGeneration, ulong RevisionNumber)? observedRevision = null)
@@ -50,6 +52,11 @@ public sealed partial class CellBridgeDocumentService
                 lastResult = result;
                 continue;
             }
+            // Excel opens the revision stream when it learns that another writer joined.
+            // The repository has released the document guard. No file has been published.
+            if (result.Changed && result.EnteredCoauthoring && SupportsOfficeCollaboration(result.Current.Head) &&
+                result.Current.Head.Path.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase))
+                ExcelCoauthorJoined?.Invoke(resourceId, result.Current.Head.LifecycleGeneration);
             return result;
         }
         var latest = lastResult?.Current ?? await provider.Documents.ReadControlAsync(resourceId, cancellationToken) ?? throw MissingDocument();

@@ -194,6 +194,10 @@ internal static partial class WordEditingPackage
             if (MergeRuns(original, ignoreSource).SequenceEqual(MergeRuns(after, ignoreSource)))
                 return false;
 
+            if (paragraph.Attribute(WordPackage.ParagraphId) is not null &&
+                !original.SelectMany(run => run.Text).SequenceEqual(after.SelectMany(run => run.Text)))
+                WordPackage.MarkTextChanged(paragraph);
+
             var elements = ParagraphInlineElements(paragraph).ToArray();
             var sourceRuns = elements.Where(child => child.Name == W("r")).ToArray();
             var sourceLinks = Array.ConvertAll(sourceRuns, run => run.Parent == paragraph ? null : run.Parent);

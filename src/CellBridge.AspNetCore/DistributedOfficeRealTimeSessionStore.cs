@@ -462,6 +462,19 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             DocumentAccess.Write, deadline.Token).ConfigureAwait(false);
     }
 
+    public async Task PublishServerNotificationAsync(OfficeRealTimeServerNotification notification,
+        CancellationToken cancellationToken)
+    {
+        if (IsStopping || !notification.IsValid) return;
+        using var deadline = CreateDeadline(cancellationToken);
+        var result = await _backplane.PublishServerNotificationAsync(notification, deadline.Token).ConfigureAwait(false);
+        if (result.Status == OfficeRealTimeBackplaneStatus.Ok)
+            SignalRoomChanged(notification.Room);
+        else if (result.Status != OfficeRealTimeBackplaneStatus.Missing)
+            _logger?.LogWarning("Office RTC server notification for {ResourceId} returned {Status}.",
+                notification.Room.ResourceId, result.Status);
+    }
+
     private async Task<bool> PublishAsync(LocalConnection sender, string kind, string method,
         string payload, DocumentAccess access, CancellationToken cancellationToken)
     {
@@ -945,7 +958,9 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         foreach (var item in read.Events)
         {
             if (item.Sequence <= room.Cursor) continue;
-            if (item.Sequence != room.Cursor + 1 || item.Sender.Room != room.Key ||
+            if (item.Sequence != room.Cursor + 1 ||
+                (!item.IsServerNotification &&
+                    (item.Kind is not ("departure" or "presence" or "notification") || item.Sender?.Room != room.Key)) ||
                 read.RedisTimeMilliseconds - item.RedisTimeMilliseconds > 30_000 || item.Epoch != epoch)
             { InvalidateRoom(room); return false; }
             if (!Enqueue(room, item, item.EncodedBytes)) { InvalidateRoom(room); return false; }
@@ -962,15 +977,21 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
 
     private async Task<bool> DispatchEventAsync(LocalRoom room, OfficeRealTimeBackplaneEvent item, CancellationToken cancellationToken)
     {
+        OfficeRealTimeServerNotification notification = default;
+        var sender = item.Sender;
+        bool serverNotification = item.IsServerNotification;
+        if (serverNotification && !item.TryReadServerNotification(room.Key, out notification))
+        { InvalidateRoom(room); return false; }
         bool departure = item.Kind == "departure";
         bool presenceChange = departure || item.Kind == "presence";
+        bool requiresSender = !departure && !serverNotification;
         List<LocalConnection> recipients = [];
         lock (_sync)
         {
             foreach (var recipient in room.Connections.Values)
             {
                 var incarnation = recipient.Member.Incarnation;
-                if (incarnation == item.Sender.Incarnation || recipient.Context.ConnectionId == item.Sender.ConnectionId ||
+                if (incarnation == sender?.Incarnation || recipient.Context.ConnectionId == sender?.ConnectionId ||
                     item.Sequence <= recipient.AdmissionWatermark) continue;
                 if (presenceChange && room.PresenceWatermark.TryGetValue(incarnation, out long watermark) &&
                     item.Sequence <= watermark) continue;
@@ -978,10 +999,10 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             }
         }
         if (recipients.Count == 0) return true;
-        // Arguments are constructed once and never changed while sends are outstanding.
         object?[] arguments;
         if (departure) arguments = [new Dictionary<string, string>(), new[] { item.ClientKey }];
         else if (item.Kind == "presence") arguments = [new Dictionary<string, string> { [item.ClientKey] = item.PayloadJson }, Array.Empty<string>()];
+        else if (serverNotification) arguments = notification.Arguments();
         else
         {
             using var payload = JsonDocument.Parse(item.PayloadJson);
@@ -997,42 +1018,57 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         {
             int end = Math.Min(start + 4, recipients.Count);
             var ids = new List<string>(5);
-            if (!departure) ids.Add(item.Sender.ConnectionId);
+            if (requiresSender) ids.Add(sender!.ConnectionId);
             for (int i = start; i < end; i++) ids.Add(recipients[i].Context.ConnectionId);
             var members = await _backplane.ObserveMembersAsync(room.Key, ids, cancellationToken).ConfigureAwait(false);
             if (members.Status != OfficeRealTimeBackplaneStatus.Ok || members.Epoch != room.Epoch)
             { InvalidateRoom(room); return false; }
             var observed = members.Members.ToDictionary(member => member.Incarnation);
-            observed.TryGetValue(item.Sender.Incarnation, out var currentSender);
-            if (!departure && currentSender is null) return true;
+            var currentSender = requiresSender ? observed.GetValueOrDefault(sender!.Incarnation) : null;
+            if (requiresSender && currentSender is null) return true;
             eligible.Clear();
             for (int i = start; i < end; i++)
             {
                 var recipient = recipients[i];
-                if (!observed.ContainsKey(recipient.Member.Incarnation) || IsExpired(recipient.Member.Ticket))
+                var membership = observed.GetValueOrDefault(recipient.Member.Incarnation);
+                if (serverNotification && (membership is null || !MatchesRecipientMembership(recipient, membership)))
+                { DetachAndAbort(recipient, queueCleanup: false); continue; }
+                if (membership is null || IsExpired(recipient.Member.Ticket) ||
+                    (serverNotification && (IsExpired(membership.Ticket) || recipient.Context.ConnectionAborted.IsCancellationRequested)))
                 { DetachAndAbort(recipient); continue; }
                 eligible.Add(recipient);
             }
             if (eligible.Count == 0) continue;
+
+            OfficeRealTimeBackplaneMembersResult? confirmationMembers = null;
+            async ValueTask ObserveBeforeConfirmationAsync(CancellationToken token)
+            {
+                confirmationMembers = null;
+                token.ThrowIfCancellationRequested();
+                confirmationMembers = await _backplane.ObserveMembersAsync(room.Key, ids, token).ConfigureAwait(false);
+            }
+
             long authorizationGeneration;
+            List<OfficeRealTimeTicketCheck> checks;
             bool[] allowed;
             bool senderAllowed;
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var checks = new List<OfficeRealTimeTicketCheck>(eligible.Count + 1);
-                if (!departure) checks.Add(new(currentSender!.Ticket, item.Kind == "notification" ? DocumentAccess.Write : DocumentAccess.Read, true));
-                checks.AddRange(eligible.Select(x => new OfficeRealTimeTicketCheck(x.Member.Ticket, DocumentAccess.Read, false)));
+                checks = new List<OfficeRealTimeTicketCheck>(eligible.Count + 1);
+                if (requiresSender) checks.Add(new(currentSender!.Ticket, item.Kind == "notification" ? DocumentAccess.Write : DocumentAccess.Read, true));
+                checks.AddRange(eligible.Select(x => new OfficeRealTimeTicketCheck(x.Member.Ticket, DocumentAccess.Read, serverNotification)));
                 authorizationGeneration = _backplane.Generation;
-                allowed = await _authorizer.AuthorizeTogetherAsync(checks, cancellationToken).ConfigureAwait(false);
+                allowed = await _authorizer.AuthorizeTogetherAsync(checks, cancellationToken,
+                    serverNotification ? ObserveBeforeConfirmationAsync : null).ConfigureAwait(false);
                 if (allowed.Length != checks.Count) { InvalidateRoom(room); return false; }
-                senderAllowed = departure || allowed[0] && !IsExpired(currentSender!.Ticket);
+                senderAllowed = !requiresSender || allowed[0] && !IsExpired(currentSender!.Ticket);
                 if (senderAllowed) break;
                 var refreshed = await _backplane.ObserveMembersAsync(room.Key, ids, cancellationToken).ConfigureAwait(false);
                 if (refreshed.Status != OfficeRealTimeBackplaneStatus.Ok || refreshed.Epoch != room.Epoch)
                 { InvalidateRoom(room); return false; }
                 observed = refreshed.Members.ToDictionary(member => member.Incarnation);
-                observed.TryGetValue(item.Sender.Incarnation, out var refreshedSender);
+                observed.TryGetValue(sender!.Incarnation, out var refreshedSender);
                 if (refreshedSender is null) return true;
                 if (refreshedSender.Ticket == currentSender!.Ticket) break;
                 currentSender = refreshedSender;
@@ -1040,33 +1076,47 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
             if (!senderAllowed)
             {
                 LocalConnection? localSender;
-                lock (_sync) room.Connections.TryGetValue(item.Sender.ConnectionId, out localSender);
-                if (localSender?.Member.Incarnation == item.Sender.Incarnation) DetachAndAbort(localSender);
+                lock (_sync) room.Connections.TryGetValue(sender!.ConnectionId, out localSender);
+                if (localSender?.Member.Incarnation == sender!.Incarnation) DetachAndAbort(localSender);
                 // A remote host owns its sender's authorization sweep. Removing
                 // its incarnation here could delete a ticket renewed after our observation.
+            }
+            if (serverNotification)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (confirmationMembers is not { Status: OfficeRealTimeBackplaneStatus.Ok } ||
+                    confirmationMembers.Epoch != room.Epoch)
+                { InvalidateRoom(room); return false; }
+                observed = confirmationMembers.Members.ToDictionary(member => member.Incarnation);
             }
             sends.Clear();
             for (int index = 0; index < eligible.Count; index++)
             {
                 var recipient = eligible[index];
-                if (!allowed[index + (departure ? 0 : 1)] || !observed.ContainsKey(recipient.Member.Incarnation))
-                { DetachAndAbort(recipient); continue; }
-                if (!senderAllowed) continue;
-                // No broker await or another recipient's send await after the
-                // common authorization. Remote membership is valid at observation.
-                lock (_sync)
+                if (serverNotification)
                 {
-                    if (!IsCurrentLocked(recipient) || IsExpired(recipient.Member.Ticket) || room.Epoch != item.Epoch ||
-                        !_backplane.IsHealthy || _backplane.Generation != authorizationGeneration) continue;
-                    if (!departure && (IsExpired(currentSender!.Ticket) ||
-                        (item.Sender.HostId == _hostId &&
-                            (!room.Connections.TryGetValue(item.Sender.ConnectionId, out var sender) ||
-                             sender.Member.Incarnation != item.Sender.Incarnation)))) continue;
-                    // Departures precede any replacement presence in the room
-                    // log. Snapshot watermarks suppress departures already
-                    // superseded by that recipient's snapshot, not membership.
+                    if (!RecheckServerNotificationRecipient(recipient, observed.GetValueOrDefault(recipient.Member.Incarnation),
+                        checks[index].Ticket, allowed[index], item.Epoch, authorizationGeneration, cancellationToken)) continue;
                 }
-                var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                else
+                {
+                    if (!allowed[index + (requiresSender ? 1 : 0)] || !observed.ContainsKey(recipient.Member.Incarnation))
+                    { DetachAndAbort(recipient); continue; }
+                    if (!senderAllowed) continue;
+                    // Client relays use remote membership at the observation preceding authorization.
+                    lock (_sync)
+                    {
+                        if (!IsCurrentLocked(recipient) || IsExpired(recipient.Member.Ticket) || room.Epoch != item.Epoch ||
+                            !_backplane.IsHealthy || _backplane.Generation != authorizationGeneration) continue;
+                        if (requiresSender && (IsExpired(currentSender!.Ticket) ||
+                            (sender!.HostId == _hostId &&
+                                (!room.Connections.TryGetValue(sender.ConnectionId, out var localSender) ||
+                                 localSender.Member.Incarnation != sender.Incarnation)))) continue;
+                    }
+                }
+                var deadline = serverNotification
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, recipient.Context.ConnectionAborted)
+                    : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 deadline.CancelAfter(SendTimeout);
                 try
                 {
@@ -1087,6 +1137,43 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         }
         return true;
     }
+
+    private bool RecheckServerNotificationRecipient(LocalConnection recipient, OfficeRealTimeBackplaneMember? membership,
+        OfficeRealTimeTicket authorizedTicket, bool allowed, string epoch, long authorizationGeneration,
+        CancellationToken cancellationToken)
+    {
+        bool queueCleanup;
+        lock (_sync)
+        {
+            if (!IsCurrentLocked(recipient) || recipient.Member.Ticket != authorizedTicket ||
+                recipient.Room.Epoch != epoch || _backplane.Generation != authorizationGeneration ||
+                cancellationToken.IsCancellationRequested || recipient.Context.ConnectionAborted.IsCancellationRequested) return false;
+
+            queueCleanup = membership is not null && MatchesRecipientMembership(recipient, membership);
+            if (queueCleanup)
+            {
+                // A renewed ticket needs a fresh authorization result.
+                if (!MatchesObservedTicket(authorizedTicket, membership!.Ticket)) return false;
+                if (allowed && !IsExpired(authorizedTicket)) return true;
+            }
+            RemoveLocalLocked(recipient);
+        }
+        recipient.Context.Abort();
+        if (queueCleanup) QueueCleanup(recipient.Member);
+        return false;
+    }
+
+    private bool MatchesRecipientMembership(LocalConnection recipient, OfficeRealTimeBackplaneMember membership) =>
+        membership.Room == recipient.Room.Key && membership.HostId == _hostId &&
+        membership.ConnectionId == recipient.Context.ConnectionId && membership.Incarnation == recipient.Member.Incarnation;
+
+    private static bool MatchesObservedTicket(OfficeRealTimeTicket authorized, OfficeRealTimeTicket observed) =>
+        authorized == observed ||
+        // Redis deserializes the optional access limit into a separate instance.
+        (authorized.Actor.AccessLimit is { } limit && observed.Actor.AccessLimit is { } observedLimit &&
+            limit.ResourceId == observedLimit.ResourceId && limit.Access == observedLimit.Access &&
+            limit.LifecycleGeneration == observedLimit.LifecycleGeneration &&
+            authorized == (observed with { Actor = observed.Actor with { AccessLimit = limit } }));
 
     private void SendFailed(LocalConnection recipient, Exception error)
     {

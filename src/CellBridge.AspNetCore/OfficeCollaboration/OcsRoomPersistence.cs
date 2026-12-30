@@ -14,9 +14,9 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
 {
     private sealed record SessionData(string Id, string Format, string Path, DocumentAuthorizationBinding? Policy,
         long Sequence, long HostSequence, long? LastRevision, long? IndexSavedRevision,
-        DateTimeOffset? PendingSince, DateTimeOffset? LastWordEdit);
+        DateTimeOffset? PendingSince, DateTimeOffset? LastWordEdit, long? ExcelBase);
     private sealed record ParticipantData(Guid Ticket, string ClientId, DateTimeOffset Expires,
-        bool CanWrite, OcsClock[] Clocks, HostTransition? Transition, Renewal? Retry);
+        bool CanWrite, OcsClock[] Clocks, HostTransition? Transition, Renewal? Retry, ExcelBaseline? Baseline);
     private sealed record PartData(string Name, OcsValue Value, uint? ExpandedBytes);
     private sealed record WirePart(OcsValue Value, OcsStoredPart? Override);
 
@@ -149,19 +149,20 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
         wireChanges.Clear();
         ReleaseManifest();
         pendingSince = lastWordEdit = null;
+        excelBase = null;
         lastRevision = indexSavedRevision = null;
         Sequence = HostSequence = 1;
     }
 
     private void RecordSession() => Record("room", new SessionData(Id, Format, path!, policy, Sequence, HostSequence,
-        lastRevision, indexSavedRevision, pendingSince, lastWordEdit));
+        lastRevision, indexSavedRevision, pendingSince, lastWordEdit, excelBase));
 
     private void RecordMember(string participant)
     {
         var member = members[participant];
         Record(PendingCollaborationRead.MemberPrefix + participant, new ParticipantData(member.Ticket, member.ClientId, member.Expires,
             member.CanWrite, member.Clocks.Select(c => new OcsClock(c.Key.Client, c.Key.Prefix, c.Value)).ToArray(),
-            member.Transition, member.Retry));
+            member.Transition, member.Retry, member.Baseline));
     }
 
     private void RecordAlternate(string name, OcsStoredPart? part)
@@ -247,8 +248,13 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
     internal CollaborationChange PrepareChange()
     {
         if (IsEmpty) return new(Cursor, null, [], []) { RestoresPublishedContent = restoresPublishedContent };
+        return PrepareChange(Pending ? null : deadlines.Max.Expires.UtcDateTime);
+    }
+
+    private CollaborationChange PrepareChange(DateTime? expires)
+    {
         var cursor = new CollaborationCursor(Cursor?.Epoch ?? Guid.NewGuid(), checked((Cursor?.Version ?? 0) + 1));
-        var state = new CollaborationState(cursor, Generation, ContentVersion, Pending ? null : deadlines.Max.Expires.UtcDateTime);
+        var state = new CollaborationState(cursor, Generation, ContentVersion, expires);
         return new(Cursor, state, writes.Values.ToArray(), removals.ToArray())
         {
             RestoresPublishedContent = restoresPublishedContent,
@@ -316,6 +322,7 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
                     indexSavedRevision = session.IndexSavedRevision;
                     pendingSince = session.PendingSince;
                     lastWordEdit = session.LastWordEdit;
+                    excelBase = session.ExcelBase;
                     break;
                 case ['m', ':', ..]:
                     var participant = row.Key[2..];
@@ -326,6 +333,7 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
                     if (member.ClientId != saved.ClientId || member.CanWrite != saved.CanWrite) throw Corrupt();
                     member.Transition = saved.Transition;
                     member.Retry = saved.Retry;
+                    member.Baseline = saved.Baseline;
                     member.Clocks.Clear();
                     foreach (var clock in saved.Clocks) member.Clocks.Add((clock.Client, clock.Prefix), clock.Value);
                     SetMember(participant, member);

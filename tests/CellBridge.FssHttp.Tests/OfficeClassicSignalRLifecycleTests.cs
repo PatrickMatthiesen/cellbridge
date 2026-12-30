@@ -553,6 +553,9 @@ public sealed class OfficeClassicSignalRLifecycleTests
 
     private sealed class FakeSessionStore : IOfficeRealTimeSessionStore
     {
+        public Task PublishServerNotificationAsync(OfficeRealTimeServerNotification notification, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
         internal ConcurrentQueue<ConnectResult> ConnectResults { get; } = new();
         internal ConcurrentQueue<OfficeRealTimeConnection> Connections { get; } = new();
         internal ConcurrentQueue<string> DisconnectedIds { get; } = new();
@@ -604,7 +607,8 @@ public sealed class OfficeClassicSignalRLifecycleTests
             bool requireOwnedClient, CancellationToken cancellationToken) => ValueTask.FromResult(true);
 
         public ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
-            CancellationToken cancellationToken) => ValueTask.FromResult(checks.Select(_ => true).ToArray());
+            CancellationToken cancellationToken, Func<CancellationToken, ValueTask>? beforeConfirmation = null) =>
+            ValueTask.FromResult(checks.Select(_ => true).ToArray());
     }
 
     internal sealed class ManualClock : TimeProvider

@@ -107,8 +107,6 @@ public sealed partial class CellBridgeDocumentSession
                 };
             }
             var result = await ExecuteSaveAsync(current, pending, cancellationToken);
-            if (result.Succeeded)
-                await NotifySavedAsync(CancellationToken.None);
             return (result, result.Succeeded ? OfficeRevision(State) : null);
         }
         finally { _gate.Release(); }

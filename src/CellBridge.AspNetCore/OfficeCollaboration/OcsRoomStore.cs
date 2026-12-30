@@ -17,8 +17,8 @@ internal interface IOcsRoomStore
 internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, ICollaborationRepository repository,
     OcsPackage package, OcsUpdates updates, OcsBlobBudget budget, TimeProvider time) : IOcsRoomStore
 {
-    // A new ticket, a renewal acknowledgement or a Word save needs a
-    // checked write. Readers check their own expiry. The next writer
+    // A new ticket, a renewal acknowledgement, a new Excel merge base
+    // or a Word save needs a checked write. Readers check their own expiry. The next writer
     // reclaims expired members and their uploads before applying changes.
     private async ValueTask<OcsReply?> PollAsync(OcsCommand command, CancellationToken ct)
     {
@@ -56,7 +56,8 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     var now = time.GetUtcNow();
                     if (!room.IsMember(command.Client, command.Session, command.Participant, command.ProofTicket, now))
                         return new(409);
-                    if (room.NeedsRenewalAcknowledgement(command.Participant)) return null;
+                    if (room.NeedsRenewalAcknowledgement(command.Participant) ||
+                        access.TracksExcelBaselines && room.NeedsExcelBaseline(command, head.StateVersion)) return null;
                     if (!room.HasManifest)
                     {
                         if (retriedManifest) return new(409);
@@ -393,7 +394,25 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
     {
         var serial = admission.Control.FileKnowledge;
         var reply = SelectRevision(room, serial, command, ct, admission);
-        if (reply is not null) return await package.OpenAsync(reply, admission.Control.Head, ct);
+        if (reply is not null)
+        {
+            if (reply.Status == 200 && access.TracksExcelBaselines &&
+                room.NeedsExcelBaseline(command, admission.Control.Head.StateVersion))
+            {
+                try
+                {
+                    var joined = room.CanWrite(command.Participant)
+                        ? await access.ReadExcelWriterAsync(admission, command.Client, ct) : null;
+                    room.RecordExcelBaseline(command.Participant, joined, admission.Control.Head.StateVersion);
+                }
+                catch
+                {
+                    await reply.DisposeAsync();
+                    throw;
+                }
+            }
+            return await package.OpenAsync(reply, admission.Control.Head, ct);
+        }
         return await updates.SaveWordAsync(room, admission, command.Ticket, command.Client, serial!.Value,
             ReadSavedRevisionAsync, limits, ct);
 

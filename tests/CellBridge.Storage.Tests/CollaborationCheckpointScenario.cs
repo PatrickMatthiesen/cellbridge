@@ -67,8 +67,23 @@ internal static class CollaborationCheckpointScenario
         Assert.Equal(correct.Next, (await peer.ReadCollaborationAsync(head.ResourceId, null)).State);
 
         var replacement = await prepare(writer, head.ResourceId, MinimalDocx.Create("ordinary save"), "ordinary");
+        // A room-only write invalidates a prepared projection. Only a
+        // server-generated projection can be rebuilt from the same file.
+        var clean = publishedRoom.State;
+        var moved = Next(clean);
+        Assert.True(await peer.TryApplyCollaborationAsync(saved.ResourceId, saved.StateVersion,
+            new(clean.Cursor, moved, [], [])));
+        var stalePlan = replacement with
+        {
+            Collaboration = new(clean.Cursor, moved with { ContentVersion = replacement.Receipt.ContentVersion }, [], []),
+        };
+        Assert.Equal(PublicationStatus.ProtocolError, (await writer.Documents.PublishAsync(stalePlan)).Status);
+        var projection = stalePlan with { ActiveExcelWriter = Guid.NewGuid() };
+        Assert.Equal(PublicationStatus.Reprepare, (await writer.Documents.PublishAsync(projection)).Status);
+        Assert.Equal(moved, (await peer.ReadCollaborationAsync(saved.ResourceId, null)).State);
+        Assert.Null((await reader.Documents.ReadReceiptAsync(saved.ResourceId, replacement.Receipt.Operation))?.Receipt);
         Assert.Equal(PublicationStatus.Accepted, (await writer.Documents.PublishAsync(replacement)).Status);
-        await AssertEmptyAsync(peer, head, publishedRoom.State.Cursor);
+        await AssertEmptyAsync(peer, head, moved.Cursor);
 
         CollaborationChange MakeCheckpoint(CollaborationState current) =>
             new(current.Cursor, Next(current) with

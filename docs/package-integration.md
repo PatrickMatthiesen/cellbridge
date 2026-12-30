@@ -452,6 +452,10 @@ WebDemo uses `Protocol:EnableOfficeRealTime=false`; AppHost uses
 asynchronous authorization providers. The relay requires stored grants or an
 immutable versioned authorization policy.
 
+When RTC is enabled, a hosted service queues a [refresh hint](multi-host-rtc.md#file-publications)
+after a file commit. The writer needs no RTC connection. A missed hint does
+not affect the committed version. Readers still need to query the file.
+
 RTC tickets expire after 20 minutes. Ticket issuance logs include resource,
 lifecycle and expiry time, without the ticket itself.
 
@@ -526,6 +530,9 @@ keeps them for the lifetime of the repository.
   identifies the saved prefix. An unrelated package change cannot clear
   those edits. Excel must supply a checkpoint that covers them. A forced
   save request returns HTTP 409 when Excel still needs to send a package update.
+  For [supported cell edits](office-protocol-profiles.md#excel-cell-edits-from-other-writers)
+  from a browser or another file writer, the server can commit a matching
+  revision stream with the file while Excel is open.
 - PowerPoint updates supply package changes. The host restores package names
   and content types before publishing the changes.
 - Word publishes on a writer poll after two seconds without edits or ten
@@ -582,8 +589,11 @@ There is no public recovery HTTP route.
 
 The endpoint has a separate request admission pool that uses the configured
 protocol request limits. There is no dedicated per-room user count cap. A room
-keeps up to 64 changes and 4,096 changed names. A client with a base older than
-the retained history receives a full dictionary. `MaxRequestBytes` limits
+normally keeps up to 64 changes. While a workbook has an active
+[Excel cell edit stream](office-protocol-profiles.md#excel-cell-edits-from-other-writers),
+the room keeps up to 128 changes. Both limits allow at most 4,096 changed
+names. A client with a base older than the retained history receives a full
+dictionary. `MaxRequestBytes` limits
 both incoming requests and framed responses. It defaults to 128 MiB.
 CellBridge checks the reply size before committing a join, ticket renewal
 or checkpoint. If the reply is too large, the endpoint returns HTTP 413.

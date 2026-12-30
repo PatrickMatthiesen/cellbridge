@@ -344,10 +344,12 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
             call.Method == "presenceUpdated");
     }
 
-    private static async Task<Connected> Connect(DistributedOfficeRealTimeSessionStore store, Guid resource, string subject)
+    private static async Task<Connected> Connect(DistributedOfficeRealTimeSessionStore store, Guid resource, string subject,
+        DocumentAccessLimit? accessLimit = null, Guid? clientId = null)
     {
         var ticket = new OfficeRealTimeTicket(resource, 1,
-            new CellBridgeActor(new SubjectIdentity(subject, subject, subject)), Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(2));
+            new CellBridgeActor(new SubjectIdentity(subject, subject, subject)) { AccessLimit = accessLimit },
+            clientId ?? Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(2));
         var context = new FakeHubCallerContext(Guid.NewGuid().ToString("N"));
         Assert.True(await store.ConnectAsync(ticket, context, CancellationToken.None));
         var field = typeof(DistributedOfficeRealTimeSessionStore).GetField("_connections", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -357,14 +359,14 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         return new(ticket, context, member);
     }
 
-    private static async Task PollRoom(DistributedOfficeRealTimeSessionStore store, Guid resource)
+    private static async Task PollRoom(DistributedOfficeRealTimeSessionStore store, Guid resource, bool succeeds = true)
     {
         var roomsField = typeof(DistributedOfficeRealTimeSessionStore).GetField("_rooms", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var rooms = (System.Collections.IDictionary)roomsField.GetValue(store)!;
         object localRoom = rooms[new OfficeRealTimeRoomKey(resource, 1)]!;
         var method = typeof(DistributedOfficeRealTimeSessionStore).GetMethod("ProcessEventsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var work = (Task<bool>)method.Invoke(store, [localRoom, CancellationToken.None])!;
-        Assert.True(await work);
+        Assert.Equal(succeeds, await work);
     }
 
     private sealed record Connected(OfficeRealTimeTicket Ticket, FakeHubCallerContext Context,
@@ -376,9 +378,14 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         internal Func<OfficeRealTimeTicket, DocumentAccess, bool>? Check { get; init; }
         public ValueTask<bool> AuthorizeAsync(OfficeRealTimeTicket ticket, DocumentAccess access,
             bool requireOwnedClient, CancellationToken cancellationToken) => ValueTask.FromResult(Check?.Invoke(ticket, access) ?? true);
-        public ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
-            CancellationToken cancellationToken) => Batch is { } batch ? new(batch(checks)) :
-                ValueTask.FromResult(checks.Select(check => Check?.Invoke(check.Ticket, check.RequiredAccess) ?? true).ToArray());
+        public async ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
+            CancellationToken cancellationToken, Func<CancellationToken, ValueTask>? beforeConfirmation = null)
+        {
+            var allowed = Batch is { } batch ? await batch(checks) :
+                checks.Select(check => Check?.Invoke(check.Ticket, check.RequiredAccess) ?? true).ToArray();
+            if (beforeConfirmation is not null) await beforeConfirmation(cancellationToken);
+            return allowed;
+        }
     }
 
     private sealed class FakeBackplane : IOfficeRealTimeBackplane, IOfficeRealTimeBackplaneWakeSource
@@ -394,6 +401,7 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
         internal TaskCompletionSource FourReadsStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int _readCalls;
         internal int Observations;
+        internal Func<int, Task>? BeforeObservation { get; set; }
         public long Generation { get; set; } = 1;
         public bool IsHealthy => true;
         public event Action<OfficeRealTimeRoomKey>? RoomChanged;
@@ -441,12 +449,13 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
                 _sequence, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), events, false, false);
         }
 
-        public Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,
+        public async Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,
             CancellationToken cancellationToken)
         {
-            Interlocked.Increment(ref Observations);
-            return Task.FromResult(new OfficeRealTimeBackplaneMembersResult(
-                OfficeRealTimeBackplaneStatus.Ok, Epoch, _members.Values.Where(x => x.Room == room).ToArray(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+            int observation = Interlocked.Increment(ref Observations);
+            if (BeforeObservation is { } before) await before(observation);
+            return new OfficeRealTimeBackplaneMembersResult(
+                OfficeRealTimeBackplaneStatus.Ok, Epoch, _members.Values.Where(x => x.Room == room).ToArray(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
 
         public async Task<OfficeRealTimeBackplaneMembersResult> ObserveMembersAsync(OfficeRealTimeRoomKey room,
@@ -472,6 +481,25 @@ public sealed partial class DistributedOfficeRealTimeSessionTests
             return Task.FromResult(new OfficeRealTimeBackplaneMutationResult(OfficeRealTimeBackplaneStatus.Ok,
                 Epoch, sequence, now.ToUnixTimeMilliseconds()));
         }
+
+        public Task<OfficeRealTimeBackplaneMutationResult> PublishServerNotificationAsync(OfficeRealTimeServerNotification notification,
+            CancellationToken cancellationToken)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (!notification.IsValid)
+                return Task.FromResult(new OfficeRealTimeBackplaneMutationResult(OfficeRealTimeBackplaneStatus.Denied, null, 0, now));
+            if (!_members.Values.Any(member => member.Room == notification.Room))
+                return Task.FromResult(new OfficeRealTimeBackplaneMutationResult(OfficeRealTimeBackplaneStatus.Missing, null, 0, now));
+            AppendServerNotification(OfficeRealTimeBackplaneEvent.CreateServerNotification(notification));
+            return Task.FromResult(new OfficeRealTimeBackplaneMutationResult(OfficeRealTimeBackplaneStatus.Ok, Epoch, _sequence, now));
+        }
+
+        internal void AppendServerNotification(OfficeRealTimeBackplaneEvent item) => _events.Add(item with
+        {
+            Sequence = ++_sequence,
+            Epoch = Epoch,
+            RedisTimeMilliseconds = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        });
 
         public Task<OfficeRealTimeBackplaneHeartbeatResult> HeartbeatAsync(
             IReadOnlyList<OfficeRealTimeBackplaneMember> members, CancellationToken cancellationToken) =>

@@ -229,8 +229,7 @@ public sealed partial class InMemoryDocumentRepository
             var roomChange = publication.Collaboration;
             var roomState = entry.Collaboration?.State;
             if (roomChange is not null && !roomChange.Matches(roomState, entry.Head, publication.Receipt.ContentVersion))
-                return new(PublicationStatus.ProtocolError, entry.Head)
-                { ErrorCode = "CoherencyFailure", ErrorMessage = "The collaboration room changed." };
+                return publication.CollaborationConflict(entry.Head, roomState);
             if (roomChange is null && fileChanged && roomState is { Pending: true })
                 return new(PublicationStatus.ProtocolError, entry.Head)
                 { ErrorCode = "CoherencyFailure", ErrorMessage = "The document has pending collaboration edits." };

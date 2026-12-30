@@ -67,6 +67,7 @@ public sealed partial class OcsEndpointTests
     {
         await using var fixture = await Fixture.StartAsync(enabled: true);
         await fixture.SetEditorAccessAsync(DocumentAccess.Read | DocumentAccess.Write);
+        var publications = new OfficeFilePublicationProbe(fixture.Documents);
         using var owner = fixture.Client("writer");
         using var editor = fixture.Client("editor");
         using var ocs = fixture.Client();
@@ -94,6 +95,7 @@ public sealed partial class OcsEndpointTests
             Assert.False(blocked.HasPendingCommit);
             Assert.Equal(original.Revision, blocked.Revision);
             Assert.Equal(original.Package, await owner.GetByteArrayAsync(WorkbookPath));
+            Assert.Empty(publications.Observed);
 
             var (pending, pendingBlobs) = await GetRevisionAsync(ocs, ticket, writer, PollControl(baseRevision));
             AssertOverlay(liveRevision, pending, pendingEdit.Parts);

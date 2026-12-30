@@ -25,6 +25,7 @@ public sealed class CellBridgeDocumentSessionOptions
 
     // The host serializes reuse and owns release. A one-shot session never resends an ambiguous proposal.
     internal (Guid ParticipantId, DocumentPackage ExpectedPackage)? HostManagedCommit { get; init; }
+    internal bool JoinExcelCoauthoring { get; init; }
 }
 
 public sealed record CellBridgeDocumentSnapshot(string Revision, byte[] Package);

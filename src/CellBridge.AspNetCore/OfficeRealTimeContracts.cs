@@ -36,6 +36,7 @@ internal sealed class OfficeRealTimeConnection(string connectionId, Cancellation
 
 internal interface IOfficeRealTimeSessionStore
 {
+    Task PublishServerNotificationAsync(OfficeRealTimeServerNotification notification, CancellationToken cancellationToken);
     Task<bool> ConnectAsync(OfficeRealTimeTicket ticket, OfficeRealTimeConnection connection, CancellationToken cancellationToken);
     Task<bool> RenewTicketAsync(OfficeRealTimeTicket currentTicket, OfficeRealTimeTicket renewedTicket,
         string connectionId, CancellationToken cancellationToken);
@@ -54,8 +55,10 @@ internal interface IOfficeRealTimeAuthorizer
 
     ValueTask<bool> AuthorizeAsync(OfficeRealTimeTicket ticket, DocumentAccess requiredAccess,
         bool requireOwnedClient, CancellationToken cancellationToken);
+
+    // On each valid attempt, await the callback after policy evaluation and before confirming document state.
     ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken, Func<CancellationToken, ValueTask>? beforeConfirmation = null);
 
     // The production authorizer fences snapshots split across separate control reads.
     // An authorizer with no versioned backing state can use the default.

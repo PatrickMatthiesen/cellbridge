@@ -111,6 +111,14 @@ public sealed partial class CellBridgeDocumentService
             };
             if (!canAppend(prepared.Response.DataElementPackage))
                 return Wrap(Failure(requestId, CellErrorCode.RequestNotSupported, "The save response exceeds the combined response budget."), head);
+            using var excelEdit = actor.CollaborationScope is null && ExcelCollaboration is { } excel &&
+                prepared.OpenWorkbook is { } openWorkbook && preparation.CurrentZipIndex is { } previous &&
+                publication.ZipIndex is { } candidate && publication.Revision?.ContentVersion > head.ContentVersion &&
+                sanitized.CoauthorClients.Length > 1 && Guid.TryParse(attributes.GetValueOrDefault("ClientID"), out var writer)
+                ? await excel.PrepareAsync(preparation.Control, writer, previous, candidate, openWorkbook, cancellationToken)
+                : null;
+            if (excelEdit is not null)
+                publication = publication with { Collaboration = excelEdit.Change, ActiveExcelWriter = excelEdit.ActiveExcelWriter };
             var partitionAfter = publication.Partitions.Single(change => change.After.Kind == (int)kind).After;
             // Only the prepared file graph has the exact knowledge serial that goes
             // into the OCS response. Check it before publishing the file and room.
@@ -124,6 +132,8 @@ public sealed partial class CellBridgeDocumentService
                 if (receipt?.Receipt is null) throw;
                 var recovered = await ReplayAsync(partitionAfter, CancellationToken.None);
                 if (!recovered.HasAcceptedSave) throw;
+                NotifyFilePublished(publication, recovered.State.Package, receipt.Receipt.ContentVersion,
+                    receipt.Receipt.RevisionNumber);
                 return recovered with { IsCancelled = error is OperationCanceledException };
             }
             if (result.Status == PublicationStatus.Reprepare) continue;

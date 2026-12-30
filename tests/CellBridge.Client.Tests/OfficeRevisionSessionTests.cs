@@ -180,7 +180,7 @@ public sealed class OfficeRevisionSessionTests
         Assert.True(diff.Truncated);
         Assert.Equal(2, (await host.ReadControlAsync(head.ResourceId)).Coordination.SchemaOwners.Length);
         if (overHttp)
-            await AssertPersistedContentUpdateAsync(peerDocument);
+            await AssertPersistedContentUpdateAsync(peerDocument, head.ContentVersion + 2);
 
         var overlap = await peer.ApplyAsync(new WordReplaceParagraph(paragraph.Reference, "Conflicting paragraph"), original);
 
@@ -430,7 +430,7 @@ public sealed class OfficeRevisionSessionTests
         Assert.Single(session.ReadParagraphs());
     }
 
-    private static async Task AssertPersistedContentUpdateAsync(CellBridgeDocumentSession document)
+    private static async Task AssertPersistedContentUpdateAsync(CellBridgeDocumentSession document, uint expectedVersion)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await foreach (var message in document.ReadNotificationsAsync(timeout.Token))
@@ -440,10 +440,12 @@ public sealed class OfficeRevisionSessionTests
             if (envelope.GetProperty("M").GetString() != "updateNotification")
                 continue;
             var args = envelope.GetProperty("A");
-            if (args[0].GetInt32() != 14)
+            if (args[0].GetInt32() != 4)
                 continue;
             using var payload = JsonDocument.Parse(args[1].GetString()!);
-            Assert.Equal("PersistedContentUpdate", payload.RootElement.GetProperty("etts")[0].GetString());
+            if (payload.RootElement.GetProperty("ChangeToken").GetString() !=
+                expectedVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)) continue;
+            Assert.NotEqual(Guid.Empty, Guid.Parse(payload.RootElement.GetProperty("Id").GetString()!));
             return;
         }
         Assert.Fail("The peer RTC connection closed before receiving the save notification.");

@@ -36,15 +36,21 @@ public sealed class WholeFileSaveRecoveryTests
             initial.StateVersion, new(Guid.NewGuid(), "host-destination", "original-revision", 1)))).Applied);
         var bytes = MinimalDocx.Create("lost whole-file reply");
         var lost = new CellBridgeDocumentService(new(new LostReplyRepository(provider.Documents), provider.Content));
+        var notifications = new List<OfficeFilePublication>();
+        lost.FilePublished += notifications.Add;
         var accepted = await Save(lost, initial.ResourceId, bytes, "lost");
         Assert.True(accepted.IsReplay);
+        Assert.Equal(accepted.Revision.ContentVersion, Assert.Single(notifications).ContentVersion);
         var after = (await peer.Documents.ExportDocumentAsync(initial.ResourceId))!;
         Assert.Equal(2, after.ApplicationRevisions.Length);
         Assert.Single(after.Receipts, receipt => receipt.Operation.Family == SaveOperationFamily.WholeFile);
         var pending = Assert.Single(after.Deliveries);
         Assert.Equal(accepted.Revision.Package, pending.Package);
         Assert.Equal(bytes, await StorageTestDocuments.PackageAsync(peer, after.Current.Head.Package));
-        Assert.True((await Save(new(peer), initial.ResourceId, bytes, "lost")).IsReplay);
+        var fresh = new CellBridgeDocumentService(peer);
+        fresh.FilePublished += notifications.Add;
+        Assert.True((await Save(fresh, initial.ResourceId, bytes, "lost")).IsReplay);
+        Assert.Single(notifications);
         Assert.Equal(PortabilityTests.CanonicalSnapshots([after]), PortabilityTests.CanonicalSnapshots([(await peer.Documents.ExportDocumentAsync(initial.ResourceId))!]));
     }
     [Theory]

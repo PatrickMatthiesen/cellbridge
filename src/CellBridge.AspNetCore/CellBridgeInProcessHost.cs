@@ -254,6 +254,7 @@ public sealed partial class CellBridgeInProcessHost
             var root = CellStorageRequestSerializer.BuildEnvelope(request, parts);
             var expectedPackage = request.ExpectedPackage;
             var expectedHostPackage = request.ExpectedHostPackage;
+            bool browserJoin = request.Requests is [{ SubRequests: [{ IsBrowserCoauthor: true }] }];
             contentType = request.SoapContentType;
             if (!capture && !hasRawXml && FitsWireLimits(root, parts, request.SoapNamespace, binaryBytes))
             {
@@ -279,6 +280,8 @@ public sealed partial class CellBridgeInProcessHost
             // Only the trusted in-process caller can bind an application revision.
             request.ExpectedPackage = expectedPackage;
             request.ExpectedHostPackage = expectedHostPackage;
+            if (browserJoin && request.Requests is [{ SubRequests: [var join] }])
+                join.IsBrowserCoauthor = true;
             if (parts is not null)
             {
                 var attachments = parts.Select((content, index) => (content, id: "cid:" + MtomResponseMessage.ContentId(index + 1)))

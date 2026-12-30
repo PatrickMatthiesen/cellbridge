@@ -1189,6 +1189,15 @@ public sealed partial class OfficeRealTimeMultipleHostTests(OfficeRealTimeMultip
         public Task<OfficeRealTimeBackplaneMembersResult> ReapExpiredAsync(OfficeRealTimeRoomKey room, CancellationToken token) =>
             inner.ReapExpiredAsync(room, token);
         public Task<OfficeRealTimeBackplaneMutationResult> MutateAsync(OfficeRealTimeBackplaneMember member, string epoch, string eventId, string kind, string key, string method, string payload, CancellationToken token) => inner.MutateAsync(member, epoch, eventId, kind, key, method, payload, token);
+        internal Action? AfterFileAppend { get; set; }
+        public async Task<OfficeRealTimeBackplaneMutationResult> PublishServerNotificationAsync(
+            OfficeRealTimeServerNotification notification, CancellationToken token)
+        {
+            var result = await inner.PublishServerNotificationAsync(notification, token);
+            if (result.Status == OfficeRealTimeBackplaneStatus.Ok &&
+                notification.Kind == OfficeRealTimeServerNotificationKind.FilePublication) AfterFileAppend?.Invoke();
+            return result;
+        }
         public Task<OfficeRealTimeBackplaneHeartbeatResult> HeartbeatAsync(IReadOnlyList<OfficeRealTimeBackplaneMember> members, CancellationToken token) => inner.HeartbeatAsync(members, token);
         public Task<OfficeRealTimeBackplaneRemoveResult> RemoveAsync(OfficeRealTimeBackplaneMember member, string? key, string eventId, CancellationToken token) =>
             SuppressRemovals ? Task.FromResult(new OfficeRealTimeBackplaneRemoveResult(OfficeRealTimeBackplaneStatus.Ok, null, null, 0)) :

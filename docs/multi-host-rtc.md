@@ -65,14 +65,15 @@ delivery rules.
 On admission, Redis returns the room epoch and sequence watermark. It sends
 the member list and presence payloads only on a separate snapshot request.
 The connection skips events through the admission watermark, including
-typing. Later presence snapshots preserve typing sent after admission.
+typing and file publications. Later presence snapshots suppress neither
+typing nor file publications sent after admission.
 
 The server serializes snapshots and dispatch within each local room. SignalR can
 write a newer presence callback before it writes a concurrent snapshot invocation
 completion. A snapshot describes its atomic observation, not completion time.
 Native Office reconciliation of those messages requires separate qualification.
 
-Before delivery, the receiving host observes current Redis membership, then
+Before relaying a client message, the receiving host observes current Redis membership, then
 authorizes the sender and recipient against a common current document snapshot.
 It checks local recipient incarnation, ticket expiry, and broker health before
 initiating the send. Remote replacement after the Redis observation can overlap
@@ -80,6 +81,47 @@ an already admitted dispatch. Redis membership and database authorization are
 separate observations, not one transaction. The server cannot recall a message
 that it has sent. Departure notifications authorize current recipients without
 requiring the departed sender to retain access.
+
+### File publications
+
+After a repository commit, the saving host queues only the resource ID,
+lifecycle generation, file version, revision number and a fresh event ID.
+This works even if no Office client connects to that host. Four workers
+each have a queue of 64 hints. A resource always uses the same queue.
+A full queue drops its oldest hint. Workers skip hints queued for 30 seconds
+and give dispatch a five-second cancellation deadline. The file commit never
+waits for RTC delivery, including the recipient checks or a socket write.
+
+The same queue carries a separate `excelCoauthorJoined` event after a
+second writer joins an `.xlsx` file with OCS enabled. It carries the
+resource ID, lifecycle generation and a fresh event ID. The receiving host
+checks the same membership and permissions and sends channel 1 with an empty
+string. The [Excel revision stream](office-protocol-profiles.md#excel-cell-edits-from-other-writers)
+stays in document storage. Redis never receives cell values through either
+server event.
+
+With one host, the worker looks up the matching local room. With multiple
+hosts, one Redis script appends a `publication` event to the current room
+epoch only if an unexpired member exists. It uses the room's existing
+sequence, log limits and wake channel. It creates no room, client or ticket.
+The receiving host observes each recipient's membership and checks its
+connection, expiry, current read grant and ownership of the active Office
+client for that document generation. For both server events the host checks
+up to four recipients at a time. It reads Redis membership again between
+evaluating the document policy and confirming the current document state.
+A change to the document state or authority during that check forces a new
+policy and membership check. The host skips sockets that expired or changed
+hosts, connections or tickets. A renewed socket can receive the next event.
+Membership and permissions can still change between their respective final
+reads and the socket write. There is no sending client to authorize.
+
+The [channel 4 hint](interoperability.md#file-publication-notifications)
+can reach the writer too. It may arrive before the save response. A lost
+hint, host restart or ambiguous Redis append does not undo the file commit.
+The server does not retry the append. Readers synchronize against the
+current document and must tolerate missing, repeated or late hints.
+
+### Delivery failures and expiry
 
 Delivery is transient. An accepted invocation does not acknowledge every
 recipient or promise exactly-once delivery. A failed operation can have delivered

@@ -7,7 +7,7 @@ using Microsoft.AspNetCore.SignalR;
 
 namespace CellBridge.FssHttp.Tests;
 
-public sealed class OfficeRealTimeHubTests
+public sealed partial class OfficeRealTimeHubTests
 {
     [Theory]
     [InlineData(0)]
@@ -974,7 +974,7 @@ public sealed class OfficeRealTimeHubTests
         }
 
         public async ValueTask<bool[]> AuthorizeTogetherAsync(IReadOnlyList<OfficeRealTimeTicketCheck> checks,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, Func<CancellationToken, ValueTask>? beforeConfirmation = null)
         {
             BatchSizes.Add(checks.Count);
             if (BeforeAuthorization is { } before)
@@ -996,6 +996,8 @@ public sealed class OfficeRealTimeHubTests
     {
         private DateTimeOffset now = DateTimeOffset.Parse("2026-10-30T12:00:00Z");
         public override DateTimeOffset GetUtcNow() => now;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => now.Ticks;
         internal void Advance(TimeSpan elapsed) => now += elapsed;
     }
 
