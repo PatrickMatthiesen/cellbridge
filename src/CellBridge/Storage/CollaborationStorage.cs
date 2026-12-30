@@ -139,8 +139,10 @@ internal interface ICollaborationSnapshotRepository : ICollaborationRepository
     // needs live coordination. Publication checks the full control state under its guard.
     ValueTask<CollaborationPoll?> ReadCollaborationPollAsync(Guid resourceId, CollaborationCursor? after,
         CancellationToken cancellationToken);
+    // A poll that needs live leases or external authorization can still
+    // omit private uploads and receipts from its view of the room.
     ValueTask<CollaborationSnapshot> ReadCollaborationSnapshotAsync(Guid resourceId, CollaborationCursor? after,
-        CancellationToken cancellationToken);
+        bool forPoll, CancellationToken cancellationToken);
 }
 
 internal sealed record CollaborationPoll(CollaborationRead Room, DocumentHead Head, ulong? FileKnowledge);

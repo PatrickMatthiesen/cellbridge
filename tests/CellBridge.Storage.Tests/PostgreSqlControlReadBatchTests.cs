@@ -19,6 +19,12 @@ public sealed class PostgreSqlControlReadBatchTests
                 .UseNpgsql(source).AddInterceptors(interceptors).Options)));
 
     [PostgreSqlFact]
+    public Task ConcurrentPollCatchUpSharesPagesAndPreservesCallerState() => BudgetAndQueryTests.WithDatabase(new(), source =>
+        ControlReadBatchScenario.ConcurrentCollaborationCatchUpAsync(new(new PostgreSqlStateStore(source), new PostgreSqlContentStore(source)),
+            interceptors => new PostgreSqlStateStore(new DbContextOptionsBuilder<CellBridgeDbContext>()
+                .UseNpgsql(source).AddInterceptors(interceptors).Options)));
+
+    [PostgreSqlFact]
     public Task CoherentBatchPreservesControlRowsReusesPartitionsAndGuardedClock() => BudgetAndQueryTests.WithDatabase(new(), async source =>
     {
         var content = new PostgreSqlContentStore(source);

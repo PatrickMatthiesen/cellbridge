@@ -1,6 +1,7 @@
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage.Abstractions;
+using CellBridge.TestFixtures;
 
 namespace CellBridge.FssHttp.Tests;
 
@@ -41,6 +42,61 @@ public sealed partial class OcsRoomStoreTests
         {
             release.Set();
             await held;
+        }
+    }
+
+    [Fact]
+    public async Task A_cold_Word_manifest_can_be_reinstalled_after_the_published_room_closes()
+    {
+        var clock = new ManualClock();
+        using var registry = new OcsRoomRegistry(clock);
+        var budget = new OcsBlobBudget(registry);
+        var provider = TestStorage.Memory();
+        using var package = new OcsPackage(provider, budget);
+        var head = Assert.IsType<DocumentHead>(await new CellBridgeDocumentService(provider)
+            .CreateAsync("/shared/retry.docx", MinimalDocx.Create(), TestActor.Value));
+        var ticket = IssueTicket(head, clock.Now.AddHours(1));
+        using var reader = registry.OpenReader(head.ResourceId, default);
+        using var writer = await registry.EnterAsync(head.ResourceId, default);
+        var load = package.AcquireManifest(head);
+        try
+        {
+            await load.WaitAsync(default);
+            var first = JoinWord("first");
+            Assert.True(reader.TryRead(null, first.Read, budget, default, out var initial, load));
+            OcsStoredPart body;
+            using (initial) body = Assert.IsType<OcsStoredPart>(initial.Room.Word?.GetOverride(OcsWord.Body));
+
+            // Sequence the clear between the first installation and the retry.
+            Close(first.Participant);
+            Assert.Null(reader.ReadCursor());
+            var second = JoinWord("second");
+            Assert.NotEqual(first.Read.State!.Cursor.Epoch, second.Read.State!.Cursor.Epoch);
+            Assert.True(reader.TryRead(null, second.Read, budget, default, out var retry, load));
+            using (retry)
+            {
+                Assert.Equal(body.Value, retry.Room.Main.GetValueOrDefault(OcsWord.Body));
+                Assert.Same(body.Blob, retry.Room.Word?.GetOverride(OcsWord.Body)?.Blob);
+                Assert.NotEmpty(body.Blob.Blocks);
+            }
+            Close(second.Participant);
+        }
+        finally { await load.ReleaseAsync(); }
+        Assert.Equal(0, budget.ReservedBytes);
+
+        (string Participant, CollaborationRead Read) JoinWord(string client)
+        {
+            var participant = writer.Room.Join(head, ticket, client, null, existing: false, format: OcsFormats.Word);
+            Assert.NotNull(participant);
+            var change = writer.Room.PrepareChange();
+            writer.Room.Committed(change);
+            return (participant, new(change.Next, true, change.Records, []));
+        }
+
+        void Close(string participant)
+        {
+            writer.Room.Leave(participant);
+            writer.Room.Committed(writer.Room.PrepareChange());
         }
     }
 

@@ -60,7 +60,7 @@ public static class ControlReadBatchScenario
 
         trace.Clear();
         var before = DateTime.UtcNow.AddSeconds(-1);
-        var full = await reader.ReadCollaborationSnapshotAsync(id, null, default);
+        var full = await reader.ReadCollaborationSnapshotAsync(id, null, forPoll: false, default);
         var admissionSql = Assert.Single(trace.Sql, sql => sql.Contains("repository_heads", StringComparison.Ordinal));
         Assert.Contains("repository_coordination", admissionSql);
         Assert.Contains("repository_collaboration", admissionSql);
@@ -125,6 +125,128 @@ public static class ControlReadBatchScenario
 
         await CheckRetainedDeletesAsync(latest.Head, fourth, reader, trace);
         Assert.Equal(0, savepoints.Count);
+    }
+
+    public static async Task ConcurrentCollaborationCatchUpAsync(StorageProvider provider,
+        Func<IInterceptor[], IDocumentRepository> observed)
+    {
+        const int followerCount = 3;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = timeout.Token;
+        var actor = new CellBridgeActor(new("ocs:owner", "owner", "Owner"), CanCreate: true);
+        var head = (await new CellBridgeDocumentService(provider)
+            .CreateAsync("/room-catch-up.xlsx", MinimalXlsx.Create(), actor, cancellationToken: ct))!;
+        var id = head.ResourceId;
+        var writer = Assert.IsAssignableFrom<ICollaborationRepository>(provider.Documents);
+        var first = new CollaborationState(new(Guid.NewGuid(), 1), head.LifecycleGeneration, head.ContentVersion, null);
+        var second = first with { Cursor = first.Cursor with { Version = 2 } };
+        var third = first with { Cursor = first.Cursor with { Version = 3 } };
+        var pages = Enumerable.Range(1, 4)
+            .Select(i => (ReadOnlyMemory<byte>)Enumerable.Repeat((byte)i, CollaborationChange.MaxPageBytes).ToArray())
+            .ToArray();
+        Assert.True(await writer.TryApplyCollaborationAsync(id, head.StateVersion,
+            new(null, first, [new("retired", new byte[] { 1 }, [])], []), ct));
+        Assert.True(await writer.TryApplyCollaborationAsync(id, head.StateVersion,
+            new(first.Cursor, second, [new("room", new byte[] { 2 }, pages), new("s:upload", new byte[] { 1 }, [])],
+                ["retired"]), ct));
+
+        var commands = new CatchUpCommands();
+        var transactions = new FollowerTransactions(followerCount);
+        var reader = Assert.IsAssignableFrom<ICollaborationSnapshotRepository>(observed([commands, transactions]));
+        var polls = new List<Task<CollaborationPoll?>> { reader.ReadCollaborationPollAsync(id, first.Cursor, ct).AsTask() };
+        var leader = polls[0];
+        try
+        {
+            await commands.FirstPageQuery.WaitAsync(ct);
+            var admission = new DocumentActorAdmission(actor.Identity, id, head.LifecycleGeneration,
+                head.Security.AuthorizationPolicy, DocumentAccess.Write)
+                { AuthorityGeneration = head.AuthorityGeneration, StateVersion = head.StateVersion };
+            var changed = await provider.Documents.ExecuteControlAsync(new DocumentControlCommand.SetPermissions(id,
+                admission, head.Security with { Grants = head.Security.Grants.Add("other", DocumentAccess.Read) },
+                head.AuthorityGeneration), ct);
+            Assert.True(changed.Changed);
+
+            using var cancelFollower = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var canceled = reader.ReadCollaborationPollAsync(id, first.Cursor, cancelFollower.Token).AsTask();
+            polls.Add(canceled);
+            for (var i = 1; i < followerCount; i++)
+                polls.Add(reader.ReadCollaborationPollAsync(id, first.Cursor, ct).AsTask());
+
+            // The leader's transaction is still paused. Each follower has selected its own
+            // head and finished its transaction, so any duplicate page queries are observable.
+            await transactions.Completed.WaitAsync(ct);
+            Assert.Equal(1 + followerCount, commands.HeadQueries);
+            Assert.Equal(1, commands.PageQueries);
+            await cancelFollower.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled.WaitAsync(ct));
+            Assert.False(leader.IsCompleted);
+
+            var mutation = await reader.ReadCollaborationSnapshotAsync(id, first.Cursor, forPoll: false, ct);
+            Assert.Equal(second, mutation.Room.State);
+            Assert.Contains(mutation.Room.Records, record => record.Key == "s:upload");
+            Assert.Equal(2, commands.PageQueries);
+
+            Assert.True(await writer.TryApplyCollaborationAsync(id, changed.Current.Head.StateVersion,
+                new(second.Cursor, third, [new("room", new byte[] { 3 }, [])], []), ct));
+            var latest = await reader.ReadCollaborationPollAsync(id, first.Cursor, ct);
+            Assert.NotNull(latest);
+            Assert.Equal(third, latest.Room.State);
+            Assert.Equal(new byte[] { 3 }, Assert.Single(latest.Room.Records).Header.ToArray());
+            Assert.Equal(DocumentAccess.Read, latest.Head.Security.Grants["other"]);
+            Assert.Equal(3, commands.PageQueries);
+
+            commands.Release();
+            CheckCatchUp(await leader, head, granted: false);
+            foreach (var follower in polls.Skip(2))
+                CheckCatchUp(await follower, changed.Current.Head, granted: true);
+            Assert.Equal(3, commands.PageQueries);
+        }
+        finally
+        {
+            commands.Release();
+            Task allPolls = Task.WhenAll(polls);
+            await allPolls.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        // A cold poll that needs schema leases shares the same public pages.
+        // If the original reader cancels, the survivor must retry its snapshot.
+        var blocked = new CatchUpCommands();
+        var joined = new FollowerTransactions(1);
+        var cold = Assert.IsAssignableFrom<ICollaborationSnapshotRepository>(observed([blocked, joined]));
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var original = cold.ReadCollaborationPollAsync(id, null, stop.Token).AsTask();
+        try
+        {
+            await blocked.FirstPageQuery.WaitAsync(ct);
+            var other = cold.ReadCollaborationSnapshotAsync(id, null, forPoll: true, ct).AsTask();
+            await joined.Completed.WaitAsync(ct);
+            Assert.Equal(1, blocked.PageQueries);
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => original);
+            var resumed = await other;
+            Assert.Equal(third, resumed.Room.State);
+            Assert.True(resumed.Room.IsSnapshot);
+            Assert.Equal("room", Assert.Single(resumed.Room.Records).Key);
+            Assert.Equal(2, blocked.PageQueries);
+        }
+        finally { blocked.Release(); }
+
+        void CheckCatchUp(CollaborationPoll? poll, DocumentHead expectedHead, bool granted)
+        {
+            Assert.NotNull(poll);
+            Assert.Equal(expectedHead.StateVersion, poll.Head.StateVersion);
+            Assert.Equal(expectedHead.AuthorityGeneration, poll.Head.AuthorityGeneration);
+            Assert.Equal(granted, poll.Head.Security.Grants.ContainsKey("other"));
+            Assert.Equal(second, poll.Room.State);
+            Assert.False(poll.Room.IsSnapshot);
+            Assert.Equal(["retired"], poll.Room.Removed);
+            var record = Assert.Single(poll.Room.Records);
+            Assert.Equal("room", record.Key);
+            Assert.Equal(new byte[] { 2 }, record.Header.ToArray());
+            Assert.Equal(pages.Length, record.Pages.Count);
+            for (var i = 0; i < pages.Length; i++)
+                Assert.True(pages[i].Span.SequenceEqual(record.Pages[i].Span));
+        }
     }
 
     private static async Task CheckRetainedDeletesAsync(DocumentHead head, CollaborationState state,
@@ -211,6 +333,51 @@ public static class ControlReadBatchScenario
 
         DocumentActorAdmission Admit(DocumentHead head) => new(actor.Identity, head.ResourceId, head.LifecycleGeneration,
             head.Security.AuthorizationPolicy, DocumentAccess.Write) { AuthorityGeneration = head.AuthorityGeneration, StateVersion = head.StateVersion };
+    }
+
+    private sealed class CatchUpCommands : DbCommandInterceptor
+    {
+        private readonly TaskCompletionSource firstPageQuery = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int headQueries;
+        private int pageQueries;
+
+        public Task FirstPageQuery => firstPageQuery.Task;
+        public int HeadQueries => Volatile.Read(ref headQueries);
+        public int PageQueries => Volatile.Read(ref pageQueries);
+        public void Release() => release.TrySetResult();
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            var sql = command.CommandText;
+            if (command.Transaction is not null && sql.Contains("repository_heads", StringComparison.Ordinal))
+                Interlocked.Increment(ref headQueries);
+            if (sql.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) &&
+                sql.Contains("repository_collaboration_pages", StringComparison.Ordinal) &&
+                Interlocked.Increment(ref pageQueries) == 1)
+            {
+                firstPageQuery.SetResult();
+                await release.Task.WaitAsync(cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class FollowerTransactions(int followerCount) : DbTransactionInterceptor
+    {
+        private readonly TaskCompletionSource completed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int transactions;
+
+        public Task Completed => completed.Task;
+
+        public override Task TransactionCommittedAsync(DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref transactions) == followerCount)
+                completed.SetResult();
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class SavepointCount : DbTransactionInterceptor

@@ -239,9 +239,14 @@ snapshot. SQL Server scopes snapshot isolation to the query, even when
 the database uses locking reads by default.
 
 If the cursor changed, the repository reads the head, file and cursor
-again in the same transaction as the changed pages. A cold host goes
-straight to that transaction. The read-only query skips uploads and
-replay receipts. The full admission query still reads both for writers.
+again in a snapshot transaction. A cold host starts there. The first
+poll reads the changed pages in that transaction. Overlapping polls on
+the same host with the same document, starting cursor and target cursor
+share the page read. Each selects its own grants and releases its
+connection before waiting. If the first reader cancels, the others
+start a fresh snapshot. Polls skip uploads and replay receipts. Writers
+read both independently.
+
 External authorization still rechecks the document after the decision.
 If another request advances the local view past the authorized cursor,
 the poll repeats authorization before selecting the newer edit.
@@ -317,6 +322,15 @@ version index. It read 169 index entries and looked up those 169 rows.
 That raised logical reads from 171 to 479 in this example. The extra
 lookups limit work to changed records as the number of unrelated
 receipts grows. A one-version read selected seven index entries.
+
+A repository test held the first page query open while 25 more callers
+selected the same change. The change held 248 pages of 64 KiB each.
+Both databases ran 26 independent head reads. Sharing the page query
+reduced the number of page queries from 26 to one and the distinct
+buffers in the results from 403 MiB to 15.5 MiB. In one run per version,
+managed allocations in the test process fell from 413 to 21.4 MiB on
+PostgreSQL and from 1,268.5 to 54.7 MiB on SQL Server. This comparison
+isolates page sharing and excludes HTTP requests.
 
 In a separate two-host check on each engine, a transaction held
 uncommitted changes to the head, room and file partition. The database

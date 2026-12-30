@@ -119,7 +119,8 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                 bool keep = false;
                 try
                 {
-                    var (read, authorized) = await access.ReadAuthorizedAsync(repository, ticket, room.Cursor, ct);
+                    var (read, authorized) = await access.ReadAuthorizedAsync(repository, ticket, room.Cursor,
+                        forPoll: false, ct);
                     if (authorized is null)
                     {
                         keep = true;
@@ -191,7 +192,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                                 await manifest.WaitAsync(ct);
                                 continue;
                             }
-                            lease.InstallManifest(manifest.Take());
+                            lease.InstallManifest(manifest.CopyManifest());
                         }
                         if (manifest is not null)
                         {

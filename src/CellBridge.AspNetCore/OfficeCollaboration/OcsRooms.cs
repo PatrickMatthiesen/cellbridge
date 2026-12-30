@@ -149,7 +149,7 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
                     if (room.Cursor != after) return false;
                     room.Refresh(read, budget, ct, forPoll: true);
                 }
-                if (!room.HasManifest && loaded is not null) room.InstallManifest(loaded.Take());
+                if (!room.HasManifest && loaded is not null) room.InstallManifest(loaded.CopyManifest());
             }
             catch
             {

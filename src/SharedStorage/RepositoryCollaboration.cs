@@ -39,16 +39,14 @@ internal sealed partial class RelationalDocumentRepository<TContext> : ICollabor
                 return Poll(selected, room is null ? CollaborationRead.Empty : new(room, false, [], []));
         }
 
-        // Cold or changed room. Reselect the grant, file and cursor in the
-        // snapshot that supplies the pages. Never reuse the first statement.
-        return await ReadAsync(async db =>
+        // A cold or changed poll reselects its grant, file and cursor in
+        // a snapshot. Only the pages at the exact same cursor can be shared.
+        var (row, pages) = await ReadRoomAsync<RepositoryPollRow?>(resourceId, after, forPoll: true, async db =>
         {
             var selected = await RepositoryPollRow.Query(db, resourceId).SingleOrDefaultAsync(ct);
-            if (selected is null) return null;
-            var pages = await ReadCollaborationPagesAsync(db, resourceId, after, CollaborationStateOf(selected.Room),
-                forPoll: true, ct);
-            return Poll(selected, pages);
+            return (selected, CollaborationStateOf(selected?.Room));
         }, ct);
+        return row is null ? null : Poll(row, pages);
 
         static CollaborationPoll? Poll(RepositoryPollRow selected, CollaborationRead pages)
         {
@@ -58,9 +56,10 @@ internal sealed partial class RelationalDocumentRepository<TContext> : ICollabor
         }
     }
 
-    internal ValueTask<CollaborationSnapshot> ReadCollaborationSnapshotAsync(Guid resourceId, CollaborationCursor? after,
-        CancellationToken ct) =>
-        ReadAsync<CollaborationSnapshot>(async db =>
+    internal async ValueTask<CollaborationSnapshot> ReadCollaborationSnapshotAsync(Guid resourceId, CollaborationCursor? after,
+        bool forPoll, CancellationToken ct)
+    {
+        var (control, pages) = await ReadRoomAsync<CollaborationControl?>(resourceId, after, forPoll, async db =>
         {
             // OCS checks schema ownership using live leases. The file save
             // itself still validates the full control state under its guard.
@@ -71,15 +70,65 @@ internal sealed partial class RelationalDocumentRepository<TContext> : ICollabor
                 select new { Poll = poll, Now = now, Coordination = state.Json })
                 .AsNoTracking().SingleOrDefaultAsync(ct);
             if (selected is null || Head(selected.Poll.Head) is not { IsDeleted: false } head)
-                return new(CollaborationRead.Empty, null);
+                return (null, null);
             var coordination = ReadCoordination(head, selected.Coordination);
             var file = selected.Poll.File;
-            var control = new CollaborationControl(head, DateTime.SpecifyKind(selected.Now, DateTimeKind.Utc), coordination,
+            var selectedControl = new CollaborationControl(head, DateTime.SpecifyKind(selected.Now, DateTimeKind.Utc), coordination,
                 file is null ? null : ReadPartitionHead(head, file).Knowledge);
-            var pages = await ReadCollaborationPagesAsync(db, resourceId, after, CollaborationStateOf(selected.Poll.Room),
-                forPoll: false, ct);
-            return new(pages, control);
+            return (selectedControl, CollaborationStateOf(selected.Poll.Room));
         }, ct);
+        return new(pages, control);
+    }
+
+    private readonly record struct PollPageKey(Guid Resource, CollaborationCursor? After, CollaborationCursor Target);
+    private readonly Dictionary<PollPageKey, Task<CollaborationRead?>> readingPages = [];
+
+    private async ValueTask<(T Selection, CollaborationRead Room)> ReadRoomAsync<T>(Guid resourceId,
+        CollaborationCursor? after, bool forPoll, Func<TContext, Task<(T Selection, CollaborationState? State)>> select,
+        CancellationToken ct)
+    {
+        while (true)
+        {
+            PollPageKey key = default;
+            TaskCompletionSource<CollaborationRead?>? source = null;
+            Task<CollaborationRead?>? pending = null;
+            CollaborationRead? completed = null;
+            try
+            {
+                (var selection, completed) = await ReadAsync<(T, CollaborationRead?)>(async db =>
+                {
+                    var (selected, state) = await select(db);
+                    if (forPoll && state is not null && state.Cursor != after)
+                    {
+                        // Each caller selects its own head. A cursor fixes the
+                        // page contents even if the grants have since changed.
+                        key = new(resourceId, after, state.Cursor);
+                        lock (readingPages)
+                        {
+                            if (readingPages.TryGetValue(key, out pending)) return (selected, null);
+                            source = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                            readingPages.Add(key, source.Task);
+                        }
+                    }
+                    return (selected, await ReadCollaborationPagesAsync(db, resourceId, after, state, forPoll, ct));
+                }, ct);
+
+                if (completed is not null) return (selection, completed);
+
+                // Release the transaction and connection before waiting. If
+                // the page reader failed or canceled, start a fresh snapshot.
+                if (await pending!.WaitAsync(ct) is { } shared) return (selection, shared);
+            }
+            finally
+            {
+                if (source is not null)
+                {
+                    lock (readingPages) readingPages.Remove(key);
+                    source.SetResult(completed);
+                }
+            }
+        }
+    }
 
     private async Task<CollaborationRead> ReadCollaborationPagesAsync(TContext db, Guid resourceId,
         CollaborationCursor? after, CollaborationState? room, bool forPoll, CancellationToken cancellationToken)

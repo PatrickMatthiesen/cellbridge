@@ -140,19 +140,19 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
 
         // A possible Word save needs the schema owners. Custom and external
         // policies also use this full admission path.
-        var (room, admission) = await ReadAuthorizedAsync(repository, ticket, after, ct);
+        var (room, admission) = await ReadAuthorizedAsync(repository, ticket, after, forPoll: true, ct);
         return admission is null ? default : (new(room, admission.Control.Head,
             admission.Control.FileKnowledge), admission);
     }
 
     internal async ValueTask<(CollaborationRead Room, OfficeCollaborationAdmission? Admission)> ReadAuthorizedAsync(
-        ICollaborationRepository repository, OcsTicket ticket, CollaborationCursor? after, CancellationToken ct)
+        ICollaborationRepository repository, OcsTicket ticket, CollaborationCursor? after, bool forPoll, CancellationToken ct)
     {
         // Select the room no later than its grant. A second read of a newer
         // cursor always needs a new authorization decision.
         if (repository is ICollaborationSnapshotRepository snapshots && ReferenceEquals(repository, documents.Provider.Documents))
         {
-            var snapshot = await snapshots.ReadCollaborationSnapshotAsync(ticket.ResourceId, after, ct);
+            var snapshot = await snapshots.ReadCollaborationSnapshotAsync(ticket.ResourceId, after, forPoll, ct);
             return (snapshot.Room, snapshot.Control is null ? null : await AuthorizeAsync(ticket, ct, snapshot.Control));
         }
 

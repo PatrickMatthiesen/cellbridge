@@ -19,6 +19,14 @@ public sealed class SqlServerControlReadBatchTests(SqlServerFixture fixture)
     }
 
     [Fact]
+    public async Task ConcurrentPollCatchUpSharesPagesAndPreservesCallerState()
+    {
+        var database = await SqlServerDocuments.CreateAsync(fixture);
+        await ControlReadBatchScenario.ConcurrentCollaborationCatchUpAsync(database.Provider(),
+            interceptors => database.Provider(interceptors).Documents);
+    }
+
+    [Fact]
     public async Task IdlePollDoesNotWaitForAnUncommittedWriterOrChangeCallerIsolation()
     {
         var database = await SqlServerDocuments.CreateAsync(fixture);

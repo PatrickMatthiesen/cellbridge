@@ -104,6 +104,7 @@ internal sealed class OcsPackage : IDisposable
             zip.Entries.FirstOrDefault(e => e.FullName == OcsWord.DocumentPath) is not { } entry ||
             entry.UncompressedBytes > OcsPartBuffer.Limit)
             throw new OcsUnsupportedException();
+        chunks.PlanBatchReads([PayloadRange(entry)]);
         using var blob = await OcsPartBuffer.ReadAsync(chunks, entry, budget, ct);
         using var input = OcsPartBuffer.Open(blob, entry);
         return OcsWordXml.Read(input, ct);
@@ -127,7 +128,6 @@ internal sealed class OcsPackage : IDisposable
         private readonly OcsPackage owner;
         private readonly CancellationTokenSource stop = new();
         private readonly Lazy<Task<OcsManifest>> read;
-        private bool transferred;
         internal DocumentPackage Package { get; }
         internal int Users;
 
@@ -140,20 +140,11 @@ internal sealed class OcsPackage : IDisposable
 
         internal Task WaitAsync(CancellationToken ct) => read.Value.WaitAsync(ct);
 
-        // Only the reader installing the view needs a dictionary. The writer
-        // may also need one. Both retain the same immutable blob pages.
-        internal OcsManifest Take()
+        // A retry can install another manifest after the first room view was
+        // cleared. Keep the source owned by the load and share immutable pages.
+        internal OcsManifest CopyManifest()
         {
             var source = read.Value.GetAwaiter().GetResult();
-            lock (owner.loading)
-            {
-                if (Users == 1)
-                {
-                    owner.loading.Remove(Package);
-                    transferred = true;
-                    return source;
-                }
-            }
             return source.Word?.CopyManifest() ??
                 new(new(source.Entries, StringComparer.Ordinal), source.Presentation?.Copy());
         }
@@ -163,11 +154,6 @@ internal sealed class OcsPackage : IDisposable
             lock (owner.loading)
             {
                 if (--Users != 0) return;
-                if (transferred)
-                {
-                    stop.Dispose();
-                    return;
-                }
                 owner.loading.Remove(Package);
             }
             using (stop)
