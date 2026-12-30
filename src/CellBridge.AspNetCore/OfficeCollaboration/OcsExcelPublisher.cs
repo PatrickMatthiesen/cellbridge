@@ -28,6 +28,7 @@ internal sealed class OcsExcelPublisher(StorageProvider provider, ICollaboration
             int waits = 0, collisions = 0;
             while (true)
             {
+                bool awaitingFirstRead = false;
                 // A projection needs only committed parts and members. The poll
                 // view omits private staged uploads and past response pages.
                 using (var reader = registry.OpenReader(head.ResourceId, ct))
@@ -49,13 +50,18 @@ internal sealed class OcsExcelPublisher(StorageProvider provider, ICollaboration
                             var room = lease.Room;
                             if (!room.Matches(head) || room.Format != OcsFormats.Excel) return null;
                             var now = time.GetUtcNow();
-                            if (room.ActiveExcelWriter(control, writer, now) is { } excel)
+                            if (room.ActiveExcelWriter(control, writer, now, out awaitingFirstRead) is { } excel)
                                 return room.PrepareExcelEdit(edit, excel, candidate.Entries.Length, budget, now, ct);
                         }
                     }
                 }
-                if (!opening || waits == 3) return null;
-                await Task.Delay(TimeSpan.FromMilliseconds(75 << waits++), ct);
+                // A slow first dictionary can still be in flight after JOIN_SESSION.
+                // Extend the wait only for a matching editor and a native pointer.
+                int limit = awaitingFirstRead && edit.Previous is not null ? 6 : 3;
+                if (!opening || waits >= limit) return null;
+                int delay = waits switch { 0 => 75, 1 => 150, _ => 300 };
+                waits++;
+                await Task.Delay(TimeSpan.FromMilliseconds(delay), ct);
             }
         }
         catch (Exception error) when (error is OcsCapacityException or OcsUnsupportedException or XmlException)
@@ -93,15 +99,20 @@ internal sealed partial class OcsRoom
         RecordMember(participant);
     }
 
-    internal Guid? ActiveExcelWriter(DocumentControlRead control, Guid writer, DateTimeOffset now)
+    internal Guid? ActiveExcelWriter(DocumentControlRead control, Guid writer, DateTimeOffset now,
+        out bool awaitingFirstRead)
     {
+        awaitingFirstRead = false;
         foreach (var member in members.Values)
         {
-            if (member.Baseline?.WriterJoinedUtc is not { } joined || member.Expires <= now ||
+            if (!member.CanWrite || member.Expires <= now ||
                 !Guid.TryParse(member.ClientId, out var client) || client == writer) continue;
-            if (control.Editors.Any(e => e.ClientId == client && e.AsEditor && e.JoinedUtc == joined &&
-                e.ExpiresUtc > control.UtcNow) && control.Coordination.CoauthorClients.Any(c =>
-                Guid.TryParse(c, out var id) && id == client)) return client;
+            var editor = control.Editors.FirstOrDefault(e => e.ClientId == client && e.AsEditor &&
+                e.ExpiresUtc > control.UtcNow);
+            if (editor is null || !control.Coordination.CoauthorClients.Any(c =>
+                Guid.TryParse(c, out var id) && id == client)) continue;
+            if (member.Baseline?.WriterJoinedUtc == editor.JoinedUtc) return client;
+            if (member.Baseline is null && editor.Metadata.Count > 0) awaitingFirstRead = true;
         }
         return null;
     }

@@ -148,6 +148,51 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
+    public async Task A_joined_Excel_writer_can_finish_its_first_read_during_a_slow_open()
+    {
+        await using var fixture = await StartExcelPublicationFixtureAsync();
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        await using var excel = await OpenExcelWriterAsync(owner);
+        var client = excel.ClientId.ToString("B");
+        var metadata = await fixture.Documents.ExecuteControlAsync(fixture.Head.ResourceId, new FssHttpSubRequest
+        {
+            Type = SubRequestType.EditorsTable,
+            SubRequestDataAttributes =
+            {
+                ["EditorsTableRequestType"] = "UpdateEditorMetadata", ["ClientID"] = client, ["Key"] = "Platform",
+            },
+            SubRequestDataXml = "<SubRequestData>V2luMzI=</SubRequestData>",
+        }, TestActor.Value, default);
+        Assert.Null(metadata.ErrorCode);
+        var ticket = await fixture.GetTicketAsync(owner);
+        var native = await JoinAsync(ocs, ticket, client);
+
+        // Hold the publishing host's last ordinary lookup at the joined
+        // cursor. Excel finishes its first GET_REVISION on the original host.
+        var rooms = new PausingPollRepository((ICollaborationRepository)fixture.Documents.Provider.Documents);
+        await using var publisher = await Fixture.StartAsync(shared: fixture, rooms: rooms,
+            configure: options => options.EnableOfficeRealTime = true);
+        using var editor = publisher.Client("editor");
+        await using var external = await OpenExcelWriterAsync(editor);
+        var waiting = new TaskCompletionSource<PollPause>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        rooms.OnRead = (_, _) =>
+        {
+            if (++reads == 3) waiting.SetResult(rooms.PauseNextRead());
+        };
+        var save = SaveExcelCellsAsync(new ExcelWorkbookSession(external), new ExcelCellEdit("B2", ExcelCellValue.Number(43)));
+        using var pause = await waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await pause.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+        var (baseline, _) = await GetRevisionAsync(ocs, ticket, native);
+        pause.Resume();
+        await save;
+        var revision = baseline.GetProperty("NewRevisionId");
+        var (update, _) = await GetRevisionAsync(ocs, ticket, native, PollControl(revision));
+        AssertNextRevision(revision, update);
+    }
+
+    [Fact]
     public async Task A_cold_Excel_publisher_skips_private_uploads_larger_than_its_room_budget()
     {
         await using var fixture = await StartExcelPublicationFixtureAsync();

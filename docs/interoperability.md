@@ -437,6 +437,17 @@ three changes, then two more after a desktop edit. Excel displayed all five.
 In a longer run 70 .NET saves alternated between the two hosts. Excel showed
 the latest value at each check and retained a native edit made after save 35.
 
+A slow first `GET_REVISION` can race the first external save. In a two-host
+test the save committed while the request was in progress. Excel received
+HTTP 410, reloaded the file and lost the original merge base. Holding the
+first request for 911 ms reproduced this sequence. Excel missed the second
+browser edit. After the server [extended the wait for a joined editor](office-protocol-profiles.md#excel-cell-edits-from-other-writers),
+Excel displayed both changes with delays of 785 and 983 ms on two hosts
+and 917 ms on one host. With a 2,297 ms delay the save committed before the
+read finished. Excel again reloaded the first change and missed the second.
+The wait limits how long the server defers a save. It cannot guarantee that
+Excel finishes opening the workbook in time.
+
 With eight notifications suppressed, the next notification brought the
 window up to date. In another trial the test host held Excel's next
 `GET_REVISION` while a .NET session saved 68 changes without notifications.

@@ -201,13 +201,20 @@ editor and schema lease. The server checks the response size before recording
 that read. A full read after a change to the document state checks the
 writer's leases again, including leases acquired or replaced after joining
 OCS. Repeated reads at the same state and ordinary revision polls do not
-write another merge base. For an initial edit or a pending transition, the
-server allows up to three short waits totaling 525 ms for that first read,
-outside the document and room locks. When those two writers are the only
-coauthors, the verified read lets the file commit finish their pending
-transition. A join alone or another user's client ID cannot do this. This
-also applies to a literal edit without a native pointer in an empty revision
-stream. The server then publishes the file without creating a stream.
+write another merge base.
+
+For an initial edit or a pending transition, the server allows up to three
+waits totaling 525 ms for the first read. If a matching Excel editor has
+joined OCS but has no merge base yet, a workbook with a native revision
+pointer gets up to three more waits of 300 ms each. These waits hold no
+document or room lock. If the read is still missing, the server falls back
+to ordinary file publication.
+
+When those two writers are the only coauthors, the verified read lets
+the file commit finish their pending transition. A join alone or another
+user's client ID cannot do this. This also applies to a literal edit
+without a native pointer in an empty revision stream. The server then
+publishes the file without creating a stream.
 
 To merge the edit, the open workbook needs Excel's native revision pointer and the
 changed sheets need stable UIDs. The server appends an `alt/` revision stream
