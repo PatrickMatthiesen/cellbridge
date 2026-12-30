@@ -91,8 +91,9 @@ public sealed class OcsParticipantReplayTests
             room.Apply(participant, requests[i], [], null, null, null, []);
             var change = await CommitAsync(repository, head, room);
             var record = Assert.Single(change.Records);
-            Assert.Equal("r:" + participant, record.Key);
-            Assert.InRange(record.Header.Length, 1, CollaborationChange.MaxPageBytes);
+            Assert.Equal($"r:{participant}:{i % 64:D2}", record.Key);
+            Assert.InRange(record.Header.Length, 1, 900);
+            Assert.Empty(record.Pages);
             Assert.Empty(change.Removed);
             if (i != 63) continue;
             warmRoom.Refresh(await repository.ReadCollaborationAsync(head.ResourceId, after: null), budget, default);
@@ -113,7 +114,7 @@ public sealed class OcsParticipantReplayTests
 
         var restarted = new OcsRoom();
         var snapshot = await repository.ReadCollaborationAsync(head.ResourceId, after: null);
-        Assert.Equal(4, snapshot.Records.Count);
+        Assert.Equal(67, snapshot.Records.Count);
         restarted.Refresh(snapshot, budget, default);
         Assert.True(restarted.IsMember("writer", room.Id, participant, renewed.Id, ticket.ExpiresUtc));
         Assert.False(restarted.IsReplay(participant, requests[0], out _));
@@ -126,7 +127,9 @@ public sealed class OcsParticipantReplayTests
 
         restarted.Expire(renewed.ExpiresUtc);
         var expired = await CommitAsync(repository, head, restarted);
-        Assert.Equal(["m:" + participant, "r:" + participant], expired.Removed.Order());
+        var expiredKeys = snapshot.Records.Where(record =>
+            record.Key == "m:" + participant || record.Key.StartsWith($"r:{participant}:", StringComparison.Ordinal));
+        Assert.Equal(expiredKeys.Select(record => record.Key).Order(), expired.Removed.Order());
         var incremental = await repository.ReadCollaborationAsync(head.ResourceId, room.Cursor);
         Assert.False(incremental.IsSnapshot);
         room.Refresh(incremental, budget, default);
@@ -139,7 +142,7 @@ public sealed class OcsParticipantReplayTests
         Assert.False(room.IsReplay(returned, requests[^1], out _));
         room.Leave(other);
         var departed = await CommitAsync(repository, head, room);
-        Assert.Contains("r:" + other, departed.Removed);
+        Assert.Contains($"r:{other}:00", departed.Removed);
         Assert.False(room.IsReplay(other, requests[^1], out _));
         var afterLeave = await repository.ReadCollaborationAsync(head.ResourceId, after: null);
         Assert.DoesNotContain(afterLeave.Records, record => record.Key.StartsWith("r:", StringComparison.Ordinal));

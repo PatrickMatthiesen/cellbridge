@@ -13,6 +13,7 @@ internal sealed class OcsBlobBudget(OcsRoomRegistry? rooms = null, int capacity 
     internal const int MaxBlobCount = 1024;
     internal const int MaxRoomPoolBytes = 96 * 1024 * 1024;
     private long used;
+    internal long ReservedBytes => Interlocked.Read(ref used);
 
     internal byte[] Rent(int size)
     {

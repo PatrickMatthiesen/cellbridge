@@ -10,7 +10,7 @@ namespace CellBridge.AspNetCore;
 
 // Retain only mutable room information. The document's verified ZIP index supplies the
 // published dictionary. Each participant has its own keys for membership and replay receipts.
-internal sealed partial class OcsRoom
+internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = null)
 {
     private sealed record SessionData(string Id, string Format, string Path, DocumentAuthorizationBinding? Policy,
         long Sequence, long HostSequence, long? LastRevision, long? IndexSavedRevision,
@@ -32,9 +32,55 @@ internal sealed partial class OcsRoom
     private static string UploadKey(string participant, string id) =>
         "s:" + participant + ":" + Convert.ToHexString(Convert.FromBase64String(id));
 
-    // At most 64 receipts, each under 900 bytes even with 128 fully escaped UTF-16
-    // code units for the request ID, a 64-byte hex fingerprint and a 19-digit sequence.
-    private static string ReceiptKey(string participant) => "r:" + participant;
+    private static string LegacyReceiptKey(string participant) => "r:" + participant;
+    private static string ReceiptKey(string participant, int slot) =>
+        "r:" + participant + ":" + slot.ToString("D2", CultureInfo.InvariantCulture);
+
+    private static int ReceiptSlot(long ordinal) => (int)((ordinal - 1) % MaxReceipts);
+
+    private void RecordReceipt(string participant, Member member, Receipt receipt)
+    {
+        // A participant's ordinal advances even when the revision stays the same.
+        // Reusing the slot evicts the oldest receipt without producing a tombstone.
+        var slot = ReceiptSlot(receipt.Ordinal);
+        member.ReceiptSlots[slot] = receipt;
+        member.ReceiptOrdinal = receipt.Ordinal;
+        Record(ReceiptKey(participant, slot), receipt);
+        // New slots displace the oldest entries in the old queue. Once the ring
+        // fills, no entries from the queue are needed and its row can be removed.
+        if (member.ReceiptSlots.Count != MaxReceipts || member.LegacyReceipts is null) return;
+        member.LegacyReceipts = null;
+        Remove(LegacyReceiptKey(participant));
+    }
+
+    private void RestoreReceipt(CollaborationRecord row)
+    {
+        var (participant, slot) = ReceiptIdentity(row.Key);
+        if (!members.TryGetValue(participant, out var member)) throw Corrupt();
+        if (slot is null)
+        {
+            var saved = Decode<Receipt[]>(row);
+            if (saved.Length is 0 or > MaxReceipts) throw Corrupt();
+            member.LegacyReceipts = saved;
+            return;
+        }
+
+        var receipt = Decode<Receipt>(row);
+        if (receipt.Ordinal <= 0 || ReceiptSlot(receipt.Ordinal) != slot) throw Corrupt();
+        member.ReceiptSlots[slot.Value] = receipt;
+        member.ReceiptOrdinal = Math.Max(member.ReceiptOrdinal, receipt.Ordinal);
+    }
+
+    private static (string Participant, int? Slot) ReceiptIdentity(string key)
+    {
+        const int participantEnd = 38; // Prefix plus the 36-character participant ID.
+        if (key.Length == participantEnd) return (key[2..], null);
+        if (key.Length != participantEnd + 3 || key[participantEnd] != ':' ||
+            !int.TryParse(key.AsSpan(participantEnd + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var slot) ||
+            slot >= MaxReceipts)
+            throw Corrupt();
+        return (key[2..participantEnd], slot);
+    }
 
     private static string PartKey(string prefix, string name) =>
         prefix + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(name)));
@@ -49,6 +95,14 @@ internal sealed partial class OcsRoom
             {
                 using var encoded = OcsResponseControl.Serialize(delta, CollaborationChange.MaxPageBytes);
                 header = encoded.Bytes.ToArray();
+            }
+            catch (InvalidDataException) when (delta.Workbook is not null)
+            {
+                // Preserve the overlay even when a peer will need the ZIP index.
+                var namesOnly = delta with { Workbook = null };
+                history[delta.Sequence] = namesOnly;
+                Record(key, namesOnly);
+                return;
             }
             catch (InvalidDataException)
             {
@@ -158,6 +212,16 @@ internal sealed partial class OcsRoom
             RecordWirePart(key, Main[key], Presentation!.GetOverride(key));
     }
 
+    internal void ReuseManifest(OcsRoom source)
+    {
+        if (!source.HasManifest || Id != source.Id || Generation != source.Generation ||
+            ContentVersion != source.ContentVersion || Format != source.Format) return;
+        // A PowerPoint wire name can change without republishing the ZIP.
+        if (source.Presentation is not null && Cursor != source.Cursor) return;
+        InstallManifest(source.Word?.CopyManifest() ??
+            new(new(source.Main, StringComparer.Ordinal), source.Presentation?.Copy()));
+    }
+
     internal void InstallManifest(OcsManifest manifest)
     {
         Main = manifest.Entries;
@@ -197,19 +261,38 @@ internal sealed partial class OcsRoom
         Cursor = change.Next?.Cursor;
         writes.Clear();
         removals.Clear();
+        publish?.Invoke(change);
     }
 
-    internal void Refresh(CollaborationRead read, OcsBlobBudget budget, CancellationToken ct)
+    internal void ApplyCommitted(CollaborationRead read, OcsRoom writer)
+    {
+        Restore(read, null, CancellationToken.None, forPoll: true, writer);
+        if (!HasManifest) ReuseManifest(writer);
+    }
+
+    internal void Refresh(CollaborationRead read, OcsBlobBudget budget, CancellationToken ct, bool forPoll = false) =>
+        Restore(read, budget, ct, forPoll, writer: null);
+
+    private void Restore(CollaborationRead read, OcsBlobBudget? budget, CancellationToken ct, bool forPoll,
+        OcsRoom? writer)
     {
         if (read.State?.Cursor == Cursor) return;
-        if (read.IsSnapshot) Clear();
+        var previousVersion = ContentVersion;
+        var previousSequence = Sequence;
+        var previousSession = Id;
+        if (read.IsSnapshot)
+        {
+            // Membership and receipts can exhaust cursor retention without a
+            // single file edit. Session identity and the revision journal below
+            // still determine whether the cached dictionary can be advanced.
+            Reset(keepManifest: Presentation is null && read.State is { } next &&
+                next.Cursor.Epoch == Cursor?.Epoch && next.LifecycleGeneration == Generation);
+        }
         if (read.State is not { } state) return;
-        // PowerPoint journals the wire values for every changed package
-        // entry. Apply them to a warm manifest without reopening other slides.
-        if (state.ContentVersion != ContentVersion && Presentation is null) ReleaseManifest();
         Generation = state.LifecycleGeneration;
         ContentVersion = state.ContentVersion;
-        foreach (var key in read.Removed) Forget(key);
+        foreach (var key in read.Removed)
+            if (!forPoll || key[0] is not ('r' or 's')) Forget(key);
         // Uploads refer to their participant. Materialize membership before reading pages.
         foreach (var row in read.Records)
         {
@@ -218,10 +301,10 @@ internal sealed partial class OcsRoom
             {
                 case "room":
                     var session = Decode<SessionData>(row);
-                    if (session.Id != Id && Presentation is not null)
+                    if (session.Id != previousSession)
                     {
+                        if (Presentation is not null) partNames.Clear();
                         ReleaseManifest();
-                        partNames.Clear();
                     }
                     Id = session.Id;
                     Format = session.Format;
@@ -258,20 +341,14 @@ internal sealed partial class OcsRoom
         foreach (var row in read.Records)
         {
             ct.ThrowIfCancellationRequested();
-            if (row.Key is ['r', ':', ..])
-            {
-                var saved = Decode<Receipt[]>(row);
-                if (saved.Length is 0 or > MaxReceipts || !members.TryGetValue(row.Key[2..], out var member))
-                    throw Corrupt();
-                member.Receipts.Clear();
-                foreach (var receipt in saved) member.Receipts.Enqueue(receipt);
-            }
+            if (forPoll && row.Key[0] is 'r' or 's') continue;
+            if (row.Key is ['r', ':', ..]) RestoreReceipt(row);
             else if (row.Key[0] == 's')
             {
                 var (participant, id) = UploadIdentity(row.Key);
                 var staged = members[participant].Staged;
                 if (staged.Remove(id, out var old)) DropUpload(participant, old);
-                var blob = RestoreBlob(row, id, Decode<int>(row), budget);
+                var blob = RestoreBlob(row, id, Decode<int>(row), budget!);
                 staged.Add(id, blob);
                 stagedBytes += blob.ReservedBytes;
                 stagedCount++;
@@ -282,9 +359,16 @@ internal sealed partial class OcsRoom
                 var part = Decode<PartData>(row);
                 if (PartKey(row.Key[..2], part.Name) != row.Key) throw Corrupt();
                 partNames[row.Key] = part.Name;
-                OcsStoredPart? stored = part.ExpandedBytes is { } expanded
-                    ? new(part.Value, RestoreBlob(row, part.Value.BlobReference, checked((int)part.Value.BlobSize), budget), expanded)
-                    : null;
+                OcsStoredPart? stored = null;
+                if (part.ExpandedBytes is { } expanded)
+                {
+                    // Local commits already own the validated immutable pages.
+                    // A peer supplies serialized pages that need verification.
+                    var blob = writer is null
+                        ? RestoreBlob(row, part.Value.BlobReference, checked((int)part.Value.BlobSize), budget!)
+                        : (row.Key[0] == 'w' ? writer.wireChanges[part.Name].Override! : writer.Alternate[part.Name]).Blob.Retain();
+                    stored = new(part.Value, blob, expanded);
+                }
                 if (row.Key[0] == 'w')
                 {
                     wireChanges.Add(part.Name, new(part.Value, stored));
@@ -301,6 +385,16 @@ internal sealed partial class OcsRoom
                     AddAlternate(part.Name, stored);
                 }
             }
+        }
+        if (HasManifest && previousVersion != ContentVersion && Presentation is null)
+        {
+            // PowerPoint was refreshed by its wire records above. Word checkpoints
+            // journal all document-dependent streams. A writer will need the new
+            // document.xml, but a reader can use the streams immediately.
+            if (Word is { } word && word.CheckpointParts().All(part => Alternate.ContainsKey(part.Key)))
+                word.InvalidateSource();
+            else if (Format != OcsFormats.Excel || !RefreshWorkbook(previousSequence, previousVersion))
+                ReleaseManifest();
         }
         if (participants.Count != members.Count || Id.Length == 0 || HostSequence < 1 ||
             Sequence < HostSequence || state.Pending != Pending ||
@@ -338,7 +432,10 @@ internal sealed partial class OcsRoom
                 if (partNames.Remove(key, out var source)) Presentation?.RemovePartAlias(source);
                 break;
             case ['r', ':', ..]:
-                if (members.TryGetValue(key[2..], out var receiptOwner)) receiptOwner.Receipts.Clear();
+                var (owner, slot) = ReceiptIdentity(key);
+                if (!members.TryGetValue(owner, out var receiptOwner)) break;
+                if (slot is { } index) receiptOwner.ReceiptSlots.Remove(index);
+                else receiptOwner.LegacyReceipts = null;
                 break;
             case ['h', ':', ..]:
                 history.Remove(Number(key));

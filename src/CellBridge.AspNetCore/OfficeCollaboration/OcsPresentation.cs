@@ -91,6 +91,13 @@ internal sealed class OcsPresentation(IReadOnlyDictionary<string, string> hostTo
 
     internal OcsStoredPart? GetOverride(string key) => overrides.GetValueOrDefault(key);
 
+    internal OcsPresentation Copy()
+    {
+        var copy = new OcsPresentation(wireToHost.ToDictionary(p => p.Value, p => p.Key, StringComparer.Ordinal), pages);
+        foreach (var (key, part) in overrides) copy.RestoreOverride(key, part);
+        return copy;
+    }
+
     internal void RestoreOverride(string key, OcsStoredPart? part)
     {
         if (overrides.Remove(key, out var previous))

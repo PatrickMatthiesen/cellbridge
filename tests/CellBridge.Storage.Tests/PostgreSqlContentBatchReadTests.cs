@@ -27,11 +27,12 @@ public sealed class PostgreSqlContentBatchReadTests
             await connection.OpenAsync();
             Assert.Equal(bytes, (await content.ReadManyAsync([handle]))[handle.Key]);
             Assert.Equal(System.Data.ConnectionState.Open, connection.State);
+            Assert.Equal(2, commands.Sql.Count);
             Assert.All(commands.Timeouts, timeout => Assert.Equal(47, timeout));
         });
 
     [PostgreSqlFact]
-    public Task SixtyFiveObjectsUseTwoQueriesPerBoundedBatchAndReleaseTheConnection() =>
+    public Task SixtyFiveObjectsUseOneCommandPerBoundedBatch() =>
         BudgetAndQueryTests.WithDatabase(new(), async source =>
         {
             var writer = new PostgreSqlContentStore(source);
@@ -50,9 +51,16 @@ public sealed class PostgreSqlContentBatchReadTests
                 .AddInterceptors(commands).Options);
             // Call the provider directly to verify it also bounds requests that bypass the extension.
             var result = await store.ReadManyAsync(handles.Concat(handles).ToArray());
-            Assert.Equal(4, commands.Sql.Count);
-            Assert.All(commands.Sql, sql => Assert.StartsWith("SELECT", sql));
+            Assert.Equal(2, commands.Sql.Count);
+            Assert.Equal([1, 1], commands.ParameterCounts);
+            Assert.All(commands.Sql, sql =>
+            {
+                Assert.StartsWith("SELECT", sql);
+                Assert.Contains("FROM cellbridge_objects", sql);
+                Assert.Contains("LEFT JOIN cellbridge_chunks", sql);
+            });
             Assert.Equal(expected.Count, result.Count);
+            Assert.Equal(handles.Select(handle => handle.Key), result.Keys);
             foreach (var handle in handles) Assert.Equal(expected[handle.Key], result[handle.Key]);
             commands.Sql.Clear();
             Assert.Empty(await store.ReadManyAsync([]));
@@ -61,10 +69,10 @@ public sealed class PostgreSqlContentBatchReadTests
             var sequential = new PostgreSqlContentStore(new DbContextOptionsBuilder<CellBridgeDbContext>(options)
                 .LogTo((id, _) => id == RelationalEventId.CommandExecuted,
                     data => efCommands.Add(((CommandExecutedEventData)data).Command.CommandText)).Options);
-            // EF executes both queries with an interceptor and only the
-            // metadata query per batch when the chunks use sequential access.
+            // The interceptor sees one command per batch. The sequential path
+            // executes the generated command directly and avoids EF materialization.
             await RelationalQueryStagingScenario.VerifyAsync(writer, expected, handles,
-                (store, commands.Sql, 4), (sequential, efCommands, 2));
+                (store, commands.Sql, 2), (sequential, efCommands, 0));
             Assert.Empty(await store.ReadVerifiedAsync(handles[0]));
         });
 
@@ -113,6 +121,20 @@ public sealed class PostgreSqlContentBatchReadTests
             var missing = new ContentHandle(new string('0', 64), 0, new string('0', 64));
             await Assert.ThrowsAsync<StorageCorruptionException>(() => store.ReadManyAsync([missing]).AsTask());
             await RelationalQueryStagingScenario.RejectCorruptionAsync(missing, store, fallback);
+
+            var duplicate = await store.WriteAsync(new MemoryStream([1, 2, 3]));
+            await using (var damage = source.CreateCommand("ALTER TABLE cellbridge_chunks DROP CONSTRAINT cellbridge_chunks_pkey"))
+                await damage.ExecuteNonQueryAsync();
+            await using (var insert = source.CreateCommand("""
+                INSERT INTO cellbridge_chunks(object_key,ordinal,bytes)
+                SELECT object_key,ordinal,bytes FROM cellbridge_chunks WHERE object_key=$1
+                """))
+            {
+                insert.Parameters.AddWithValue(duplicate.Key);
+                await insert.ExecuteNonQueryAsync();
+            }
+            await Assert.ThrowsAsync<StorageCorruptionException>(() => store.ReadManyAsync([duplicate]).AsTask());
+            await RelationalQueryStagingScenario.RejectCorruptionAsync(duplicate, store, fallback);
         });
 
     [PostgreSqlFact]
@@ -138,8 +160,14 @@ public sealed class PostgreSqlContentBatchReadTests
     {
         public List<string> Sql { get; } = [];
         public List<int> Timeouts { get; } = [];
+        public List<int> ParameterCounts { get; } = [];
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
-        { Sql.Add(command.CommandText); Timeouts.Add(command.CommandTimeout); return ValueTask.FromResult(result); }
+        {
+            Sql.Add(command.CommandText);
+            Timeouts.Add(command.CommandTimeout);
+            ParameterCounts.Add(command.Parameters.Count);
+            return ValueTask.FromResult(result);
+        }
     }
 }

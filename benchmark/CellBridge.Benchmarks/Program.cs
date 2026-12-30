@@ -4,6 +4,9 @@ using CellBridge.TestInfrastructure;
 if (args.Length > 0 && args[0] == "--load-test")
     return await CellBridgeLoadTests.RunAsync(args[1..]);
 
+if (args.Length > 0 && args[0] == "--ocs-load")
+    return await OcsLoadDiagnostic.RunAsync(args[1..]);
+
 // Build with dotnet build -c Release benchmark/CellBridge.Benchmarks.
 // Run a single suite in a fresh process for comparable process-lifetime peak RSS:
 // dotnet run -c Release --no-build --project benchmark/CellBridge.Benchmarks -- --perf-suite macro

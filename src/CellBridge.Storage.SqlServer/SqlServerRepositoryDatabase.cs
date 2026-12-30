@@ -17,8 +17,8 @@ internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocu
     public IsolationLevel ReadIsolation => IsolationLevel.Snapshot;
     public IQueryable<ObjectRow> ObjectsAtKeys(SqlServerDocumentDbContext db, IReadOnlyList<string> keys) =>
         SqlServerDocumentDatabase.QueryObjectsAtKeys(db, keys);
-    public IQueryable<ChunkRow> ChunksAtKeys(SqlServerDocumentDbContext db, string[] keys) =>
-        SqlServerDocumentDatabase.QueryChunksAtKeys(db, keys);
+    public ContentBatchQuery ContentAtKeys(SqlServerDocumentDbContext db, string[] keys) =>
+        SqlServerDocumentDatabase.QueryContentAtKeys(db, keys);
     public IAsyncEnumerable<string> ReadSelectedPartitionElementsAsync(SqlServerDocumentDbContext db, IndexedGraphScope scope,
         long sequence, RepositoryPartitionElementSelector[] selectors) => ReadSelectedPartitionElementsCoreAsync(db, scope, sequence, selectors);
 
@@ -176,29 +176,79 @@ internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocu
             .TagWith("CellBridge coherent control snapshot")
             .OrderBy(row => row.Kind).ThenBy(row => row.ClientId).ThenBy(row => row.Partition).ToArrayAsync(ct);
         if (records.Length == 0) return null;
-        var first = records[0];
-        var head = new RepositoryHeadRow
-        {
-            ResourceId = first.ResourceId, PathKey = first.PathKey!, PathHash = first.PathHash!,
-            Lifecycle = first.Lifecycle, StateVersion = first.StateVersion, IsDeleted = first.IsDeleted,
-            PendingDeliveries = first.PendingDeliveries, DeliveryBlocked = first.DeliveryBlocked,
-            Json = DocumentEncoding.Decode(first.EncodedJson),
-        };
-        return new(head, records.Select(row => new RepositoryControlRow
+        return new(records[0].Head(), records.Select(row => new RepositoryControlRow
         {
             Kind = row.Kind, EncodedJson = row.Kind == 0 ? null : row.EncodedJson,
             ClientId = row.ClientId, Partition = row.Partition, Sequence = row.Sequence, UtcNow = row.UtcNow,
         }).ToArray());
     }
 
-    private sealed class ControlRecord
+    // ALLOW_SNAPSHOT_ISOLATION does not turn on READ_COMMITTED_SNAPSHOT.
+    // Scope the isolation level to this statement so a concurrent checkpoint
+    // cannot split the grant, file and cursor or block an idle reader.
+    public async Task<RepositoryPollRow?> ReadIdlePollAsync(SqlServerDocumentDbContext db, Guid id, CancellationToken ct)
+    {
+        var records = await db.Database.SqlQuery<PollRecord>($"""
+            EXEC sys.sp_executesql N'
+                SET TRANSACTION ISOLATION LEVEL SNAPSHOT;
+                SELECT h.ResourceId, h.Lifecycle, h.StateVersion, h.IsDeleted, h.PendingDeliveries, h.DeliveryBlocked,
+                       h.PathKey, h.PathHash, h.[Json] AS EncodedJson, p.[Json] AS FileJson, p.Sequence,
+                       r.Epoch, r.Version, r.Lifecycle AS RoomLifecycle, r.ContentVersion, r.ExpiresUtc
+                FROM cellbridge_documents.repository_heads h
+                LEFT JOIN cellbridge_documents.repository_collaboration r ON r.ResourceId=h.ResourceId
+                LEFT JOIN cellbridge_documents.repository_partitions p ON p.ResourceId=h.ResourceId
+                     AND p.Lifecycle=h.Lifecycle AND p.[Partition]=0
+                WHERE h.ResourceId=@id', N'@id uniqueidentifier', @id={id}
+            """).ToArrayAsync(ct);
+        if (records.SingleOrDefault() is not { } row) return null;
+        return new()
+        {
+            Head = row.Head(),
+            Room = row.Epoch is { } epoch ? new()
+            {
+                ResourceId = id, Epoch = epoch, Version = row.Version!.Value, Lifecycle = row.RoomLifecycle!.Value,
+                ContentVersion = row.ContentVersion!.Value, ExpiresUtc = row.ExpiresUtc,
+            } : null,
+            File = row.FileJson is { } file ? new()
+            {
+                ResourceId = id, Lifecycle = row.Lifecycle, Partition = 0, Sequence = row.Sequence!.Value,
+                Json = DocumentEncoding.Decode(file),
+            } : null,
+        };
+    }
+
+    // Ordering by key and page can otherwise make SQL Server read every
+    // retained receipt in the room to find even a single new version.
+    public IQueryable<RepositoryCollaborationPageRow> CollaborationPagesAfter(SqlServerDocumentDbContext db,
+        Guid id, long version) => db.Set<RepositoryCollaborationPageRow>().FromSql($"""
+            SELECT * FROM cellbridge_documents.repository_collaboration_pages
+            WITH (FORCESEEK(IX_repository_collaboration_pages_version (ResourceId, Version)))
+            WHERE ResourceId={id} AND Version>{version}
+            """);
+
+    private sealed class PollRecord : HeadRecord
+    {
+        public byte[]? FileJson { get; set; }
+        public long? Sequence { get; set; }
+        public Guid? Epoch { get; set; }
+        public long? Version { get; set; }
+        public long? RoomLifecycle { get; set; }
+        public long? ContentVersion { get; set; }
+        public DateTime? ExpiresUtc { get; set; }
+    }
+
+    private sealed class ControlRecord : HeadRecord
     {
         public int Kind { get; set; }
-        public required byte[] EncodedJson { get; set; }
         public Guid? ClientId { get; set; }
         public int? Partition { get; set; }
         public long? Sequence { get; set; }
         public DateTime? UtcNow { get; set; }
+    }
+
+    private class HeadRecord
+    {
+        public required byte[] EncodedJson { get; set; }
         public string? PathKey { get; set; }
         public string? PathHash { get; set; }
         public Guid ResourceId { get; set; }
@@ -207,11 +257,22 @@ internal sealed class SqlServerRepositoryDatabase(DbContextOptions<SqlServerDocu
         public bool IsDeleted { get; set; }
         public int PendingDeliveries { get; set; }
         public bool DeliveryBlocked { get; set; }
+
+        internal RepositoryHeadRow Head() => new()
+        {
+            ResourceId = ResourceId, PathKey = PathKey!, PathHash = PathHash!,
+            Lifecycle = Lifecycle, StateVersion = StateVersion, IsDeleted = IsDeleted,
+            PendingDeliveries = PendingDeliveries, DeliveryBlocked = DeliveryBlocked,
+            Json = DocumentEncoding.Decode(EncodedJson),
+        };
     }
 
-    public Task<DateTime> ClockAsync(SqlServerDocumentDbContext db, CancellationToken ct) => ClockCoreAsync(db, ct);
-    private static async Task<DateTime> ClockCoreAsync(SqlServerDocumentDbContext db, CancellationToken ct) => DateTime.SpecifyKind(
-        await db.Database.SqlQueryRaw<DateTime>("SELECT SYSUTCDATETIME() AS Value").SingleAsync(ct), DateTimeKind.Utc);
+    public IQueryable<DateTime> Clock(SqlServerDocumentDbContext db) =>
+        db.Database.SqlQueryRaw<DateTime>("SELECT SYSUTCDATETIME() AS Value");
+    public IQueryable<RepositoryHeadRow> GuardedHead(SqlServerDocumentDbContext db, Guid id) =>
+        db.Set<RepositoryHeadRow>().FromSql($"""
+            SELECT * FROM cellbridge_documents.repository_heads WITH (UPDLOCK,ROWLOCK) WHERE ResourceId={id}
+            """);
     public Task GuardAsync(SqlServerDocumentDbContext db, Guid id, CancellationToken ct) => db.Database.ExecuteSqlAsync($"""
         SELECT ResourceId FROM cellbridge_documents.repository_heads WITH (UPDLOCK,ROWLOCK) WHERE ResourceId={id}
         """, ct);

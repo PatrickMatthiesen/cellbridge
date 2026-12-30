@@ -59,8 +59,8 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
         catch (Exception error) when (database.IsDatabaseException(error))
         { throw new StorageUnavailableException("The normalized document read failed.", error); }
     }
-    // A single head statement and exact immutable identities need no transaction
-    // shared with another mutable record. Keep one connection for chunked reads.
+    // A single coherent statement or reads of exact immutable identities
+    // need no shared transaction. Keep one connection for chunked reads.
     // EF's open count preserves an explicitly supplied caller-owned connection.
     private async ValueTask<T> ReadWithoutTransactionAsync<T>(Func<TContext, Task<T>> read, CancellationToken ct)
     {
@@ -128,18 +128,22 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
             throw new StorageCorruptionException("A partition head disagrees with its indexed identity.");
         return partition;
     }
+    private static CoordinationState ReadCoordination(DocumentHead head, string? json)
+    {
+        var coordination = Decode<CoordinationState>(json ??
+            throw new StorageCorruptionException("Missing normalized coordination record."));
+        if (head.CoordinationGeneration != coordination.Generation)
+            throw new StorageCorruptionException("The document head disagrees with its coordination generation.");
+        return coordination;
+    }
     private async Task<DocumentControlRead> ControlAsync(TContext db, DocumentHead head, CancellationToken ct,
         IReadOnlyList<RepositoryPartitionRow>? knownPartitions = null, DateTime? knownNow = null,
         RepositoryControlRow[]? knownRows = null)
     {
         var rows = knownRows ?? await database.ReadControlRowsAsync(db, head.ResourceId, head.LifecycleGeneration,
             includePartitions: knownPartitions is null, includeClock: knownNow is null, ct);
-        var coordinationRow = rows.SingleOrDefault(row => row.Kind == 1)
-            ?? throw new StorageCorruptionException("Missing normalized coordination record.");
-        var coordination = ControlJson(coordinationRow);
-        var decodedCoordination = Decode<CoordinationState>(coordination);
-        if (head.CoordinationGeneration != decodedCoordination.Generation)
-            throw new StorageCorruptionException("The document head disagrees with its coordination generation.");
+        var coordinationRow = rows.SingleOrDefault(row => row.Kind == 1);
+        var decodedCoordination = ReadCoordination(head, coordinationRow is null ? null : ControlJson(coordinationRow));
         var partitions = knownPartitions ?? rows.Where(row => row.Kind == 3).Select(row => new RepositoryPartitionRow
         {
             ResourceId = head.ResourceId, Lifecycle = head.LifecycleGeneration,

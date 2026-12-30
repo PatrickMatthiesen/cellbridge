@@ -5,7 +5,7 @@ namespace CellBridge.AspNetCore;
 
 internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, TimeProvider time)
 {
-    internal async ValueTask<OcsReply> ExecuteAsync(OcsRoom room, OfficeRealTimeAdmission admission,
+    internal async ValueTask<OcsReply> ExecuteAsync(OcsRoom room, OfficeCollaborationAdmission admission,
         OcsTicket ticket, string participant, string client, OcsPipeCodec.ControlDocument control, OcsUpload upload,
         OcsFrameLimits limits, CancellationToken ct)
     {
@@ -13,7 +13,7 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
         if (!OcsCheckpoint.IsWriter(admission, client)) return new(409);
         var update = OcsUpdate.Parse(control, room.Format);
         var options = OcsBlobOptions.Parse(control.RootElement, update: true);
-        var index = admission.Control.Partitions.FirstOrDefault(p => p.Kind == 0)?.Knowledge;
+        var index = admission.Control.FileKnowledge;
         if (index is null || update.Base.OCSSessionId != room.Id || update.Base.SequenceNumber < 1 ||
             update.Base.SequenceNumber > room.Sequence) return new(409);
 
@@ -129,6 +129,7 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
         bool unchangedWordFile = false;
         if (word is not null && keys.Count > 0)
         {
+            await word.EnsureSourceAsync(package, admission.Control.Head, ct);
             // Direct Word back to CellStorage if the binary change cannot be
             // represented in the host file. A 400 would tell Word to pull the
             // unchanged OCS revision and leave the edit only on the client.
@@ -172,7 +173,7 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
         return Acknowledge(room, update, options, room.Sequence, index.Value, false);
     }
 
-    private async ValueTask<OcsReply> DeclineAsync(OcsRoom room, OfficeRealTimeAdmission admission,
+    private async ValueTask<OcsReply> DeclineAsync(OcsRoom room, OfficeCollaborationAdmission admission,
         OcsUpdate update, OcsBlobOptions options, ulong serial, CancellationToken ct)
     {
         if (!update.ReturnContent)
@@ -185,7 +186,7 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
                 LastKnownHostState = new[] { room.HostState(serial) },
             });
         var items = room.Select(update.Base.SequenceNumber, out var overlay);
-        return await package.ReadAsync(room, admission.Control.Head, items, options, new
+        var reply = OcsPackage.Select(room, items, options, new
         {
             ChangeAccepted = false,
             UpdateSkippedDueToReplay = false,
@@ -196,13 +197,14 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
             RevisionFormat = room.Format,
             LastKnownHostState = new[] { room.HostState(serial) },
         }, ct);
+        return await package.OpenAsync(reply, admission.Control.Head, ct);
     }
 
-    internal async ValueTask<OcsReply> LeaveAsync(OcsRoom room, OfficeRealTimeAdmission admission,
+    internal async ValueTask<OcsReply> LeaveAsync(OcsRoom room, OfficeCollaborationAdmission admission,
         OcsTicket ticket, string participant, string client, OcsFrameLimits limits, CancellationToken ct)
     {
         var writer = room.CanWrite(participant);
-        var index = admission.Control.Partitions.FirstOrDefault(p => p.Kind == 0)?.Knowledge;
+        var index = admission.Control.FileKnowledge;
         if (index is null) return new(409);
         // Include the departure in the Word checkpoint's room change. A failed
         // publication discards this provisional state along with the save.
@@ -216,12 +218,13 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
         OcsReply Left(ulong serial) => new(200, new { LastKnownHostState = new[] { room.HostState(serial) } });
     }
 
-    internal async ValueTask<OcsReply> SaveWordAsync(OcsRoom room, OfficeRealTimeAdmission admission,
+    internal async ValueTask<OcsReply> SaveWordAsync(OcsRoom room, OfficeCollaborationAdmission admission,
         OcsTicket ticket, string client, ulong serial, Func<ulong, ValueTask<OcsReply>> createReply,
         OcsFrameLimits limits, CancellationToken ct)
     {
         if (!ticket.CanWrite || !OcsCheckpoint.IsWriter(admission, client)) return new(409);
         var word = room.Word!;
+        await word.EnsureSourceAsync(package, admission.Control.Head, ct);
         var part = word.Prepare(room.Sequence, room.Alternate, null, ct);
         if (part is null)
         {

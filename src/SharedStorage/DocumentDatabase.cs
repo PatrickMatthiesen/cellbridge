@@ -11,7 +11,16 @@ internal interface IDocumentLocking<TContext> where TContext : DbContext
     Task ContentAsync(TContext db, string key, CancellationToken ct);
 }
 
-internal interface IDocumentDatabase<TContext> where TContext : DbContext
+internal readonly record struct ContentBatchQuery(IQueryable<ObjectRow> Objects, IQueryable<ChunkRow> Chunks);
+
+internal interface IContentQueries<TContext> where TContext : DbContext
+{
+    IQueryable<ObjectRow> ObjectsAtKeys(TContext db, IReadOnlyList<string> keys);
+    ContentBatchQuery ContentAtKeys(TContext db, string[] keys) =>
+        new(ObjectsAtKeys(db, keys), db.Set<ChunkRow>().AsNoTracking());
+}
+
+internal interface IDocumentDatabase<TContext> : IContentQueries<TContext> where TContext : DbContext
 {
     TContext CreateContext();
     IDocumentLocking<TContext> Locks { get; }
@@ -21,7 +30,6 @@ internal interface IDocumentDatabase<TContext> where TContext : DbContext
     Task<bool> InsertObjectAsync(TContext db, ContentHandle handle, CancellationToken ct);
     Task<bool> TryInsertChunksAsync(TContext db, IReadOnlyList<ChunkRow> chunks, CancellationToken ct) =>
         Task.FromResult(false);
-    IQueryable<ObjectRow> ObjectsAtKeys(TContext db, IReadOnlyList<string> keys);
     IQueryable<ChunkRow> ChunksAtKeys(TContext db, string[] keys) =>
         db.Set<ChunkRow>().AsNoTracking().Where(row => keys.Contains(row.ObjectKey));
     bool SupportsSequentialChunkReads(TContext db);

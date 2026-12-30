@@ -229,6 +229,194 @@ Preparation reuses partition headers and replay positions inside its coherent
 transaction. Current projections are maintained atomically with history;
 offline recovery checks their completeness against the retained intervals.
 
+### Office collaboration polls and updates
+
+Each host keeps a committed view for `GET_REVISION` and `GET_BLOBS` separate
+from the writer's provisional changes. With stored grants or an immutable
+policy, an unchanged poll needs one database command. It selects the head,
+file partition and room cursor together. PostgreSQL uses a statement
+snapshot. SQL Server scopes snapshot isolation to the query, even when
+the database uses locking reads by default.
+
+If the cursor changed, the repository reads the head, file and cursor
+again in a snapshot transaction. A cold host starts there. The first
+poll reads the changed pages in that transaction. Overlapping polls on
+the same host with the same document, starting cursor and target cursor
+share the page read. Each selects its own grants and releases its
+connection before waiting. If the first reader cancels, the others
+start a fresh snapshot. Polls skip uploads and replay receipts. Writers
+read both independently.
+
+External authorization still rechecks the document after the decision.
+If another request advances the local view past the authorized cursor,
+the poll repeats authorization before selecting the newer edit.
+
+Readers select pages and package paths under a shared lock. Only a
+refresh or manifest installation needs exclusive access. Database calls,
+package reads, checkpoint publication and response delivery run outside
+that lock. A writer advances the view after committing a change or
+observing a peer's commit. The two views can share immutable pages
+within the host blob budget.
+
+Ticket changes, renewal acknowledgements and Word saves use the writer
+path. An idle Word poll checks schema lock ownership before queuing a save.
+Each poll checks the caller's expiry. The next writer removes expired
+participants. Concurrent cold requests share one load per package
+version. Each caller checks its grant and cursor again after the load.
+Canceling one request leaves the load available to other callers.
+
+For blob downloads, each host caches verified chunk maps and ZIP payload
+ranges by exact package version. The cache counts one unit per package,
+chunk slice and ZIP entry, up to 16,384 units. Entries expire after a
+minute without use. Each reply opens its own stream and verifies the
+requested content. The cache holds no package bytes. Both SQL providers
+read object metadata and chunks together for up to 64 content handles
+per command. The metadata side of the join filters the keys once.
+The reader checks length, ordinal order and the content digest. An
+empty object still needs a matching metadata row.
+
+PowerPoint discovery caches unsupported naming metadata by validated ZIP
+index digest. When `EnableWordCollaboration` is true, discovery parses
+the XML and validates the binary layout. The first opener of that version
+uses the saved layout to write the streams once. The cache holds at most
+16 parsed documents covering up to 4 MiB of uncompressed source XML.
+Lookups and insertions discard prepared inputs at least 30 seconds old.
+The parsed models and layout indexes add managed memory.
+Discovery releases its scratch pages and rents no room pages.
+
+Excel checkpoints store changed workbook entries with the existing
+revision history. A peer can apply additions, replacements and removals
+without opening the ZIP. A history gap or missing attributes requires a
+fresh manifest. Word checkpoints already store the streams derived from
+`word/document.xml`. A peer can poll those streams immediately. Its next
+edit or save reads the current `document.xml` for the text projection.
+
+For a room change, admission reads the head, leases, file partition,
+database time and cursor together. It skips editors and other partitions.
+A file save still checks the full control state under the document lock.
+For an existing room, the write locks the head and checks both versions
+in one statement. A first join takes the lock before checking for another
+creator. Neither provider creates EF savepoints for these transactions.
+The first batch of up to 256 changed keys also removes tombstones that
+just left the 128-version retention window.
+
+Each accepted `UPDATE` with a replay receipt writes one of 64 slots for
+that participant. The ordinal advances even when the file and revision
+stay unchanged. Replays preserve the original sequence. Older stored
+receipt arrays age out as new slots fill. Private uploads, membership,
+clocks, revision history and changed parts still have their own costs.
+A writer that loses a commit race discards its provisional view. Its
+next read can load all current receipt slots. Polls skip those records.
+
+#### Database access under contention
+
+The PostgreSQL and SQL Server plans for a warm worksheet read used both
+the object and chunk indexes. The first page deletion in a room update
+used the primary key for changed records and the version index for
+expired tombstones.
+
+On SQL Server, ordering by key can make an incremental read visit every
+row for the document. In a room with 3,467 rows, a writer catching up
+on 80 changes read all 3,467 to return 169. The query now seeks the
+version index. It read 169 index entries and looked up those 169 rows.
+That raised logical reads from 171 to 479 in this example. The extra
+lookups limit work to changed records as the number of unrelated
+receipts grows. A one-version read selected seven index entries.
+
+A repository test held the first page query open while 25 more callers
+selected the same change. The change held 248 pages of 64 KiB each.
+On each database, all 26 callers first checked the head in autocommit
+mode. Each then read it again in its own snapshot transaction. Sharing
+the changed pages reduced page queries from 26 to one and the distinct
+buffers in the results from 403 MiB to 15.5 MiB. In one run per version,
+managed allocations in the test process fell from 413 to 21.4 MiB on
+PostgreSQL and from 1,268.5 to 54.7 MiB on SQL Server. This comparison
+isolates page sharing and excludes HTTP requests.
+
+In a separate two-host check on each engine, a transaction held
+uncommitted changes to the head, room and file partition. The database
+confirmed an OCS writer was waiting for that transaction. Two groups of
+50 requests read the committed revision and worksheet bytes while the
+writer waited. After rollback released the locks, the writer committed
+and all 52 clients read the new revision.
+
+#### Two-host measurements
+
+The [OCS load diagnostic](automated-testing.md#two-host-ocs-load) ran on
+the shared Linux machine `dev` with .NET SDK 11.0.101, Release builds and
+`DOTNET_PROCESSOR_COUNT=4`. Two loopback Kestrel hosts in one process
+used separate connection pools. The containers ran PostgreSQL 18.7 or
+SQL Server 2022 Developer 16.0.4305.5, plus Redis 7.4.12.
+
+The diagnostic used the same clients and measurement code for four
+builds. These were the original reference `cf69e6b`, the updated parent
+`ce83488` with room limits and recovery, an intermediate build before
+polls shared page reads, and the revised implementation. Each build ran
+once in each of four positions per database.
+
+Each run filled the 64-entry replay window for 52 participants and
+replayed the oldest request on the other host. Each concurrent workload
+ran 20 rounds of 50 requests. The mixed workload added two writers per
+round starting at the same revision. The 60 write attempts included
+20 conflicts and 40 accepted edits. The separate single-writer workload
+alternated hosts for 64 accepted edits.
+
+All 32 runs ended at revision 123 with both edited streams for every
+client. The 104,960 timed HTTP attempts included 640 conflicts. All 640
+retries succeeded. The published file stayed at revision 1.
+
+Each cell shows **`cf69e6b` → `ce83488` → revised implementation**.
+Figures are medians of four runs per build and database. SQL commands and
+managed allocations are averages per HTTP attempt. One batch counts as one
+command. The count excludes transaction API calls and background work.
+Allocations include both hosts, clients and instrumentation. Mixed polls
+and writes share one allocation measurement. Latency includes response
+validation.
+
+| Database | Workload | SQL commands | Allocated KiB | p50 ms | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| PostgreSQL | 50 revision polls | 4 → 4 → 1 | 455 → 455 → 93 | 39.44 → 38.02 → 7.41 | 72.87 → 71.73 → 11.06 |
+| PostgreSQL | 50 blob reads | 15 → 15 → 2 | 710 → 710 → 126 | 90.99 → 92.43 → 13.3 | 168.34 → 171.17 → 18.37 |
+| PostgreSQL | One writer | 15.98 → 15.98 → 8 | 726 → 737 → 429 | 7.96 → 7.92 → 5.71 | 9.56 → 9.34 → 6.93 |
+| PostgreSQL | Mixed polls | 10.29 → 10.32 → 1.99 | 825 → 826 → 230 | 96.03 → 95.79 → 11.48 | 166.08 → 161.84 → 18.85 |
+| PostgreSQL | Mixed writes | 19.22 → 18.93 → 7.67 | shared | 70.95 → 9.45 → 16.93 | 112.56 → 178.35 → 30.09 |
+| SQL Server | 50 revision polls | 4 → 4 → 1 | 535 → 535 → 91 | 47.99 → 47.87 → 6.03 | 88.37 → 88.09 → 9.11 |
+| SQL Server | 50 blob reads | 15 → 15 → 2 | 885 → 885 → 139 | 119.89 → 123.32 → 11.5 | 223.13 → 230.28 → 17.27 |
+| SQL Server | One writer | 13.98 → 13.98 → 8 | 866 → 877 → 538 | 9.96 → 10.35 → 7.07 | 14.97 → 16.15 → 10.79 |
+| SQL Server | Mixed polls | 10.28 → 10.32 → 2 | 1,004 → 1,005 → 274 | 113.73 → 116.29 → 15.53 | 194.27 → 194.64 → 22.75 |
+| SQL Server | Mixed writes | 17.86 → 17.51 → 7.33 | shared | 80.25 → 12.83 → 21.36 | 135.81 → 218.43 → 37.47 |
+
+Both databases used one command for an unchanged revision poll, two
+for a worksheet read and eight for a single writer's accepted update
+in every revised run. Single-writer p95 ranged from 5.90 to 7.82 ms
+on PostgreSQL and from 9.92 to 12.65 ms on SQL Server.
+
+The intermediate build already used those command counts. In the mixed
+workload, it averaged 2.43 commands per poll on both engines. Sharing
+overlapping page reads brought that to 1.99 on PostgreSQL and 2.00 on
+SQL Server. Allocations per mixed attempt fell from 239 to 230 KiB on
+PostgreSQL and from 287 to 274 KiB on SQL Server.
+
+For each of 16 additional edits per run, 50 clients polled while one
+writer updated a revision stream. Before the next edit, the diagnostic
+summed the byte lengths of the collaboration page `Data` values at the new
+cursor. With 32-character request IDs, both engines wrote about 10,252
+bytes per accepted edit on `cf69e6b` and `ce83488`. Both versions with
+receipt slots wrote about 1,253 bytes, down 87.8%. The receipt portion
+fell from 9,155 to 156 bytes, down 98.3%. These figures exclude keys,
+row overhead, indexes and transaction logs.
+
+Compared with `ce83488`, individual mixed write attempts took longer at
+the median. PostgreSQL p50 rose from 9.45 to 16.93 ms and SQL Server
+p50 rose from 12.83 to 21.36 ms. The 20 mixed rounds finished sooner.
+Median elapsed time fell from 3.59 to 0.65 seconds on PostgreSQL and
+from 4.29 to 0.81 seconds on SQL Server. Each round waited for all
+50 polls and the losing writer's retry.
+
+These measurements cover simulated clients on one shared machine.
+They do not predict production capacity, desktop Office latency or
+the cost of publishing a checkpoint.
+
 ## Time and space priorities
 
 The following is an explicit planning rubric, not a measured cost ranking.

@@ -17,15 +17,90 @@ internal interface IOcsRoomStore
 internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, ICollaborationRepository repository,
     OcsPackage package, OcsUpdates updates, OcsBlobBudget budget, TimeProvider time) : IOcsRoomStore
 {
+    // A new ticket, a renewal acknowledgement or a Word save needs a
+    // checked write. Readers check their own expiry. The next writer
+    // reclaims expired members and their uploads before applying changes.
+    private async ValueTask<OcsReply?> PollAsync(OcsCommand command, CancellationToken ct)
+    {
+        var ticket = command.Ticket;
+        using var reader = registry.OpenReader(ticket.ResourceId, ct);
+        OcsPackage.ManifestLoad? manifest = null;
+        bool retriedHeadMismatch = false;
+        bool retriedManifest = false;
+        bool needCoordination = false;
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var after = reader.ReadCursor();
+                var (poll, admission) = await access.ReadPollAsync(repository, ticket, after, needCoordination, ct);
+                if (poll is null) return new(403);
+                var (read, head, knowledge) = poll;
+                if (read.State is not { } state) return new(410);
+                if (state.LifecycleGeneration != head.LifecycleGeneration || state.ContentVersion != head.ContentVersion)
+                {
+                    if (retriedHeadMismatch) return new(409);
+                    retriedHeadMismatch = true;
+                    continue;
+                }
+
+                OcsReply? reply = null;
+                var loaded = manifest?.Package == head.Package ? manifest : null;
+                if (!reader.TryRead(after, read, budget, ct, out var lease, loaded)) continue;
+                OcsPackage.ManifestLoad? requested = null;
+                using (lease)
+                {
+                    var room = lease.Room;
+                    if (room.IsEmpty || command.Session != room.Id || !room.Matches(head)) return new(410);
+                    var now = time.GetUtcNow();
+                    if (!room.IsMember(command.Client, command.Session, command.Participant, command.ProofTicket, now))
+                        return new(409);
+                    if (room.NeedsRenewalAcknowledgement(command.Participant)) return null;
+                    if (!room.HasManifest)
+                    {
+                        if (retriedManifest) return new(409);
+                        requested = package.AcquireManifest(head);
+                    }
+                    else
+                    {
+                        reply = command.Operation == "GET_BLOBS" ? GetBlobs(room, command.Control.RootElement, ct) :
+                            SelectRevision(room, knowledge, command, ct, admission);
+                        if (reply is null)
+                        {
+                            // An idle Word poll can publish only for a native
+                            // writer. Check ownership before queuing for a write.
+                            if (admission is not null) return null;
+                            needCoordination = true;
+                        }
+                    }
+                }
+                var previous = manifest;
+                manifest = requested;
+                if (previous is not null)
+                {
+                    await previous.ReleaseAsync();
+                    if (requested is not null) retriedManifest = true;
+                }
+                if (reply is not null) return await package.OpenAsync(reply, head, ct);
+                // Recheck both the grant and the cursor after cold package I/O.
+                if (requested is not null) await requested.WaitAsync(ct);
+            }
+        }
+        finally { if (manifest is not null) await manifest.ReleaseAsync(); }
+    }
+
     public async ValueTask<OcsReply> ExecuteAsync(OcsCommand command, OcsFrameLimits limits, CancellationToken ct)
     {
         var (operation, ticket, client, session, participant, _, control, _) = command;
+        if (operation is "GET_REVISION" or "GET_BLOBS" && ticket.Id == command.ProofTicket &&
+            await PollAsync(command, ct) is { } poll) return poll;
+
         var json = control.RootElement;
         bool join = operation is "JOIN_SESSION" or "JOIN_EXISTING_SESSION";
         var offer = join ? ReadJoin(json, ticket.CanWrite) : null;
         bool existing = operation == "JOIN_EXISTING_SESSION" || offer?.Requested is not null;
-        OcsManifest? manifest = null;
-        DocumentHead? source = null;
+        OcsPackage.ManifestLoad? manifest = null;
         string? checkedIndex = null;
         (long Head, CollaborationCursor? Room)? rejected = null;
         bool retriedHeadMismatch = false;
@@ -44,10 +119,8 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                 bool keep = false;
                 try
                 {
-                    // Read the room before the authorization snapshot. Never expose a newer
-                    // edit using a grant that predates a concurrent revocation.
-                    var read = await repository.ReadCollaborationAsync(ticket.ResourceId, room.Cursor, ct);
-                    var authorized = await access.AuthorizeAsync(ticket, ct);
+                    var (read, authorized) = await access.ReadAuthorizedAsync(repository, ticket, room.Cursor,
+                        forPoll: false, ct);
                     if (authorized is null)
                     {
                         keep = true;
@@ -65,7 +138,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                         retriedHeadMismatch = true;
                         continue;
                     }
-                    room.Refresh(read, budget, ct);
+                    lease.Refresh(read, budget, ct);
                     room.Expire(time.GetUtcNow());
                     if (offer is not null)
                     {
@@ -98,30 +171,33 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                         keep = false;
                         bool leavingWithEdits = operation == "LEAVE_SESSION" && room.Format == OcsFormats.Word &&
                             room.Pending && room.CanWrite(participant);
-                        if (room.Main.Count == 0 && room.Word is null && (leavingWithEdits ||
-                            operation is not ("PUT_BLOBS" or "LEAVE_SESSION")))
+                        if (!room.HasManifest && (leavingWithEdits ||
+                            operation is not ("PUT_BLOBS" or "LEAVE_SESSION")) && !lease.TryReuseManifest())
                         {
-                            if (manifest is null || !room.Matches(source!))
+                            if (manifest?.Package != head.Package)
                             {
                                 // The same live session can publish a checkpoint during this read.
                                 if (manifest is not null && retriedManifest) return new(409);
                                 // Read the immutable package outside the gate.
                                 if (room.Modified) room.Clear();
                                 keep = true;
+                                var previous = manifest;
+                                manifest = package.AcquireManifest(head);
                                 lease.Dispose();
-                                if (manifest is not null)
+                                if (previous is not null)
                                 {
-                                    manifest.Dispose();
-                                    manifest = null;
+                                    await previous.ReleaseAsync();
                                     retriedManifest = true;
                                 }
-                                source = head;
-                                manifest = await package.ReadManifestAsync(head, ct);
+                                await manifest.WaitAsync(ct);
                                 continue;
                             }
-                            var selected = manifest;
+                            lease.InstallManifest(manifest.CopyManifest());
+                        }
+                        if (manifest is not null)
+                        {
+                            await manifest.ReleaseAsync();
                             manifest = null;
-                            room.InstallManifest(selected);
                         }
                         reply = await ExecuteMemberAsync(room, authorized, command, limits, ct);
                     }
@@ -166,10 +242,10 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                 }
             }
         }
-        finally { manifest?.Dispose(); }
+        finally { if (manifest is not null) await manifest.ReleaseAsync(); }
     }
 
-    private async ValueTask<OcsReply> ExecuteMemberAsync(OcsRoom room, OfficeRealTimeAdmission authorized,
+    private async ValueTask<OcsReply> ExecuteMemberAsync(OcsRoom room, OfficeCollaborationAdmission authorized,
         OcsCommand command, OcsFrameLimits limits, CancellationToken ct)
     {
         var (operation, ticket, client, session, participant, proof, control, upload) = command;
@@ -194,7 +270,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
         var reply = operation switch
         {
             "PUT_BLOBS" => upload!.Matches(json) ? room.Stage(participant, upload, time.GetUtcNow()) : new OcsReply(400),
-            "GET_BLOBS" => await GetBlobsAsync(room, head, json, ct),
+            "GET_BLOBS" => await package.OpenAsync(GetBlobs(room, json, ct), head, ct),
             "GET_REVISION" => await GetRevisionAsync(room, authorized, command, limits, ct),
             "UPDATE" => await updates.ExecuteAsync(room, authorized, ticket, participant, client, control, upload!, limits, ct),
             _ => new OcsReply(501),
@@ -203,13 +279,30 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
         return reply with { SessionToken = rotated };
     }
 
-    private async ValueTask<OcsReply> GetBlobsAsync(OcsRoom room, DocumentHead head, JsonElement json, CancellationToken ct)
+    private static OcsReply GetBlobs(OcsRoom room, JsonElement json, CancellationToken ct)
     {
         if (!OcsControl.TryReadBlobIds(json, out var ids)) return new(400);
         var requested = new HashSet<string>(StringComparer.Ordinal);
         OcsBlobOptions.AddIds(requested, ids);
         if (requested.Count == 0) return new(400);
-        return await package.ReadAsync(room, head, room.Select(null, out _), new(), new { }, ct, requested);
+        // Inspect only names and references in the bounded dictionary. A
+        // request for one blob should not allocate an item for every ZIP part.
+        var matches = new List<OcsItem>(requested.Count);
+        foreach (var (key, value) in room.Main)
+        {
+            if (requested.Remove(value.BlobReference)) matches.Add(new(key, [value]));
+            if (requested.Count == 0) break;
+        }
+        if (requested.Count != 0)
+        {
+            foreach (var (key, part) in room.Alternate)
+            {
+                if (requested.Remove(part.Value.BlobReference)) matches.Add(new(key, [part.Value]));
+                if (requested.Count == 0) break;
+            }
+        }
+        return requested.Count == 0 ? OcsPackage.Select(room, matches, new(), new { }, ct) :
+            new(400) { FailureReason = "BlobsMissing" };
     }
 
     private sealed record Offer(string? Requested, JsonElement Formats, bool ReadOnly);
@@ -267,7 +360,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                 throw new InvalidDataException("Invalid OCS format.");
     }
 
-    private static OcsReply Join(OcsRoom room, OcsTicket ticket, OfficeRealTimeAdmission admission,
+    private static OcsReply Join(OcsRoom room, OcsTicket ticket, OfficeCollaborationAdmission admission,
         string client, bool existing, Offer offer)
     {
         var (requested, formats, readOnly) = offer;
@@ -295,8 +388,25 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
         bool Offers(string value) => formats.EnumerateArray().Any(f => f.ValueEquals(value));
     }
 
-    private async ValueTask<OcsReply> GetRevisionAsync(OcsRoom room, OfficeRealTimeAdmission admission,
+    private async ValueTask<OcsReply> GetRevisionAsync(OcsRoom room, OfficeCollaborationAdmission admission,
         OcsCommand command, OcsFrameLimits limits, CancellationToken ct)
+    {
+        var serial = admission.Control.FileKnowledge;
+        var reply = SelectRevision(room, serial, command, ct, admission);
+        if (reply is not null) return await package.OpenAsync(reply, admission.Control.Head, ct);
+        return await updates.SaveWordAsync(room, admission, command.Ticket, command.Client, serial!.Value,
+            ReadSavedRevisionAsync, limits, ct);
+
+        ValueTask<OcsReply> ReadSavedRevisionAsync(ulong saved)
+        {
+            var selected = SelectRevision(room, serial, command, ct, admission, saved);
+            return package.OpenAsync(selected ?? new(409), admission.Control.Head, ct);
+        }
+    }
+
+    // A null selection requires publishing Word edits before returning the revision.
+    private OcsReply? SelectRevision(OcsRoom room, ulong? knowledge, OcsCommand command, CancellationToken ct,
+        OfficeCollaborationAdmission? writer = null, ulong? savedSerial = null)
     {
         var json = command.Control.RootElement;
         ulong? requiredSerial = null;
@@ -360,9 +470,7 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     break;
             }
         }
-        var index = admission.Control.Partitions.FirstOrDefault(p => p.Kind == 0)?.Knowledge;
-        if (index is null) return new(409);
-        ulong serial = index.Value;
+        if (knowledge is not { } serial) return new(409);
         if (requiredSerial is { } required && required != serial)
             return new(400) { FailureReason = "InvalidHostStateOnClient" };
         if (from is not null && (from.OCSSessionId != room.Id || from.SequenceNumber < 1 ||
@@ -374,25 +482,19 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
             flush |= synchronize.SequenceNumber > room.HostSequence;
         }
         if (room.Word is not null && room.Pending && room.CanWrite(command.Participant) &&
-            (flush || room.WordSaveDue(time.GetUtcNow(), idle: true) && OcsCheckpoint.IsWriter(admission, command.Client)))
-        {
-            return await updates.SaveWordAsync(room, admission, command.Ticket, command.Client, serial, ReadRevisionAsync, limits, ct);
-        }
+            (flush || room.WordSaveDue(time.GetUtcNow(), idle: true) &&
+                (writer is null || OcsCheckpoint.IsWriter(writer, command.Client))))
+            return null;
         // A workbook needs the native main/ changes to publish a checkpoint.
         if (flush && room.Pending) return new(409);
-        return await ReadRevisionAsync(serial);
-
-        ValueTask<OcsReply> ReadRevisionAsync(ulong knowledge)
+        var items = room.Select(from?.SequenceNumber, out var overlay);
+        return OcsPackage.Select(room, items, options, new
         {
-            var items = room.Select(from?.SequenceNumber, out var overlay);
-            return package.ReadAsync(room, admission.Control.Head, items, options, new
-            {
-                RevisionContent = new { Items = items },
-                NewRevisionId = room.Revision,
-                RevisionContentFormat = overlay ? 1 : 2,
-                RevisionFormat = room.Format,
-                LastKnownHostState = room.HostState(knowledge),
-            }, ct);
-        }
+            RevisionContent = new { Items = items },
+            NewRevisionId = room.Revision,
+            RevisionContentFormat = overlay ? 1 : 2,
+            RevisionFormat = room.Format,
+            LastKnownHostState = room.HostState(savedSerial ?? serial),
+        }, ct);
     }
 }

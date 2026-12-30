@@ -124,7 +124,8 @@ public sealed partial class OcsEndpointTests
 
             var first = await MeasureAsync(scenario, "First Word GET_REVISION, legacy ZIP index", () =>
                 GetRevisionAsync(scenario.Client, scenario.Ticket, scenario.Session, WordPoll()));
-            Assert.Equal(1, first.Cost.Reads);
+            // Discovery already parsed the XML and validated the binary layout.
+            Assert.Equal(0, first.Cost.Reads);
             Assert.Equal(0, first.Cost.MediaReads);
             Assert.Equal(0, first.Cost.Writes);
             var (snapshot, blobs) = first.Result;

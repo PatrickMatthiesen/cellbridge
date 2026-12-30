@@ -2,8 +2,15 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Storage.SqlServer;
 
-public sealed partial class SqlServerStateStore : ICollaborationRepository
+public sealed partial class SqlServerStateStore : ICollaborationSnapshotRepository
 {
+    ValueTask<CollaborationPoll?> ICollaborationSnapshotRepository.ReadCollaborationPollAsync(Guid resourceId,
+        CollaborationCursor? after, CancellationToken ct) => repository.ReadCollaborationPollAsync(resourceId, after, ct);
+
+    ValueTask<CollaborationSnapshot> ICollaborationSnapshotRepository.ReadCollaborationSnapshotAsync(Guid resourceId,
+        CollaborationCursor? after, bool forPoll, CancellationToken ct) =>
+        repository.ReadCollaborationSnapshotAsync(resourceId, after, forPoll, ct);
+
     ValueTask<PendingCollaborationRead?> ICollaborationRepository.ReadPendingCollaborationAsync(Guid resourceId,
         CancellationToken ct) => repository.ReadPendingCollaborationAsync(resourceId, ct);
 

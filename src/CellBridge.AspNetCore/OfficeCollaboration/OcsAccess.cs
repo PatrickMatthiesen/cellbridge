@@ -68,7 +68,7 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         if (!documents.SupportsOfficeCollaboration(document) || !IsHttpsBase(publicBase) || !ValidIdentity(actor.Identity))
             return null;
 
-        (OfficeRealTimeAdmission Admission, DocumentAccess Access)? result;
+        (OfficeCollaborationAdmission Admission, DocumentAccess Access)? result;
         try
         {
             result = await documents.AuthorizeOfficeCollaborationAsync(document.ResourceId, document.LifecycleGeneration,
@@ -122,14 +122,56 @@ internal sealed class OcsAccess(CellBridgeDocumentService documents, IDataProtec
         }
     }
 
-    internal async ValueTask<OfficeRealTimeAdmission?> AuthorizeAsync(OcsTicket ticket, CancellationToken cancellationToken)
+    internal async ValueTask<(CollaborationPoll? Poll, OfficeCollaborationAdmission? Admission)> ReadPollAsync(
+        ICollaborationRepository repository, OcsTicket ticket, CollaborationCursor? after, bool needCoordination,
+        CancellationToken ct)
+    {
+        if (!needCoordination && documents.SupportsOfficeRealTimeSnapshots && repository is ICollaborationSnapshotRepository snapshots &&
+            ReferenceEquals(repository, documents.Provider.Documents))
+        {
+            // Stored grants and immutable policies are evaluated entirely from
+            // this head. There is no separate authority decision to revalidate.
+            var poll = await snapshots.ReadCollaborationPollAsync(ticket.ResourceId, after, ct);
+            if (poll is null || !documents.SupportsOfficeCollaboration(poll.Head) || !MatchesTicket(ticket, poll.Head)) return default;
+            var required = ticket.CanWrite ? WriterAccess : DocumentAccess.Read;
+            return (documents.Access(ticket.Actor, poll.Head) & required) == required && IsLive(ticket.ExpiresUtc)
+                ? (poll, null) : default;
+        }
+
+        // A possible Word save needs the schema owners. Custom and external
+        // policies also use this full admission path.
+        var (room, admission) = await ReadAuthorizedAsync(repository, ticket, after, forPoll: true, ct);
+        return admission is null ? default : (new(room, admission.Control.Head,
+            admission.Control.FileKnowledge), admission);
+    }
+
+    internal async ValueTask<(CollaborationRead Room, OfficeCollaborationAdmission? Admission)> ReadAuthorizedAsync(
+        ICollaborationRepository repository, OcsTicket ticket, CollaborationCursor? after, bool forPoll, CancellationToken ct)
+    {
+        // Select the room no later than its grant. A second read of a newer
+        // cursor always needs a new authorization decision.
+        if (repository is ICollaborationSnapshotRepository snapshots && ReferenceEquals(repository, documents.Provider.Documents))
+        {
+            var snapshot = await snapshots.ReadCollaborationSnapshotAsync(ticket.ResourceId, after, forPoll, ct);
+            return (snapshot.Room, snapshot.Control is null ? null : await AuthorizeAsync(ticket, ct, snapshot.Control));
+        }
+
+        var room = await repository.ReadCollaborationAsync(ticket.ResourceId, after, ct);
+        return (room, await AuthorizeAsync(ticket, ct));
+    }
+
+    private static bool MatchesTicket(OcsTicket ticket, DocumentHead head) =>
+        !head.IsDeleted && head.ResourceId == ticket.ResourceId && head.LifecycleGeneration == ticket.LifecycleGeneration &&
+        head.Security.AuthorizationPolicy == ticket.PolicyBinding &&
+        DocumentRequestResolver.CanonicalUrl(head, ticket.Endpoint[..^Path.Length]) == ticket.Source;
+
+    internal async ValueTask<OfficeCollaborationAdmission?> AuthorizeAsync(OcsTicket ticket, CancellationToken cancellationToken,
+        CollaborationControl? selectedControl = null)
     {
         if (!options.EnableOfficeCollaboration || !IsLive(ticket.ExpiresUtc)) return null;
-        var publicBase = ticket.Endpoint[..^Path.Length];
         var admission = await documents.AuthorizeOfficeCollaborationAsync(ticket.ResourceId, ticket.LifecycleGeneration,
             ticket.Actor, cancellationToken, ticket.CanWrite ? WriterAccess : DocumentAccess.Read,
-            head => head.Security.AuthorizationPolicy == ticket.PolicyBinding &&
-                DocumentRequestResolver.CanonicalUrl(head, publicBase) == ticket.Source).ConfigureAwait(false);
+            head => MatchesTicket(ticket, head), selectedControl).ConfigureAwait(false);
         return IsLive(ticket.ExpiresUtc) ? admission?.Admission : null;
     }
 

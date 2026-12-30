@@ -46,7 +46,7 @@ internal sealed class PostgreSqlRepositoryDatabase(DbContextOptions<CellBridgeDb
     }
 
     public Task ConfigureAsync(CellBridgeDbContext db, CancellationToken ct) =>
-        db.Database.ExecuteSqlRawAsync("SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'", ct);
+        PostgreSqlDocumentDatabase.ConfigureSettingsAsync(db, ct);
     public async Task CheckHealthAsync(CellBridgeDbContext db, CancellationToken ct)
     {
         await PostgreSqlDocumentDatabase.CheckSchemaLayoutAsync(db, ct);
@@ -147,8 +147,12 @@ internal sealed class PostgreSqlRepositoryDatabase(DbContextOptions<CellBridgeDb
             if (row.UtcNow is { Kind: DateTimeKind.Local } instant) row.UtcNow = instant.ToUniversalTime();
         return new(head, controlRows);
     }
-    public Task<DateTime> ClockAsync(CellBridgeDbContext db, CancellationToken ct) =>
-        db.Database.SqlQueryRaw<DateTime>("SELECT clock_timestamp() AS \"Value\"").SingleAsync(ct);
+    public IQueryable<DateTime> Clock(CellBridgeDbContext db) =>
+        db.Database.SqlQueryRaw<DateTime>("SELECT clock_timestamp() AS \"Value\"");
+    public IQueryable<RepositoryHeadRow> GuardedHead(CellBridgeDbContext db, Guid id) =>
+        db.Set<RepositoryHeadRow>().FromSql($"""
+            SELECT h.* FROM cellbridge_repository_heads h WHERE h."ResourceId"={id} FOR UPDATE OF h
+            """);
     public async Task GuardAsync(CellBridgeDbContext db, Guid id, CancellationToken ct)
     {
         var (connection, transaction) = PostgreSqlDatabase.GetTransaction(db);

@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text.Json.Serialization;
 using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage.Abstractions;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace CellBridge.AspNetCore;
 
@@ -25,11 +26,17 @@ internal sealed record OcsManifest(Dictionary<string, OcsValue> Entries, OcsPres
 internal sealed class OcsReadLease : IAsyncDisposable
 {
     internal Stream? Source { get; set; }
-    internal List<OcsBlob> Retained { get; } = [];
+    internal List<(string Name, long Length, OcsBlob? Blob, string? Path)> Parts { get; } = [];
+
+    internal void ReleaseParts()
+    {
+        foreach (var part in Parts) part.Blob?.Dispose();
+        Parts.Clear();
+    }
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var blob in Retained) blob.Dispose();
+        ReleaseParts();
         if (Source is not null) await Source.DisposeAsync();
     }
 }
@@ -37,6 +44,12 @@ internal sealed class OcsReadLease : IAsyncDisposable
 /// <summary>Serves the original ZIP payload of each part, excluding its local header and descriptor.</summary>
 internal sealed class OcsPackage : IDisposable
 {
+    // Keep only verified metadata, keyed by the exact immutable package.
+    // Every reply gets an independent stream and verifies its content reads.
+    private sealed record PackageIndex(FileChunkMap Map, Dictionary<string, (long Offset, long Length)> Ranges);
+    private readonly MemoryCache indexes = new(new MemoryCacheOptions { SizeLimit = 16 * 1024 });
+    private readonly Dictionary<DocumentPackage, ManifestLoad> loading = [];
+
     private readonly StorageProvider provider;
     private readonly OcsBlobBudget budget;
     private readonly OcsPresentationCatalog presentations;
@@ -77,19 +90,94 @@ internal sealed class OcsPackage : IDisposable
 
     public void Dispose()
     {
+        indexes.Dispose();
         presentations.Dispose();
         documents.Dispose();
     }
 
+    // A peer checkpoint changes only document.xml. The next editor needs
+    // that exact source for projection, including edits that undo the save.
+    internal async ValueTask<OcsWordXml> ReadWordSourceAsync(DocumentHead head, CancellationToken ct)
+    {
+        await using var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
+        if (selection is not ChunkMapStream { ZipIndex: { } zip } chunks ||
+            zip.Entries.FirstOrDefault(e => e.FullName == OcsWord.DocumentPath) is not { } entry ||
+            entry.UncompressedBytes > OcsPartBuffer.Limit)
+            throw new OcsUnsupportedException();
+        chunks.PlanBatchReads([PayloadRange(entry)]);
+        using var blob = await OcsPartBuffer.ReadAsync(chunks, entry, budget, ct);
+        using var input = OcsPartBuffer.Open(blob, entry);
+        return OcsWordXml.Read(input, ct);
+    }
+
+    // Reserve a shared read while checking the room. Start I/O only after
+    // releasing the room lock. Each caller reauthorizes before selection.
+    internal ManifestLoad AcquireManifest(DocumentHead head)
+    {
+        lock (loading)
+        {
+            if (!loading.TryGetValue(head.Package, out var load))
+                loading.Add(head.Package, load = new(this, head));
+            load.Users++;
+            return load;
+        }
+    }
+
+    internal sealed class ManifestLoad
+    {
+        private readonly OcsPackage owner;
+        private readonly CancellationTokenSource stop = new();
+        private readonly Lazy<Task<OcsManifest>> read;
+        internal DocumentPackage Package { get; }
+        internal int Users;
+
+        internal ManifestLoad(OcsPackage owner, DocumentHead head)
+        {
+            this.owner = owner;
+            Package = head.Package;
+            read = new(() => owner.ReadManifestAsync(head, stop.Token).AsTask());
+        }
+
+        internal Task WaitAsync(CancellationToken ct) => read.Value.WaitAsync(ct);
+
+        // A retry can install another manifest after the first room view was
+        // cleared. Keep the source owned by the load and share immutable pages.
+        internal OcsManifest CopyManifest()
+        {
+            var source = read.Value.GetAwaiter().GetResult();
+            return source.Word?.CopyManifest() ??
+                new(new(source.Entries, StringComparer.Ordinal), source.Presentation?.Copy());
+        }
+
+        internal async ValueTask ReleaseAsync()
+        {
+            lock (owner.loading)
+            {
+                if (--Users != 0) return;
+                owner.loading.Remove(Package);
+            }
+            using (stop)
+            {
+                if (!read.IsValueCreated) return;
+                var task = read.Value;
+                if (!task.IsCompleted) await stop.CancelAsync();
+                // A canceled waiter can leave just before the read completes.
+                // Observe the outcome and release any pages it produced.
+                await ((Task)task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (task.IsCompletedSuccessfully) task.Result.Dispose();
+            }
+        }
+    }
+
     internal async ValueTask<OcsManifest> ReadManifestAsync(DocumentHead head, CancellationToken ct)
     {
+        if (head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase))
+            return await documents.OpenAsync(head, ct);
+
         await using var source = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
         if (source is not ChunkMapStream { ZipIndex: { } zip } chunks ||
             zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries)
             throw new OcsUnsupportedException();
-
-        if (head.Path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase))
-            return await documents.OpenAsync(head.ResourceId, chunks, zip, ct);
 
         bool slides = head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase);
         string prefix = slides ? "" : "main/";
@@ -116,6 +204,7 @@ internal sealed class OcsPackage : IDisposable
                 checked((uint)entry.UncompressedBytes), checked((uint)entry.CompressedSize));
             entries.Add(prefix + entry.FullName, new(id, entry.CompressedSize, attributes.Encode()));
         }
+        RememberIndex(chunks, zip);
         OcsPresentation? presentation = null;
         if (slides)
         {
@@ -125,22 +214,47 @@ internal sealed class OcsPackage : IDisposable
         return new(entries, presentation);
     }
 
-    internal async ValueTask<OcsReply> ReadAsync(OcsRoom room, DocumentHead head, List<OcsItem> items,
-        OcsBlobOptions options, object control, CancellationToken ct, HashSet<string>? requested = null)
+    private PackageIndex RememberIndex(ChunkMapStream chunks, ValidatedZipIndex zip)
     {
+        var index = new PackageIndex(chunks.ChunkMap,
+            zip.Entries.ToDictionary(e => e.FullName, PayloadRange, StringComparer.Ordinal));
+        return indexes.Set(chunks.Package!, index, new MemoryCacheEntryOptions
+        {
+            Size = 1L + index.Map.Slices.Length + index.Ranges.Count,
+            SlidingExpiration = TimeSpan.FromMinutes(1),
+        });
+    }
+
+    private async ValueTask<PackageIndex> ReadIndexAsync(DocumentHead head, CancellationToken ct)
+    {
+        var package = head.Package;
+        if (head.ResourceId != package.ResourceId || head.LifecycleGeneration != package.LifecycleGeneration)
+            throw new StorageCorruptionException("The selected package belongs to another document incarnation.");
+        if (indexes.TryGetValue(package, out PackageIndex? known)) return known!;
+        // A peer may have patched the manifest without opening this version.
+        await using var selection = await provider.OpenSelectedPackageAsync(head, package, ct);
+        if (selection is not ChunkMapStream { ZipIndex: { } zip } chunks ||
+            zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries ||
+            zip.Entries.Any(e => e.FullName.Length > OfficePackageValidation.MaxCollaborationPartName))
+            throw new OcsUnsupportedException();
+        return RememberIndex(chunks, zip);
+    }
+
+    // Capture only the selected names and pages while the room is stable.
+    // Opening the immutable package and streaming the reply never need the room.
+    internal static OcsReply Select(OcsRoom room, List<OcsItem> items, OcsBlobOptions options, object control,
+        CancellationToken ct)
+    {
+        if (items.Count == 0 || options.NoBlobs) return new(200, control);
         var lease = new OcsReadLease();
         bool transferred = false;
         try
         {
-            var blobs = new List<OcsBlobSource>();
             var sent = new HashSet<string>(StringComparer.Ordinal);
-            Dictionary<string, ValidatedZipEntry>? index = null;
-            List<(long Offset, long Length)>? selected = null;
             foreach (var item in items)
             {
                 ct.ThrowIfCancellationRequested();
-                if (item.Value is not [var value] || !options.Include(item.Key, value) ||
-                    requested is not null && !requested.Contains(value.BlobReference) || !sent.Add(value.BlobReference))
+                if (item.Value is not [var value] || !options.Include(item.Key, value) || !sent.Add(value.BlobReference))
                     continue;
 
                 var name = OcsFrameCodec.BlobReferenceToFrameName(value.BlobReference);
@@ -148,30 +262,55 @@ internal sealed class OcsPackage : IDisposable
                     ?? room.Word?.GetOverride(item.Key);
                 if (part is not null)
                 {
-                    lease.Retained.Add(part.Blob.Retain());
-                    blobs.Add(new(name, part.Blob.Length, _ => ValueTask.FromResult(part.Blob.OpenRead())));
+                    lease.Parts.Add((name, part.Blob.Length, part.Blob.Retain(), null));
                     continue;
                 }
 
                 // Every Word value comes from the binary session or its generated ZIP.
                 if (room.Word is not null) return new(409);
+                var path = room.Presentation?.HostName(item.Key) ?? item.Key[5..];
+                lease.Parts.Add((name, value.BlobSize, null, path));
+            }
+            transferred = true;
+            return new(200, control) { Lease = lease };
+        }
+        finally
+        {
+            if (!transferred) lease.ReleaseParts();
+        }
+    }
+
+    internal async ValueTask<OcsReply> OpenAsync(OcsReply reply, DocumentHead head, CancellationToken ct)
+    {
+        if (reply.Lease is not { } lease) return reply;
+        bool transferred = false;
+        try
+        {
+            var blobs = new List<OcsBlobSource>(lease.Parts.Count);
+            PackageIndex? index = null;
+            List<(long Offset, long Length)>? selected = null;
+            foreach (var (name, length, blob, path) in lease.Parts)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (blob is not null)
+                {
+                    blobs.Add(new(name, length, _ => ValueTask.FromResult(blob.OpenRead())));
+                    continue;
+                }
                 if (index is null)
                 {
-                    lease.Source = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
-                    if (lease.Source is not ChunkMapStream { ZipIndex: { } zip }) return new(409);
-                    index = zip.Entries.ToDictionary(e => e.FullName, StringComparer.Ordinal);
+                    index = await ReadIndexAsync(head, ct);
+                    lease.Source = new ChunkMapStream(index.Map, provider.Content, provider.Limits.MaxObjectBytes);
                     if (provider.Content is IContentBatchReader) selected = [];
                 }
-                var path = room.Presentation?.HostName(item.Key) ?? item.Key[5..];
-                if (!index.TryGetValue(path, out var entry) || entry.CompressedSize != value.BlobSize)
-                    return new(409);
-                selected?.Add(PayloadRange(entry));
-                blobs.Add(new(name, entry.CompressedSize, _ => ValueTask.FromResult(OpenPart(lease.Source!, entry))));
+                if (!index.Ranges.TryGetValue(path!, out var range) || range.Length != length) return new(409);
+                selected?.Add(range);
+                blobs.Add(new(name, length, _ => ValueTask.FromResult<Stream>(
+                    new OfficePackageValidation.BoundedSubStream(lease.Source!, range.Offset, range.Length))));
             }
-            if (requested is not null && !sent.SetEquals(requested)) return new(400) { FailureReason = "BlobsMissing" };
             if (selected is not null) ((ChunkMapStream)lease.Source!).PlanBatchReads(selected);
             transferred = true;
-            return new(200, control) { Blobs = blobs, Lease = lease };
+            return reply with { Blobs = blobs };
         }
         finally
         {

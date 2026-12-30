@@ -21,9 +21,10 @@ public static class PublicationContentReadScenario
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var head = (await service.CreateAsync("/single-slot.docx", MinimalDocx.Create("before"), actor, deadline.Token))!;
         Assert.NotNull(head);
-        // The selected database content reader independently checks its headers:
-        // one repository header query, then its own header and chunk queries.
+        // The repository checks metadata first. The selected content reader
+        // then checks it independently in the query that reads the chunks.
         Assert.Equal(2, reads.Metadata.Count); Assert.Equal(1, reads.Chunks);
+        Assert.Equal(2, reads.Timeouts.Count);
         var query = new FsshttpbCellRequest { SubRequests = { new(RequestTypes.QueryChanges)
             { RequestId = 1, Data = new QueryChangesSubRequestData { IncludeStorageManifest = true, IncludeCellChanges = true } } } };
         var current = await service.ExecuteAsync(head.ResourceId, DocumentPartitionKind.FileContents, query,
@@ -62,6 +63,7 @@ public static class PublicationContentReadScenario
         var lengths = ContentStoreReader.UniqueHandles(plan.Partitions.SelectMany(p => p.AddedElements).Select(e => e.Payload)).ToDictionary(h => h.Key, h => h.Length);
         Assert.True(commands.Metadata.Count > 1);
         Assert.Equal(commands.Metadata.Count, commands.Chunks);
+        Assert.Equal(commands.Metadata.Count, commands.Timeouts.Count);
         Assert.Contains(commands.Metadata, batch => batch.Length == 64);
         Assert.Contains(commands.Metadata, batch => batch.Length == 1 && lengths[batch[0]] > 1024 * 1024);
         Assert.All(commands.Metadata, batch =>
@@ -127,17 +129,21 @@ public static class PublicationContentReadScenario
         {
             if (command.Transaction is null && command.CommandText.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
             {
-                if (IsObjects(command.CommandText))
+                var metadata = IsObjects(command.CommandText);
+                var chunks = IsChunks(command.CommandText);
+                if (metadata)
                 {
                     var keys = command.Parameters.Cast<DbParameter>().SelectMany(parameter => parameter.Value switch
                     {
+                        string json when parameter.ParameterName == "@keys" => JsonSerializer.Deserialize<string[]>(json)!,
                         string key when key.Length == 64 => [key],
                         IEnumerable<string> values => values,
                         _ => Array.Empty<string>(),
                     }).Distinct(StringComparer.Ordinal).ToArray();
-                    Metadata.Add(keys); Timeouts.Add(command.CommandTimeout);
+                    Metadata.Add(keys);
                 }
-                if (IsChunks(command.CommandText)) { Chunks++; Timeouts.Add(command.CommandTimeout); }
+                if (chunks) Chunks++;
+                if (metadata || chunks) Timeouts.Add(command.CommandTimeout);
             }
             return ValueTask.FromResult(result);
         }

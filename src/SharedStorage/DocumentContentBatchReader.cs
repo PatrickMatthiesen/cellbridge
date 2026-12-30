@@ -37,38 +37,45 @@ internal static class DocumentContentBatchReader
                 throw new StorageCorruptionException("Referenced content is missing or has invalid metadata.");
     }
 
-    internal static async Task<IReadOnlyDictionary<string, byte[]>> ReadAsync(
-        Func<IReadOnlyList<string>, IQueryable<ObjectRow>> objects, Func<string[], IQueryable<ChunkRow>> chunks,
+    internal static async Task<IReadOnlyDictionary<string, byte[]>> ReadAsync<TContext>(
+        IContentQueries<TContext> database, TContext db,
         IReadOnlyList<ContentHandle> handles, CancellationToken ct, ContentBatchStaging? staging = null,
-        bool sequential = false)
+        bool sequential = false) where TContext : DbContext
     {
         var payloads = new Dictionary<string, byte[]>(staging is null ? handles.Count : 0, StringComparer.Ordinal);
         foreach (var batch in handles.Chunk(64))
         {
             ct.ThrowIfCancellationRequested();
-            await ValidateMetadataAsync(objects, batch, ct);
-            var progress = batch.ToDictionary(handle => handle.Key, handle => new Progress(handle, staging is null), StringComparer.Ordinal);
-            var keys = batch.Select(handle => handle.Key).ToArray();
-            var rows = chunks(keys)
-                .OrderBy(row => row.ObjectKey).ThenBy(row => row.Ordinal)
-                .Select(row => new { row.ObjectKey, row.Ordinal, row.Bytes });
+            var progress = batch.ToDictionary(handle => handle.Key, handle => new Progress(handle), StringComparer.Ordinal);
+            var (objects, chunks) = database.ContentAtKeys(db, batch.Select(handle => handle.Key).ToArray());
+            // Filter the object keys once. A left join still returns metadata
+            // for empty objects, even when there are no chunks.
+            var rows = objects.LeftJoin(chunks, stored => stored.ObjectKey, chunk => chunk.ObjectKey,
+                    // Sequential access reads these columns in projection order.
+                    (stored, chunk) => new { stored.ObjectKey, stored.Length, stored.Sha256,
+                        Ordinal = (int?)chunk!.Ordinal, Bytes = (byte[]?)chunk.Bytes })
+                .OrderBy(row => row.ObjectKey).ThenBy(row => row.Ordinal);
             if (staging is not null && sequential)
                 await StageSequentiallyAsync(rows, progress, staging, ct);
             else
             {
-                await foreach (var chunk in rows.AsAsyncEnumerable().WithCancellation(ct))
+                await foreach (var row in rows.AsAsyncEnumerable().WithCancellation(ct))
                 {
-                    var target = GetTarget(progress, chunk.ObjectKey, chunk.Ordinal);
-                    target.CheckChunkLength(chunk.Bytes.Length);
-                    if (staging is null) chunk.Bytes.CopyTo(target.Bytes!, target.Position);
-                    else await staging.AppendAsync(target.Handle, target.Position, chunk.Bytes, ct);
-                    target.Position += chunk.Bytes.Length;
+                    var target = VerifyRow(progress, row.ObjectKey, row.Length, row.Sha256, row.Ordinal, staging is null);
+                    if (row.Ordinal is null) continue;
+                    var bytes = row.Bytes ?? throw new StorageCorruptionException("Invalid content chunk sequence.");
+                    target.CheckChunkLength(bytes.Length);
+                    if (staging is null) bytes.CopyTo(target.Bytes!, target.Position);
+                    else await staging.AppendAsync(target.Handle, target.Position, bytes, ct);
+                    target.Position += bytes.Length;
                 }
             }
             foreach (var handle in batch)
             {
                 ct.ThrowIfCancellationRequested();
                 var target = progress[handle.Key];
+                if (!target.HasMetadata)
+                    throw new StorageCorruptionException("Referenced content is missing or has invalid metadata.");
                 if (target.Position != handle.Length)
                     throw new StorageCorruptionException("Content chunks disagree with the declared length.");
                 if (staging is not null)
@@ -95,36 +102,59 @@ internal static class DocumentContentBatchReader
         {
             while (await reader.ReadAsync(ct))
             {
-                var target = GetTarget(progress, reader.GetString(0), reader.GetInt32(1));
+                var key = reader.GetString(0);
+                var length = reader.GetInt64(1);
+                var digest = reader.GetString(2);
+                int? ordinal = reader.IsDBNull(3) ? null : reader.GetInt32(3);
+                var target = VerifyRow(progress, key, length, digest, ordinal, materialize: false);
+                if (ordinal is null) continue;
                 var buffer = rented is not null ? rented.AsMemory(0, ChunkBytes)
                     : (await staging.GetBufferAsync(ChunkBytes, ct))[..ChunkBytes];
-                await using var stream = reader.GetStream(2);
-                int length = await stream.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, ct);
+                await using var stream = reader.GetStream(4);
+                int chunkLength = await stream.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, ct);
                 // A full buffer still needs an EOF check. Any extra byte makes
                 // the row too long and it is rejected before the buffer is used.
-                if (length == buffer.Length)
-                    length += await stream.ReadAsync(buffer[..1], ct);
-                target.CheckChunkLength(length);
-                await staging.AppendAsync(target.Handle, target.Position, buffer[..length], ct);
-                target.Position += length;
+                if (chunkLength == buffer.Length)
+                    chunkLength += await stream.ReadAsync(buffer[..1], ct);
+                target.CheckChunkLength(chunkLength);
+                await staging.AppendAsync(target.Handle, target.Position, buffer[..chunkLength], ct);
+                target.Position += chunkLength;
             }
         }
         finally { if (rented is not null) ArrayPool<byte>.Shared.Return(rented, clearArray: true); }
     }
 
-    private static Progress GetTarget(Dictionary<string, Progress> progress, string key, int ordinal)
+    private static Progress VerifyRow(Dictionary<string, Progress> progress, string key, long length, string digest,
+        int? ordinal, bool materialize)
     {
-        if (!progress.TryGetValue(key, out var target) || ordinal != target.Ordinal++)
-            throw new StorageCorruptionException("Invalid content chunk sequence.");
+        if (!progress.TryGetValue(key, out var target) || target.Handle.Length != length || target.Handle.Sha256 != digest)
+            throw new StorageCorruptionException("Referenced content is missing or has invalid metadata.");
+        target.ObserveRow(ordinal, materialize);
         return target;
     }
 
-    private sealed class Progress(ContentHandle handle, bool materialize)
+    private sealed class Progress(ContentHandle handle)
     {
         public ContentHandle Handle { get; } = handle;
-        public byte[]? Bytes { get; } = materialize ? GC.AllocateUninitializedArray<byte>((int)handle.Length) : null;
+        public bool HasMetadata { get; private set; }
+        public byte[]? Bytes { get; private set; }
         public int Position { get; set; }
-        public int Ordinal { get; set; }
+        private int _ordinal;
+
+        public void ObserveRow(int? ordinal, bool materialize)
+        {
+            if (ordinal is int chunkOrdinal)
+            {
+                if (chunkOrdinal != _ordinal++)
+                    throw new StorageCorruptionException("Invalid content chunk sequence.");
+            }
+            else if (HasMetadata || Handle.Length != 0)
+                throw new StorageCorruptionException("Content chunks disagree with the declared length.");
+
+            if (HasMetadata) return;
+            HasMetadata = true;
+            if (materialize) Bytes = GC.AllocateUninitializedArray<byte>((int)Handle.Length);
+        }
 
         public void CheckChunkLength(int length)
         {
