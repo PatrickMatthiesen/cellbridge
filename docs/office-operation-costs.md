@@ -325,8 +325,9 @@ receipts grows. A one-version read selected seven index entries.
 
 A repository test held the first page query open while 25 more callers
 selected the same change. The change held 248 pages of 64 KiB each.
-Both databases ran 26 independent head reads. Sharing the page query
-reduced the number of page queries from 26 to one and the distinct
+On each database, all 26 callers first checked the head in autocommit
+mode. Each then read it again in its own snapshot transaction. Sharing
+the changed pages reduced page queries from 26 to one and the distinct
 buffers in the results from 403 MiB to 15.5 MiB. In one run per version,
 managed allocations in the test process fell from 413 to 21.4 MiB on
 PostgreSQL and from 1,268.5 to 54.7 MiB on SQL Server. This comparison
