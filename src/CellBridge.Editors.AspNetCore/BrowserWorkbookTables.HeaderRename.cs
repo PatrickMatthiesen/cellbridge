@@ -11,7 +11,8 @@ namespace CellBridge.Editors.AspNetCore;
 
 internal static partial class BrowserWorkbookTables
 {
-    private static readonly Regex HeaderSelector = new(@"\[(?:'['\[\]#@]|[^'\[\]#@])+\]", RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"\[(?:'['\[\]#@]|[^'\[\]#@])+\]", RegexOptions.CultureInvariant)]
+    private static partial Regex HeaderSelector();
     private static readonly SearchValues<char> NestedHeaderCharacters = SearchValues.Create(",.:[]#'\"{}$^&*+=-></@\\!()%?`;~");
 
     private sealed class HeaderRenameTable
@@ -195,7 +196,7 @@ internal static partial class BrowserWorkbookTables
                     inner = inner[1..].TrimStart(' ');
                 if (inner.StartsWith("@", StringComparison.Ordinal) || inner.StartsWith("#This Row", StringComparison.OrdinalIgnoreCase))
                     return false;
-                foreach (Match column in HeaderSelector.Matches(selector.Value))
+                foreach (Match column in HeaderSelector().Matches(selector.Value))
                 {
                     if (!target.Headers.TryGetValue(column.Value, out var header))
                         return false;

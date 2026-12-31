@@ -1,0 +1,7 @@
+root = true
+
+[src/**/*.cs]
+# Prefer compile-time [GeneratedRegex] over runtime Regex construction.
+dotnet_diagnostic.SYSLIB1045.severity = warning
+# Surface sync-over-async suggestions in IDEs without flagging MemoryStream.Write / FileStream.Flush(true).
+dotnet_diagnostic.CA1849.severity = suggestion
