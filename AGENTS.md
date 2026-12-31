@@ -59,6 +59,14 @@ MS-FSSHTTPB for desktop Office editing, saving and coauthoring. Read
 - Batch SQL reads, writes, uniqueness checks and readback verification inside
   transactions and locks. Select retained history keys and digests without
   loading and deserializing entire JSON values.
+- Keep read-only polls, avoidable DB/network I/O and post-commit authorization
+  outside exclusive locks; keep serialization where a mutation requires it and
+  recheck version/state when work moves outside the gate. Avoid sync-over-async
+  on request threads.
+- Fail closed on auth, limits and corruption, not on unknown optional protocol
+  fields or optimization hints. Scope caches to DI with eviction, and give every
+  pending lock an abandonment TTL or discard path. Load the `cellbridge-perf`
+  skill when adding or reviewing formats, endpoints, caches, locks or SQL paths.
 - For new file formats, rewrites, batch and search endpoints, test or benchmark
   storage bytes read, SQL query counts and managed allocations.
 

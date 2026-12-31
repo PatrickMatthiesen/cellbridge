@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using CellBridge.AspNetCore;
@@ -7,7 +8,7 @@ using DocumentFormat.OpenXml.Packaging;
 
 namespace CellBridge.Client.Excel;
 
-internal sealed class ExcelPackage : IDisposable
+internal sealed partial class ExcelPackage : IDisposable
 {
     internal static readonly XNamespace S = ExcelWorkbookPart.WorkbookNamespace;
     private static readonly XName RevisionUid = XName.Get("uid", "http://schemas.microsoft.com/office/spreadsheetml/2014/revision");
@@ -1026,17 +1027,20 @@ internal sealed class ExcelPackage : IDisposable
 
     internal static bool IsTrue(XAttribute? value) => value?.Value is "1" or "true";
 
-    internal static string DecodeString(string value) => DecodeEscapes.Replace(value,
+    internal static string DecodeString(string value) => DecodeEscapes().Replace(value,
         match => ((char)ushort.Parse(match.ValueSpan[2..6], NumberStyles.HexNumber, CultureInfo.InvariantCulture)).ToString());
 
     internal static string EncodeString(string value)
     {
-        value = DecodeEscapes.Replace(value, match => "_x005F_" + match.Value[1..]);
-        return InvalidStringXml.Replace(value, match => $"_x{(int)match.Value[0]:X4}_");
+        value = DecodeEscapes().Replace(value, match => "_x005F_" + match.Value[1..]);
+        return InvalidStringXml().Replace(value, match => $"_x{(int)match.Value[0]:X4}_");
     }
 
-    private static readonly System.Text.RegularExpressions.Regex DecodeEscapes = new(@"_x[0-9A-Fa-f]{4}_");
-    private static readonly System.Text.RegularExpressions.Regex InvalidStringXml = new(@"[\u0000-\u0008\u000B\u000C\u000D-\u001F\uFFFE\uFFFF]");
+    [GeneratedRegex(@"_x[0-9A-Fa-f]{4}_")]
+    private static partial Regex DecodeEscapes();
+
+    [GeneratedRegex(@"[\u0000-\u0008\u000B\u000C\u000D-\u001F\uFFFE\uFFFF]")]
+    private static partial Regex InvalidStringXml();
 
     public void Dispose()
     {
