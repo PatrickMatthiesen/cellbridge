@@ -156,7 +156,7 @@ public sealed partial class CellBridgeDocumentService
         CellBridgeActor actor, Func<DocumentHead, DocumentPackage, DateTime, bool> shouldOpen, CancellationToken cancellationToken,
         Func<Stream, CancellationToken, ValueTask>? prepareTransfer = null, bool includeZipIndex = true,
         long? maxSelectedElementBytes = null,
-        Func<DocumentHead, CancellationToken, ValueTask<Stream?>>? openCurrentCopy = null)
+        Func<DocumentHead, CancellationToken, ValueTask<(Stream? Copy, bool OpenBase)>>? openCurrentCopy = null)
     {
         var head = await provider.Documents.FindAsync(identity, cancellationToken) ?? throw MissingDocument();
         actor = await AuthorizeActorAsync(actor, head, DocumentAccess.Read, cancellationToken, fresh: actor.Authorization is null);
@@ -185,9 +185,11 @@ public sealed partial class CellBridgeDocumentService
         Stream? stream = null;
         if (shouldOpen(head, package, modifiedUtc))
         {
-            if (wordCopy) stream = await openCurrentCopy!(head, cancellationToken);
-            stream ??= await provider.OpenSelectedPackageAsync(head, package, cancellationToken, includeZipIndex,
-                maxSelectedElementBytes);
+            var openBase = true;
+            if (wordCopy) (stream, openBase) = await openCurrentCopy!(head, cancellationToken);
+            if (openBase)
+                stream = await provider.OpenSelectedPackageAsync(head, package, cancellationToken, includeZipIndex,
+                    maxSelectedElementBytes);
         }
         try
         {

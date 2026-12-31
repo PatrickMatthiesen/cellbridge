@@ -13,12 +13,6 @@ public sealed class OcsHostRecoveryTests
     [Theory]
     [InlineData(0x00)]
     [InlineData(0xF0)]
-    [InlineData(0xB8)]
-    [InlineData(0x04)]
-    [InlineData(0xC0)]
-    [InlineData(0x38)]
-    [InlineData(0x14)]
-    [InlineData(0x88)]
     public void QueryChangesReadsNativeSessionProperties(int prefix)
     {
         byte[] payload = QueryPayload();

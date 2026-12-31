@@ -156,7 +156,8 @@ internal sealed class OcsWordDownload(CellBridgeDocumentService documents, OcsRo
         using (lease)
         {
             var room = lease.Room;
-            if (!room.Pending || room.Format != OcsFormats.Word || !room.Matches(head))
+            // The caller authorizes this read under the current policy. No old session grant is reused.
+            if (!room.Pending || room.Format != OcsFormats.Word || !room.MatchesContent(head))
                 throw new OcsWordDownloadConflictException();
             return new(room, lease.RetainWordDownloadPart());
         }

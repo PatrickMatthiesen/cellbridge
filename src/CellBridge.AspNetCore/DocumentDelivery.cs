@@ -93,17 +93,18 @@ internal static class DocumentDelivery
         }
         return Results.Empty;
 
-        async ValueTask<Stream?> OpenCopyAsync(DocumentHead head, CancellationToken ct)
+        async ValueTask<(Stream? Copy, bool OpenBase)> OpenCopyAsync(DocumentHead head, CancellationToken ct)
         {
             var copy = await copies!.RefreshAsync(head, actor, ct);
-            if (copy is null) return null;
+            if (copy is null)
+                return (null, selection!.Status is StatusCodes.Status200OK or StatusCodes.Status206PartialContent);
             var (content, tag) = copy.Value;
             try
             {
                 StorageLimits.Check("document bytes", content.Length, service.Provider.Limits.MaxDocumentBytes);
                 // Pending edits have no published modification time. Only the copy's ETag identifies its bytes.
                 selection = Select(context.Request, head.Path, new(tag), null, content.Length);
-                return content;
+                return (content, false);
             }
             catch
             {

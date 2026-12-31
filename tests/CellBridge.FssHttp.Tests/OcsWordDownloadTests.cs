@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using CellBridge.AspNetCore;
 using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
@@ -13,6 +14,52 @@ namespace CellBridge.FssHttp.Tests;
 public sealed partial class OcsEndpointTests
 {
     private const string ExplicitWordDownload = WordPath + "?download=true";
+
+    private sealed class DownloadPolicy : ICellBridgeAuthorizationPolicy
+    {
+        public string PolicyDomain => "tests:downloads";
+        public DocumentAuthorizationBinding BindNewDocument(Guid resourceId) => new(PolicyDomain, 1, 1);
+        public ICellBridgeAuthorizationSnapshot Resolve(DocumentAuthorizationView state) =>
+            new Snapshot(state.ResourceId, state.Security.AuthorizationPolicy!);
+
+        private sealed record Snapshot(Guid ResourceId, DocumentAuthorizationBinding Binding) : ICellBridgeAuthorizationSnapshot
+        {
+            public DocumentAccess Evaluate(string subject) => subject switch
+            {
+                "tests:writer" => DocumentAccess.Read | DocumentAccess.Write,
+                "tests:reader" => DocumentAccess.Read,
+                "tests:other" when Binding.Revision == 1 => DocumentAccess.Read,
+                _ => DocumentAccess.None
+            };
+        }
+    }
+
+    [Fact]
+    public async Task Word_copy_uses_current_permissions_after_a_policy_change_without_rejoining()
+    {
+        await using var fixture = await Fixture.StartAsync(documentPath: WordPath, clock: new TicketClock(),
+            originalWorkbook: MinimalDocx.Create(OriginalWordText), policy: new DownloadPolicy());
+        using var owner = fixture.Client("writer");
+        using var reader = fixture.Client("reader");
+        using var revoked = fixture.Client("other");
+        using var ocs = fixture.Client();
+        await using var native = await OpenWordWriterAsync(owner);
+        var ticket = await fixture.GetTicketAsync(owner);
+        var writer = await JoinWordAsync(ocs, ticket, native.ClientId.ToString("B"));
+        var (snapshot, blobs) = await GetRevisionAsync(ocs, ticket, writer, WordPoll());
+        await AcceptWordDownloadEditAsync(ocs, ticket, writer, snapshot.GetProperty("NewRevisionId"),
+            EditWord(ReadWordDocument(PresentationParts(snapshot), blobs)));
+        var expected = await revoked.GetByteArrayAsync(ExplicitWordDownload);
+        AssertSavedWordPackage(fixture.Workbook, expected);
+        var head = await ReadWordDownloadHeadAsync(fixture);
+        var policy = head.Security.AuthorizationPolicy!;
+        Assert.True(await fixture.Documents.UpdateAuthorizationAsync(head.ResourceId, policy, policy with { Revision = 2 }));
+        using var denied = await revoked.GetAsync(ExplicitWordDownload);
+        Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+        Assert.Null(denied.Headers.ETag);
+        Assert.Equal(expected, await reader.GetByteArrayAsync(ExplicitWordDownload));
+        Assert.True((await ReadWordDownloadRoomAsync(fixture)).Pending);
+    }
 
     [Fact]
     public async Task Word_attachment_projects_latest_accepted_edit_for_a_reader_without_publishing()
@@ -169,7 +216,8 @@ public sealed partial class OcsEndpointTests
     [Fact]
     public async Task Clean_Word_attachment_reuses_the_published_bytes_and_validator()
     {
-        await using var fixture = await StartWordAsync();
+        var (host, opens) = await StartPeerManifestHostAsync(WordPath, MinimalDocx.Create(OriginalWordText), new TicketClock());
+        await using var fixture = host;
         using var owner = fixture.Client("writer");
         using var published = await owner.GetAsync(WordPath);
         await AssertPublishedAttachmentAsync();
@@ -191,6 +239,12 @@ public sealed partial class OcsEndpointTests
             Assert.Equal(Assert.IsType<EntityTagHeaderValue>(published.Headers.ETag), download.Headers.ETag);
             Assert.Equal(published.Content.Headers.LastModified, download.Content.Headers.LastModified);
             Assert.Equal(fixture.Workbook, await download.Content.ReadAsByteArrayAsync());
+            var before = opens.Count;
+            using var conditional = new HttpRequestMessage(HttpMethod.Get, ExplicitWordDownload);
+            conditional.Headers.IfNoneMatch.Add(published.Headers.ETag!);
+            using var unchanged = await owner.SendAsync(conditional);
+            Assert.Equal(HttpStatusCode.NotModified, unchanged.StatusCode);
+            Assert.Equal(before, opens.Count);
         }
     }
 

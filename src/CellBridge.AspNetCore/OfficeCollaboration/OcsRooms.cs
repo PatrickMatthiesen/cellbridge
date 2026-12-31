@@ -488,9 +488,10 @@ internal sealed partial class OcsRoom
         while (deadlines.Count != 0 && deadlines.Min.Expires <= now) Leave(deadlines.Min.Participant);
     }
 
-    internal bool Matches(DocumentHead head) =>
-        Generation == head.LifecycleGeneration && ContentVersion == head.ContentVersion &&
-        path == head.Path && policy == head.Security.AuthorizationPolicy;
+    internal bool MatchesContent(DocumentHead head) =>
+        Generation == head.LifecycleGeneration && ContentVersion == head.ContentVersion && path == head.Path;
+
+    internal bool Matches(DocumentHead head) => MatchesContent(head) && policy == head.Security.AuthorizationPolicy;
 
     internal string? Join(DocumentHead head, OcsTicket ticket, string client, string? requestedSession, bool existing,
         string format = OcsFormats.Excel, bool readOnly = false)

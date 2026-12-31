@@ -135,8 +135,11 @@ internal static partial class BrowserDocumentEndpoints
             return Stale(format);
         }
 
-        async ValueTask<Stream?> OpenCopyAsync(DocumentHead head, CancellationToken ct) =>
-            (await copies!.RefreshAsync(head, actor, ct))?.Content;
+        async ValueTask<(Stream? Copy, bool OpenBase)> OpenCopyAsync(DocumentHead head, CancellationToken ct)
+        {
+            var copy = await copies!.RefreshAsync(head, actor, ct);
+            return (copy?.Content, copy is null);
+        }
     }
 
     private static async Task<IResult> UsePackageAsync(HttpContext context, DocumentDownload opened,
@@ -256,7 +259,7 @@ internal static partial class BrowserDocumentEndpoints
     private static async Task<IResult> WithOpenDocumentAsync(HttpContext context, Guid id, CellBridgeActor actor,
         CellBridgeDocumentService documents, DocumentFormat format, string? expectedVersion, DocumentAccess required,
         bool operations, Func<DocumentDownload, DocumentAccess, Task<IResult>> action, ulong? revision = null,
-        Func<DocumentHead, CancellationToken, ValueTask<Stream?>>? openCurrentCopy = null)
+        Func<DocumentHead, CancellationToken, ValueTask<(Stream? Copy, bool OpenBase)>>? openCurrentCopy = null)
     {
         var cancellationToken = context.RequestAborted;
         if (!documents.UsesStoredGrants && required.HasFlag(DocumentAccess.Write))
