@@ -3,8 +3,16 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.Storage.InMemory;
 
-public sealed partial class InMemoryDocumentRepository
+public sealed partial class InMemoryDocumentRepository : ICollaborationStateReader
 {
+    async ValueTask<CollaborationState?> ICollaborationStateReader.ReadRoomStateAsync(Guid resourceId, CancellationToken ct)
+    {
+        if (!TryDocument(resourceId, ct, out var entry)) return null;
+        await entry.Guard.WaitAsync(ct);
+        try { return entry.Collaboration?.State; }
+        finally { entry.Guard.Release(); }
+    }
+
     private ImmutableSortedSet<(DateTime ExpiresUtc, Guid ResourceId)> _collaborationExpirations = [];
 
     private sealed record CollaborationRoom(CollaborationState State,

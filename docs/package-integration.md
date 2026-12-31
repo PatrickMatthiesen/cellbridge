@@ -516,10 +516,18 @@ opaque host content are ineligible for OCS. See
 [desktop evidence](interoperability.md#office-collaboration).
 
 The document repository stores pending changes separately from the published
-file. OCS participants can poll for pending edits. Downloads and version history
-show the last published file. PostgreSQL and SQL Server retain pending changes
+file. OCS participants can poll for pending edits. PostgreSQL and SQL Server retain pending changes
 after a host restart and after participant tickets expire. In-memory storage
 keeps them for the lifetime of the repository.
+
+For a current Word document, use `GET` with `?download=true` or the browser
+editor's **Download a copy** action to include accepted pending Word edits.
+CellBridge builds a read-only copy without creating a revision or changing
+the normal save schedule. This works for readers as well as writers. The
+copy has its own ETag and byte ranges. If the file changes during preparation
+and CellBridge cannot select a consistent copy, it returns HTTP 409.
+Ordinary Office opens, HEAD requests and historical downloads continue to
+use published content. Excel still requires a native package update.
 
 - Excel shares compressed revision streams. A native Excel package update
   publishes the workbook. Later edits stay pending if the revision metadata

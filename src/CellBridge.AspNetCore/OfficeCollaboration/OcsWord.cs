@@ -271,6 +271,9 @@ internal sealed class OcsWord : IDisposable
     internal async ValueTask EnsureSourceAsync(OcsPackage package, DocumentHead head,
         CancellationToken ct) => original ??= await package.ReadWordSourceAsync(head, ct);
 
+    internal async ValueTask EnsureSourceAsync(OcsPackage package, ChunkMapStream parent,
+        CancellationToken ct) => original ??= await package.ReadWordSourceAsync(parent, ct);
+
     internal bool TryPrepareUpdate(long sequence, IReadOnlyDictionary<string, OcsStoredPart> current,
         IReadOnlyDictionary<string, OcsStoredPart?> changes, CancellationToken ct, out CompressedPackagePart? part)
     {
@@ -332,8 +335,7 @@ internal sealed class OcsWord : IDisposable
         }
 
         if (projected is null) return null;
-        var attributes = OcsZipAttributes.Decode(projected.Value.Attributes);
-        return new(attributes.Method, projected.Blob.Blocks, attributes.Crc32, attributes.UncompressedBytes);
+        return DescribeProjection(projected);
 
         Stream? Resolve(string key)
         {
@@ -341,6 +343,14 @@ internal sealed class OcsWord : IDisposable
                 ? changed : current.GetValueOrDefault(key) ?? generated.GetValueOrDefault(key);
             return part?.Blob.OpenRead();
         }
+    }
+
+    internal OcsStoredPart? ProjectionAt(long sequence) => preparedSequence == sequence ? projected : null;
+
+    internal static CompressedPackagePart DescribeProjection(OcsStoredPart part)
+    {
+        var attributes = OcsZipAttributes.Decode(part.Value.Attributes);
+        return new(attributes.Method, part.Blob.Blocks, attributes.Crc32, attributes.UncompressedBytes);
     }
 
     internal void Published()

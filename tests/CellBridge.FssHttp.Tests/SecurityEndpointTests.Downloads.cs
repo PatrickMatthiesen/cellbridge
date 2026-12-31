@@ -214,14 +214,16 @@ public sealed partial class SecurityEndpointTests
         }
     }
 
-    [Fact]
-    public async Task RangeAndValidatorsDescribeOneRevisionAcrossConcurrentSave()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RangeAndValidatorsDescribeOneRevisionAcrossConcurrentSave(bool explicitCopy)
     {
         await using var fixture = await Fixture.Start();
         var state = await DownloadDocument(fixture);
         using var client = fixture.Client("writer");
         using var gate = fixture.Content.BlockNextOpen();
-        using var request = new HttpRequestMessage(HttpMethod.Get, state.Path);
+        using var request = new HttpRequestMessage(HttpMethod.Get, explicitCopy ? state.Path + "?download=true" : state.Path);
         request.Headers.Range = new(10, null);
         request.Headers.IfRange = new(new System.Net.Http.Headers.EntityTagHeaderValue(state.Etag));
         var pending = client.SendAsync(request);
@@ -236,9 +238,19 @@ public sealed partial class SecurityEndpointTests
         }
         finally { gate.Release(); }
         using var response = await pending;
-        Assert.Equal(HttpStatusCode.PartialContent, response.StatusCode);
-        Assert.Equal(state.Etag, response.Headers.ETag?.ToString());
-        Assert.Equal(fixture.DownloadBytes[10..], await response.Content.ReadAsByteArrayAsync());
+        if (explicitCopy)
+        {
+            // The retry sees a new base, so the old If-Range requires the full replacement.
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.NotEqual(state.Etag, response.Headers.ETag?.ToString());
+            Assert.Equal(replacement, await response.Content.ReadAsByteArrayAsync());
+        }
+        else
+        {
+            Assert.Equal(HttpStatusCode.PartialContent, response.StatusCode);
+            Assert.Equal(state.Etag, response.Headers.ETag?.ToString());
+            Assert.Equal(fixture.DownloadBytes[10..], await response.Content.ReadAsByteArrayAsync());
+        }
         using var current = await client.GetAsync(state.Path);
         Assert.NotEqual(state.Etag, current.Headers.ETag?.ToString());
         Assert.Equal(replacement, await current.Content.ReadAsByteArrayAsync());

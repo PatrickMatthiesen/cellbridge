@@ -19,10 +19,30 @@ internal static class DocumentDelivery
         OneNoteExportLease? notebookExport = null;
         int? exportError = null;
         DocumentDownload? download;
+        var copies = revision is null && HttpMethods.IsGet(context.Request.Method) &&
+            context.Request.Query["download"] == "true"
+            ? context.RequestServices.GetService<OcsWordDownload>() : null;
         try
         {
-            (download, _) = await service.OpenDocumentIfAsync(identity, revision, actor, ShouldOpen, context.RequestAborted,
-                PrepareTransferAsync, includeZipIndex: false);
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    (download, _) = await service.OpenDocumentIfAsync(identity, revision, actor, ShouldOpen, context.RequestAborted,
+                        PrepareTransferAsync, includeZipIndex: false, openCurrentCopy: copies is null ? null : OpenCopyAsync);
+                    break;
+                }
+                catch (OcsWordDownloadConflictException) when (attempt == 0)
+                {
+                    // A concurrent checkpoint can change the base. Select both parts again.
+                    selection = null;
+                    prefix = default;
+                }
+            }
+        }
+        catch (OcsWordDownloadConflictException)
+        {
+            return Results.Conflict();
         }
         catch (UnauthorizedAccessException)
         {
@@ -73,6 +93,25 @@ internal static class DocumentDelivery
         }
         return Results.Empty;
 
+        async ValueTask<Stream?> OpenCopyAsync(DocumentHead head, CancellationToken ct)
+        {
+            var copy = await copies!.RefreshAsync(head, actor, ct);
+            if (copy is null) return null;
+            var (content, tag) = copy.Value;
+            try
+            {
+                StorageLimits.Check("document bytes", content.Length, service.Provider.Limits.MaxDocumentBytes);
+                // Pending edits have no published modification time. Only the copy's ETag identifies its bytes.
+                selection = Select(context.Request, head.Path, new(tag), null, content.Length);
+                return content;
+            }
+            catch
+            {
+                await content.DisposeAsync();
+                throw;
+            }
+        }
+
         // The first physical read can block. Recheck access after it completes and
         // before sending either the selected headers or any bytes to the client.
         async ValueTask PrepareTransferAsync(Stream content, CancellationToken ct)
@@ -114,7 +153,8 @@ internal static class DocumentDelivery
                 selection = Select(context.Request, selection!.Path, selection.Tag, selection.Modified, notebookExport.Length);
                 return;
             }
-            var start = selection!.Range?.From ?? 0;
+            if (selection!.Status is not (StatusCodes.Status200OK or StatusCodes.Status206PartialContent)) return;
+            var start = selection.Range?.From ?? 0;
             var length = selection.Range?.To is { } end ? end - start + 1 : selection.Length;
             content.Position = start;
             var buffer = GC.AllocateUninitializedArray<byte>((int)Math.Min(length, 64 * 1024));
@@ -138,13 +178,15 @@ internal static class DocumentDelivery
                 notebook = package;
                 return selection.Status is not (StatusCodes.Status304NotModified or StatusCodes.Status412PreconditionFailed);
             }
+            // The stored ETag and length cannot decide conditions or ranges for pending edits.
+            if (copies is not null && service.CanProjectWordCopy(head)) return true;
             return HttpMethods.IsGet(context.Request.Method) &&
                 selection.Status is StatusCodes.Status200OK or StatusCodes.Status206PartialContent;
         }
     }
 
     private static Selection Select(HttpRequest request, string? path, EntityTagHeaderValue tag,
-        DateTimeOffset modified, long length)
+        DateTimeOffset? modified, long length)
     {
         var headers = request.GetTypedHeaders();
         var full = new Selection(path, tag, modified, length, StatusCodes.Status200OK);
@@ -180,7 +222,7 @@ internal static class DocumentDelivery
         return full with { Status = StatusCodes.Status206PartialContent, Range = new(start, end, length) };
     }
 
-    private sealed record Selection(string? Path, EntityTagHeaderValue Tag, DateTimeOffset Modified, long Length,
+    private sealed record Selection(string? Path, EntityTagHeaderValue Tag, DateTimeOffset? Modified, long Length,
         int Status, ContentRangeHeaderValue? Range = null)
     {
         public void Apply(HttpContext context)

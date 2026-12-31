@@ -2,6 +2,8 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
+internal sealed class OcsWordDownloadConflictException : Exception;
+
 public sealed record DocumentDownload(DocumentHead Current, DocumentPackage Package, Stream Content, DateTime ModifiedUtc) : IAsyncDisposable
 {
     public ValueTask DisposeAsync() => Content.DisposeAsync();
@@ -11,6 +13,9 @@ public sealed record RevisionSummaryPage(IReadOnlyList<DocumentRevisionRecord> R
 
 public sealed partial class CellBridgeDocumentService
 {
+    internal bool CanProjectWordCopy(DocumentHead head) =>
+        SupportsOfficeCollaboration(head) && OfficeDocumentFormat.ForPath(head.Path)?.Extension == ".docx";
+
     /// <summary>Authorizes current metadata without reading graphs, receipts or history, for every policy type.</summary>
     public async ValueTask<DocumentHead> GetDocumentMetadataAsync(Guid resourceId, CellBridgeActor actor,
         CancellationToken cancellationToken = default) =>
@@ -150,7 +155,8 @@ public sealed partial class CellBridgeDocumentService
         DocumentIdentity identity, ulong? revisionNumber,
         CellBridgeActor actor, Func<DocumentHead, DocumentPackage, DateTime, bool> shouldOpen, CancellationToken cancellationToken,
         Func<Stream, CancellationToken, ValueTask>? prepareTransfer = null, bool includeZipIndex = true,
-        long? maxSelectedElementBytes = null)
+        long? maxSelectedElementBytes = null,
+        Func<DocumentHead, CancellationToken, ValueTask<Stream?>>? openCurrentCopy = null)
     {
         var head = await provider.Documents.FindAsync(identity, cancellationToken) ?? throw MissingDocument();
         actor = await AuthorizeActorAsync(actor, head, DocumentAccess.Read, cancellationToken, fresh: actor.Authorization is null);
@@ -173,9 +179,16 @@ public sealed partial class CellBridgeDocumentService
             if (package.RevisionNumber != head.LatestRevisionNumber)
                 throw new StorageCorruptionException("The current package disagrees with the latest revision number.");
         }
-        var stream = shouldOpen(head, package, modifiedUtc)
-            ? await provider.OpenSelectedPackageAsync(head, package, cancellationToken, includeZipIndex,
-                maxSelectedElementBytes) : null;
+        // A download copy can include accepted edits beyond the stored base package.
+        // Keep it inside the same permission and lifecycle checks as the original.
+        var wordCopy = revisionNumber is null && openCurrentCopy is not null && CanProjectWordCopy(head);
+        Stream? stream = null;
+        if (shouldOpen(head, package, modifiedUtc))
+        {
+            if (wordCopy) stream = await openCurrentCopy!(head, cancellationToken);
+            stream ??= await provider.OpenSelectedPackageAsync(head, package, cancellationToken, includeZipIndex,
+                maxSelectedElementBytes);
+        }
         try
         {
             if (stream is not null && prepareTransfer is not null)
@@ -183,6 +196,10 @@ public sealed partial class CellBridgeDocumentService
             var current = await CurrentAsync(head.ResourceId, cancellationToken);
             var access = Demand(actor, current, DocumentAccess.Read);
             if (current.LifecycleGeneration != package.LifecycleGeneration) throw new UnauthorizedAccessException("The document lifecycle changed.");
+            // A checkpoint can clear pending edits between selecting the base and
+            // checking the room. Never pair that empty room with the older base.
+            if (wordCopy && (current.Package != package || current.PathKey != head.PathKey))
+                throw new OcsWordDownloadConflictException();
             // Return access from the final check, while the bytes and metadata stay
             // paired with the original immutable selection.
             return (stream is null ? null : new DocumentDownload(head, package, stream, modifiedUtc), access);

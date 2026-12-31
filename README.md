@@ -125,8 +125,9 @@ The browser remembers your layout and theme across editors for this account.
 In Word's dark theme, **Switch Background** previews the page on white
 paper without changing the saved document or its printed colors.
 
-Choose **File** > **Download a copy** to save pending edits and download
-the current Office file. Open **File** > **Version history** to see who saved each
+Choose **File** > **Download a copy** to save your browser edits and download
+the current Office file. Word copies include accepted desktop collaboration
+edits even before the next published revision. Open **File** > **Version history** to see who saved each
 revision and when. Select an earlier version to inspect it read-only or
 download an exact copy. Choose **Back to current** to return. Writers can
 choose **Restore this version** and confirm to make that copy current as a

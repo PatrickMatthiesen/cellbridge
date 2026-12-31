@@ -291,6 +291,13 @@ the update. Preserved XML can include empty runs that count toward the
 reader's limits but do not appear in the edited text model. The host
 reuses the validated projection when it publishes that revision.
 
+Explicit current Word downloads check pending collaboration metadata.
+With pending edits, the host uses the indexed package and replaces
+`word/document.xml` in the response stream. It can reuse a retained
+projection or reconstruct it from the stored collaboration state on a cold
+host. The download does not commit a file or add history. Ordinary Office
+reads and historical downloads skip this check.
+
 Excel checkpoints store changed workbook entries with the existing
 revision history. A peer can apply additions, replacements and removals
 without opening the ZIP. A history gap or missing attributes requires a

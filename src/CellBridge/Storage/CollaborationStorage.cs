@@ -131,6 +131,12 @@ public interface ICollaborationRepository
     ValueTask<int> ExpireCollaborationAsync(DateTime utcNow, int limit, CancellationToken cancellationToken = default);
 }
 
+// Downloads need the cursor and pending flag, without loading participant headers or edit pages.
+internal interface ICollaborationStateReader
+{
+    ValueTask<CollaborationState?> ReadRoomStateAsync(Guid resourceId, CancellationToken ct);
+}
+
 // A provider can select both the authorization state and the room in one
 // snapshot. Never combine a control read with a later, independent room read.
 internal interface ICollaborationSnapshotRepository : ICollaborationRepository

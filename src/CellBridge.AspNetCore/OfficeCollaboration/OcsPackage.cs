@@ -100,7 +100,13 @@ internal sealed class OcsPackage : IDisposable
     internal async ValueTask<OcsWordXml> ReadWordSourceAsync(DocumentHead head, CancellationToken ct)
     {
         await using var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
-        if (selection is not ChunkMapStream { ZipIndex: { } zip } chunks ||
+        if (selection is not ChunkMapStream chunks) throw new OcsUnsupportedException();
+        return await ReadWordSourceAsync(chunks, ct);
+    }
+
+    internal async ValueTask<OcsWordXml> ReadWordSourceAsync(ChunkMapStream chunks, CancellationToken ct)
+    {
+        if (chunks.ZipIndex is not { } zip ||
             zip.Entries.FirstOrDefault(e => e.FullName == OcsWord.DocumentPath) is not { } entry ||
             entry.UncompressedBytes > OcsPartBuffer.Limit)
             throw new OcsUnsupportedException();
