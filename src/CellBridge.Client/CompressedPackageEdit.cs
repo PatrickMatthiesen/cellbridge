@@ -20,6 +20,27 @@ internal static class CompressedPackageEdit
     private static readonly UTF8Encoding Utf8 = new(false, throwOnInvalidBytes: true);
     private static readonly Uri PackageRoot = new("https://package.invalid/");
 
+    internal readonly record struct ReplacementBudget(long PackedBytes, long ExpandedBytes)
+    {
+        internal bool Fits(long packedBytes, long expandedBytes) =>
+            packedBytes <= PackedBytes && expandedBytes <= ExpandedBytes;
+    }
+
+    // The writer keeps the original local records of retained entries and
+    // rebuilds the central directory and the replacement entry's local header.
+    internal static ReplacementBudget GetReplacementBudget(
+        ValidatedZipIndex index, ValidatedZipEntry replaced, long maxDocumentBytes)
+    {
+        int nameLength = GetNameLength(replaced.FullName);
+        long overhead = EndRecordSize + LocalHeaderSize + nameLength + CentralHeaderSize + nameLength;
+        foreach (var entry in index.Entries)
+            if (entry.FullName != replaced.FullName)
+                overhead += (long)entry.LocalRecordLength + CentralHeaderSize + GetNameLength(entry.FullName);
+
+        return new(GetPackageLimit(maxDocumentBytes) - overhead,
+            maxDocumentBytes - (index.TotalExpandedBytes - replaced.UncompressedBytes));
+    }
+
     // Publication validates the supplied CRC, expanded size and compressed content
     // against the candidate graph. The builder uses those values to frame the upload.
     internal static ValueTask<CompositePackageStream> CreateAsync(
@@ -29,7 +50,7 @@ internal static class CompressedPackageEdit
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDocumentBytes);
         var index = parent.ZipIndex ?? throw new InvalidDataException("A validated parent ZIP index is required.");
-        long packageLimit = Math.Min(maxDocumentBytes, Array.MaxLength);
+        long packageLimit = GetPackageLimit(maxDocumentBytes);
         CheckPackageSize(EndRecordSize, packageLimit);
         var updates = new Dictionary<string, KeyValuePair<string, CompressedPackagePart?>>(StringComparer.OrdinalIgnoreCase);
         foreach (var update in changes)
@@ -219,6 +240,8 @@ internal static class CompressedPackageEdit
 
     private static bool CanPackXml(ReadOnlySpan<byte> name, int recordLength) =>
         recordLength < ZipChunking.DefaultMinAlignedRecordSize && ZipChunking.IsXmlPart(name);
+
+    private static long GetPackageLimit(long maxDocumentBytes) => Math.Min(maxDocumentBytes, Array.MaxLength);
 
     private static void CheckPackageSize(long size, long limit)
     {

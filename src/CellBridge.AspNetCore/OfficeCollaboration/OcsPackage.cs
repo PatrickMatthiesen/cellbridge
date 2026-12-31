@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Text.Json.Serialization;
+using CellBridge.Client;
 using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage.Abstractions;
 using Microsoft.Extensions.Caching.Memory;
@@ -97,14 +98,14 @@ internal sealed class OcsPackage : IDisposable
 
     // A peer checkpoint changes only document.xml. The next editor needs
     // that exact source for projection, including edits that undo the save.
-    internal async ValueTask<OcsWordXml> ReadWordSourceAsync(DocumentHead head, CancellationToken ct)
+    internal async ValueTask<OcsWordSource> ReadWordSourceAsync(DocumentHead head, CancellationToken ct)
     {
         await using var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
         if (selection is not ChunkMapStream chunks) throw new OcsUnsupportedException();
         return await ReadWordSourceAsync(chunks, ct);
     }
 
-    internal async ValueTask<OcsWordXml> ReadWordSourceAsync(ChunkMapStream chunks, CancellationToken ct)
+    internal async ValueTask<OcsWordSource> ReadWordSourceAsync(ChunkMapStream chunks, CancellationToken ct)
     {
         if (chunks.ZipIndex is not { } zip ||
             zip.Entries.FirstOrDefault(e => e.FullName == OcsWord.DocumentPath) is not { } entry ||
@@ -113,7 +114,8 @@ internal sealed class OcsPackage : IDisposable
         chunks.PlanBatchReads([PayloadRange(entry)]);
         using var blob = await OcsPartBuffer.ReadAsync(chunks, entry, budget, ct);
         using var input = OcsPartBuffer.Open(blob, entry);
-        return OcsWordXml.Read(input, ct);
+        return new(OcsWordXml.Read(input, ct),
+            CompressedPackageEdit.GetReplacementBudget(zip, entry, provider.Limits.MaxDocumentBytes));
     }
 
     // Reserve a shared read while checking the room. Start I/O only after

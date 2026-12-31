@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Xml;
+using CellBridge.Client;
 using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage.Abstractions;
 using Microsoft.Extensions.Caching.Memory;
@@ -24,7 +25,7 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scr
 
     private enum Eligibility { Supported, Unsupported }
 
-    private sealed record PreparedDocument(OcsWordXml Xml, OcsWordDocument Document,
+    private sealed record PreparedDocument(OcsWordSource Source, OcsWordDocument Document,
         OcsWordBinaryWriter.WritePrepared Write, int Bytes, long Timestamp);
 
     internal async ValueTask<bool> CanOpenAsync(DocumentHead head, CancellationToken ct)
@@ -81,7 +82,7 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scr
         }
         // Only a room opener rents output pages. Neither the catalog lock nor
         // the committed room view is held while writing streams.
-        return OcsWord.CreateManifest(input.Xml, input.Document, input.Write, budget, ct);
+        return OcsWord.CreateManifest(input.Source, input.Document, input.Write, budget, ct);
     }
 
     private async ValueTask<PreparedDocument> ReadAsync(DocumentHead head, CancellationToken ct)
@@ -89,9 +90,11 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scr
         var data = new Dictionary<string, (OcsBlob Blob, ValidatedZipEntry Entry)>(StringComparer.Ordinal);
         try
         {
+            ValidatedZipIndex zip;
             await using (var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct))
             {
-                if (selection is not ChunkMapStream { ZipIndex: { } zip } chunks) throw new OcsUnsupportedException();
+                if (selection is not ChunkMapStream { ZipIndex: { } index } chunks) throw new OcsUnsupportedException();
+                zip = index;
                 if (zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries ||
                     zip.Entries.Any(e => !OcsWord.IsPackagePart(e.FullName)))
                 {
@@ -116,7 +119,7 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scr
             }
 
             // After storage reads finish, these failures describe the package itself.
-            try { return Parse(); }
+            try { return Parse(zip); }
             catch (Exception ex) when (IsUnsupported(ex))
             {
                 RememberUnsupported(head.Package, ct);
@@ -128,7 +131,7 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scr
             foreach (var part in data.Values) part.Blob.Dispose();
         }
 
-        PreparedDocument Parse()
+        PreparedDocument Parse(ValidatedZipIndex zip)
         {
             using var source = Open(OcsWord.DocumentPath) ?? throw new OcsUnsupportedException();
             var xml = OcsWordXml.Read(source, ct);
@@ -147,7 +150,9 @@ internal sealed class OcsWordCatalog(StorageProvider provider, OcsBlobBudget scr
             var document = xml.Document with { Defaults = defaults, DocumentId = documentId };
             var write = OcsWordBinaryWriter.Prepare(document, ct);
             int bytes = data.Values.Sum(p => checked((int)p.Entry.UncompressedBytes));
-            return new(xml, document, write, bytes, time.GetTimestamp());
+            var replacementBudget = CompressedPackageEdit.GetReplacementBudget(zip, data[OcsWord.DocumentPath].Entry,
+                provider.Limits.MaxDocumentBytes);
+            return new(new(xml, replacementBudget), document, write, bytes, time.GetTimestamp());
         }
 
         Stream? Open(string name) =>
