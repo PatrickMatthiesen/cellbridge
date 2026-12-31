@@ -150,7 +150,10 @@ internal sealed class OcsUpdates(OcsPackage package, OcsCheckpoint checkpoint, T
             if (projected is not null)
             {
                 room.CheckWordCheckpointBudget(stored, expanded, alternate);
-                if (room.WordSaveDue(now, idle: false)) main.Add(OcsWord.DocumentPath, projected);
+                // Word can retry a declined edit with supported streams instead of leaving.
+                // Publish that replacement before reporting the recovered revision.
+                if (room.IsWordTransitionRetry(participant) || room.WordSaveDue(now, idle: false))
+                    main.Add(OcsWord.DocumentPath, projected);
             }
         }
 

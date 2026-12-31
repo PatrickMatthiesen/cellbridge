@@ -159,6 +159,29 @@ public sealed partial class OcsWordXmlTests
     }
 
     [Fact]
+    public void MatchesIdlessDuplicatesByFormattingBeforeTextAndKeepsSourceOrderWithinEachMatch()
+    {
+        const string bold = "<w:p w14:paraId='00000001'><w:r><w:rPr><w:b/></w:rPr><w:t>same</w:t></w:r></w:p>";
+        const string firstPlain = "<w:p w14:paraId='00000002'><w:r><w:t>same</w:t></w:r></w:p>";
+        const string secondPlain = "<w:p w14:paraId='00000003'><w:r><w:t>sa</w:t></w:r><w:r><w:t>me</w:t></w:r></w:p>";
+        var original = Read(DocumentXml(bold + firstPlain + secondPlain));
+        var edited = new OcsWordDocument([
+            new([new("inserted")]) { ParagraphId = 4 },
+            new([new("sa"), new("me")]),
+            new([new("same")]),
+            new([new("same", new(Italic: true))])
+        ]);
+
+        var xml = Write(original, edited);
+
+        Assert.Contains(firstPlain, xml, StringComparison.Ordinal);
+        Assert.Contains(secondPlain, xml, StringComparison.Ordinal);
+        var paragraphs = Read(xml).Document.Paragraphs;
+        Assert.Equal([4u, 2u, 3u, 1u], paragraphs.Select(p => p.ParagraphId));
+        Assert.Equal(new OcsWordStyle(Italic: true), Assert.Single(paragraphs[^1].Runs).Style);
+    }
+
+    [Fact]
     public void IgnoresBinaryAssignedIdsForAnUnchangedUnlabeledParagraph()
     {
         var original = Read(DocumentXml("<w:p/><w:p w14:paraId='00000001' w14:textId='00000009'/>"));
@@ -364,6 +387,39 @@ public sealed partial class OcsWordXmlTests
         using var input = new MemoryStream();
         Assert.Throws<OperationCanceledException>(() => OcsWordXml.Read(input, cancellation.Token));
         Assert.Throws<OperationCanceledException>(() => original.Write(original.Document, output, cancellation.Token));
+    }
+
+    [Fact]
+    public void BoundedPartMatchesStreamOutputAndSkipsUnchangedDocument()
+    {
+        var original = Read(DocumentXml("<w:p><w:r><w:t>Untouched</w:t></w:r></w:p><w:p/>"));
+        var document = original.Document;
+        var budget = new OcsBlobBudget();
+        Assert.Null(original.WritePart(document, budget, default));
+        Assert.Equal(0, budget.ReservedBytes);
+
+        document.Paragraphs[1] = document.Paragraphs[1] with { Runs = [new(" Changed & 😀\ttext ")] };
+        var expected = Write(original, document);
+        var part = Assert.IsType<OcsStoredPart>(original.WritePart(document, budget, default));
+        using var blob = part.Blob;
+        using var input = OcsPartBuffer.Open(part, default);
+        using var reader = new StreamReader(input);
+        Assert.Equal(expected, reader.ReadToEnd());
+    }
+
+    [Fact]
+    public void BoundedPartReleasesPagesWhenXmlOrBudgetLimitIsExceeded()
+    {
+        var original = Read(DocumentXml("<w:p/>"));
+        var run = new OcsWordRun(new string('&', OcsWordDocument.MaxRunCharacters));
+        var oversized = new OcsWordDocument([new(Enumerable.Repeat(run, 27).ToArray())]);
+        var budget = new OcsBlobBudget();
+        Assert.Throws<InvalidDataException>(() => original.WritePart(oversized, budget, default));
+        Assert.Equal(0, budget.ReservedBytes);
+
+        var smallBudget = new OcsBlobBudget(capacity: 512);
+        Assert.Throws<OcsCapacityException>(() => original.WritePart(new([new([run])]), smallBudget, default));
+        Assert.Equal(0, smallBudget.ReservedBytes);
     }
 
     private static string DocumentXml(string content) =>

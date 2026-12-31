@@ -470,9 +470,9 @@ under Native AOT.
 ### Office collaboration
 
 `CellBridgeOptions.EnableOfficeCollaboration` enables the Office Collaboration
-Service (OCS) by default for eligible `.xlsx` and `.pptx` files. Word uses
-MS-FSSHTTP and RTC by default. CellBridge skips Word OCS discovery, including
-the conversion between DOCX and the binary Word streams.
+Service (OCS) by default for eligible `.docx`, `.xlsx` and `.pptx` files.
+Disabling OCS skips the Word catalog and binary conversion. MS-FSSHTTP
+and RTC remain available.
 
 The built-in in-memory, PostgreSQL and SQL Server document repositories implement
 `ICollaborationRepository`. Custom repositories need that interface for OCS
@@ -492,13 +492,9 @@ builder.Services.AddCellBridge(provider, requireDurability: true, configure: opt
 });
 ```
 
-To offer Word `ocsb2`, set `options.EnableWordCollaboration = true`,
-`Protocol:EnableWordCollaboration=true` in WebDemo, or
-`Parameters:EnableWordCollaboration=true` in AppHost. This option defaults
-to `false` and requires `EnableOfficeCollaboration` on every replica.
-Finish pending saves before turning either option off. Disabling a format
-rejects further OCS requests for it, including requests with older tickets.
-It preserves pending edits.
+Finish pending saves before disabling OCS on all replicas. Disabling OCS
+rejects further requests, including those with older tickets, and preserves
+pending edits.
 
 To disable all OCS formats, set `EnableOfficeCollaboration = false` in the options,
 `Protocol:EnableOfficeCollaboration=false` in WebDemo, or
@@ -520,10 +516,18 @@ opaque host content are ineligible for OCS. See
 [desktop evidence](interoperability.md#office-collaboration).
 
 The document repository stores pending changes separately from the published
-file. OCS participants can poll for pending edits. Downloads and version history
-show the last published file. PostgreSQL and SQL Server retain pending changes
+file. OCS participants can poll for pending edits. PostgreSQL and SQL Server retain pending changes
 after a host restart and after participant tickets expire. In-memory storage
 keeps them for the lifetime of the repository.
+
+For a current Word document, use `GET` with `?download=true` or the browser
+editor's **Download a copy** action to include accepted pending Word edits.
+CellBridge builds a read-only copy without creating a revision or changing
+the normal save schedule. This works for readers as well as writers. The
+copy has its own ETag and byte ranges. If the file changes during preparation
+and CellBridge cannot select a consistent copy, it returns HTTP 409.
+Ordinary Office opens, HEAD requests and historical downloads continue to
+use published content. Excel still requires a native package update.
 
 - Excel shares compressed revision streams. A native Excel package update
   publishes the workbook. Later edits stay pending if the revision metadata

@@ -19,7 +19,7 @@ SharePoint Online tenant or Office Online Server.
 | FSSHTTP request/response version | Versions the outer request collection. | `RequestVersion` and `ResponseVersion` are distinct from both SOAP's version and the HTTP discovery value. |
 | FSSHTTPB | Synchronizes file graphs, application metadata and editor information. | CellBridge accepts request versions 12, 13 and 14 with minimum 11, using its implemented common subset. The HTTP processor writes the `SharePoint13_11` response profile. |
 | RTC | Transfers transient typing, presence and notifications. | CellBridge uses SignalR over a WebSocket. RTC is enabled by default. After a file commit the server sends a refresh hint. Multiple hosts require Redis coordination. |
-| OCS | Maintains an active collaboration session and checkpoints edits to the host. | Eligible Excel `revStream` and PowerPoint `ppt.wire-ooxml` sessions are enabled by default. Word `ocsb2` requires an explicit opt-in. The document repository stores pending edits. |
+| OCS | Maintains an active collaboration session and checkpoints edits to the host. | Eligible Word `ocsb2`, Excel `revStream` and PowerPoint `ppt.wire-ooxml` sessions are enabled by default. The document repository stores pending edits. |
 | WOPI | Connects an Office client/service to a host's file, identity and lock operations. | CellBridge supplies execution and shared-authority integration APIs, rather than WOPI HTTP endpoints. |
 
 Examined personal OneDrive exchanges used SOAP 1.1, binary requests with
@@ -261,9 +261,7 @@ fail the save. See Microsoft's [PowerPoint revision information](https://learn.m
 
 #### Word updates
 
-By default Word uses MS-FSSHTTP and RTC. The host skips the Word catalog
-and binary conversion. With both `EnableOfficeCollaboration` and
-`EnableWordCollaboration` enabled, Word can negotiate `ocsb2` for supported
+With the default settings, Word can negotiate `ocsb2` for supported
 single-section text and direct formatting. The binary streams carry the text.
 From the first revision, the session's ZIP contains only
 `[Content_Types].xml`, `_rels/.rels` and
@@ -275,6 +273,11 @@ checkpoint it updates `word/document.xml` in the original DOCX and
 preserves the other parts. It retains the session's dictionary and blob
 bytes so another host can serve the same revision. Other Word documents
 use MS-FSSHTTP.
+
+Word can request font substitution with `sprmCNeedFontFixup`. The reader
+accepts [FFM](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/cc7cf617-66be-4cd4-a850-1a0081929aca)
+value zero without changing formatting. Values 1, 2 and 4 request substitution
+and trigger the unsupported-edit path. The reader rejects other values.
 
 Word can include a [language auto-detection table](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/9bf2a120-1c29-49fe-b54c-f9be4398d87c)
 in `1Table`. The reader checks the range positions and detection states.
@@ -295,15 +298,20 @@ Word can introduce content that the host cannot publish from the binary
 text streams. When CellBridge recognizes such a change after earlier
 edits, it publishes any pending text and returns `ChangeAccepted=false`
 with the saved `LastKnownHostState`. This lets Word update its merge base.
-An identical retry receives the same response. On a new attempt at that
-revision, the host ends that participant's session with HTTP 410. With
+An identical retry receives the same response. If the same participant
+retries at that revision with supported changes, the host publishes them
+before acknowledging the update. A different unsupported attempt at that
+revision ends that participant's session with HTTP 410. With
 no earlier edits, it can return HTTP 410 immediately. Word then saves the
 change through MS-FSSHTTP. The host never publishes the rejected streams.
 
 HTTP 410 tells Office the session is gone. In the observed protocol 14
 recovery request, Office sent two file-partition `Cell` subrequests.
 `QueryChanges` included the named properties `HostOcsWaterline_<session>`
-and `OcsMatch_<session>` for the same GUID. `GetCollabVectorClock`
+and `OcsMatch_<session>` for the same GUID. The byte before the property
+count varies across native Word requests. The reader skips that byte and
+still requires both names in order with the same nonempty session GUID.
+`GetCollabVectorClock`
 used operation 26 and an empty stream object of type `0xA0`. CellBridge
 serves the current file with no stored session properties and returns
 an empty Binary Item in `0xA1`. Both reads require normal document read
@@ -338,9 +346,9 @@ Coauthor exit retries retain up to 128 recent exit receipts for the current
 MS-FSSHTTP shared session. A new shared session resets the receipts.
 
 RTC and OCS have separate switches. With the built-in repositories and stored
-grants, RTC is enabled by default. So is OCS for Excel and PowerPoint. Use
+grants, RTC is enabled by default. So is OCS for Word, Excel and PowerPoint. Use
 `EnableOfficeRealTime = false` to disable RTC or `EnableOfficeCollaboration = false`
-to disable OCS for all formats, including an opted-in Word host.
+to disable OCS for all formats.
 
 The direction of an RTC channel 4 message matters. A client can report
 receive latency with `Id` and `TD`. With OCS enabled a writer can also send

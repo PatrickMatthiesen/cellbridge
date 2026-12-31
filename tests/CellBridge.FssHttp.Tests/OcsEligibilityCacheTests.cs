@@ -140,7 +140,7 @@ public sealed partial class OcsEndpointTests
         }
 
         [Fact]
-        public async Task Word_prepared_documents_expire_after_thirty_seconds()
+        public async Task Word_reuses_preparation_for_delayed_joins_and_expires_it_after_one_minute()
         {
             var backing = TestStorage.Memory();
             var (storage, content) = TrackReads(backing);
@@ -153,7 +153,7 @@ public sealed partial class OcsEndpointTests
             clock.Advance(TimeSpan.FromSeconds(1));
             Assert.True(await catalog.CanOpenAsync(latest, CancellationToken.None));
 
-            clock.Advance(TimeSpan.FromSeconds(28));
+            clock.Advance(TimeSpan.FromSeconds(58));
             int reads = content.Reads;
             Assert.True(await catalog.CanOpenAsync(oldest, CancellationToken.None));
             Assert.Equal(reads, content.Reads);
@@ -187,7 +187,7 @@ public sealed partial class OcsEndpointTests
                 await blocked.Task.WaitAsync(timeout.Token);
                 Assert.True(await catalog.CanOpenAsync(head, timeout.Token));
                 // The first result expires before the paused preparation finishes.
-                clock.Advance(TimeSpan.FromSeconds(30));
+                clock.Advance(TimeSpan.FromMinutes(1));
             }
             finally { resume.SetResult(); }
             Assert.True(await pending);

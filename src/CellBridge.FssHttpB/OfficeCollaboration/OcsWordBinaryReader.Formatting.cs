@@ -52,16 +52,18 @@ internal static partial class OcsWordBinaryReader
             throw Invalid("invalid FKP range table");
 
         Span<bool> occupied = stackalloc bool[PageSize - 1];
-        Span<bool> recordStarts = stackalloc bool[PageSize - 1];
+        Span<byte> recordRanges = stackalloc byte[PageSize / 2];
         occupied.Clear();
-        recordStarts.Clear();
+        recordRanges.Clear();
+        int firstRange = ranges.Count;
         for (int i = 0; i < count; i++)
         {
             uint next = U32(page, (i + 1) * 4);
             if (next <= start || next > end)
                 throw Invalid("unsorted FKP range");
 
-            int offset = page[offsetsEnd + i * recordIndexStride] * 2;
+            int recordIndex = page[offsetsEnd + i * recordIndexStride];
+            int offset = recordIndex * 2;
             var style = default(OcsWordStyle);
             var alignment = OcsWordAlignment.Left;
             bool special = false;
@@ -72,6 +74,16 @@ internal static partial class OcsWordBinaryReader
             {
                 if (offset < indexEnd || offset >= page.Length - 1)
                     throw Invalid("formatting record overlaps its FKP range table");
+
+                // A shared record has already been checked and decoded for this page.
+                int previous = recordRanges[recordIndex];
+                if (previous != 0)
+                {
+                    var format = ranges[firstRange + previous - 1];
+                    ranges.Add(format with { Start = start, End = (int)next });
+                    start = (int)next;
+                    continue;
+                }
 
                 int prefix = 1;
                 int length = page[offset];
@@ -89,18 +101,16 @@ internal static partial class OcsWordBinaryReader
                 if (length > page.Length - 1 - offset - prefix)
                     throw Invalid("formatting record exceeds its FKP");
 
-                // Multiple entries may reference the same property record,
-                // but a different record may not start inside it.
                 var recordBytes = occupied.Slice(offset, prefix + length);
-                if (!recordStarts[offset] && recordBytes.Contains(true))
+                if (recordBytes.Contains(true))
                     throw Invalid("overlapping FKP property records");
-                recordStarts[offset] = true;
                 recordBytes.Fill(true);
                 var properties = page.Slice(offset + prefix, length);
                 if (paragraph)
                     (alignment, inTable, tableRowMark) = ReadParagraphProperties(properties, styleKinds, features);
                 else
                     (style, special, separator) = ReadCharacterProperties(properties, fonts, styleKinds, features);
+                recordRanges[recordIndex] = (byte)(i + 1);
             }
             ranges.Add(new(start, (int)next, style, alignment, special, separator, inTable, tableRowMark));
             start = (int)next;
@@ -124,7 +134,7 @@ internal static partial class OcsWordBinaryReader
             int length = opcode switch
             {
                 0x0835 or 0x0836 or 0x0837 or 0x0855 or 0x085C or 0x085D or 0x2A3E or 0x2A42 or
-                0x2859 or 0x286F or 0x2A48 or 0x2A53 => 1,
+                0x2859 or 0x286F or 0x2A48 or 0x2A53 or 0x2A86 => 1,
                 0x4A30 or 0x4A43 or 0x4A61 or 0x4A4F or 0x4A50 or 0x4A51 or 0x4A5E => 2,
                 0x6815 or 0x6816 or 0x6870 or 0x6A03 => 4,
                 _ => throw Invalid($"unsupported character sprm 0x{opcode:X4}")
@@ -195,6 +205,12 @@ internal static partial class OcsWordBinaryReader
                     break;
                 case 0x4A5E: // sprmCFtcBi
                     complexScript = Font(operand);
+                    break;
+                case 0x2A86: // sprmCNeedFontFixup (MS-DOC 2.9.81 FFM)
+                    if (operand[0] is 1 or 2 or 4)
+                        features.Unsupported ??= "font substitution is unsupported";
+                    else if (operand[0] != 0)
+                        throw Invalid("invalid font substitution operand");
                     break;
                 case 0x286F: // sprmCIdctHint
                     hint = operand[0] switch

@@ -202,11 +202,8 @@ public sealed partial class OcsEndpointTests
         TestActor.Register(builder.Services);
         builder.Services.AddSingleton<TimeProvider>(clock);
         builder.Services.AddSingleton<IDataProtectionProvider>(protection);
-        builder.Services.AddCellBridge(storage, requireDurability: false, configure: options =>
-        {
-            options.PublicOrigin = Origin;
-            options.EnableWordCollaboration = path == WordPath;
-        });
+        builder.Services.AddCellBridge(storage, requireDurability: false,
+            configure: options => options.PublicOrigin = Origin);
         var app = builder.Build();
         try
         {

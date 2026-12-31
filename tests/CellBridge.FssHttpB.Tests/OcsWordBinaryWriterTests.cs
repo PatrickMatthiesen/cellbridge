@@ -149,6 +149,26 @@ public sealed partial class OcsWordBinaryWriterTests
     }
 
     [Fact]
+    public void ReaderRejectsADifferentRecordOverlappingASharedFormattingRecord()
+    {
+        var rich = new OcsWordStyle(Bold: true, Italic: true, HalfPoints: 24);
+        var streams = Write(new([new([new("A", rich), new("B"), new("C", rich), new("D", new(Italic: true))])]));
+        var index = TableEntry(streams.Word, streams.Table, 12);
+        Assert.Equal(12, index.Length);
+        var page = streams.Word.AsSpan(I32(index, 8) * 512, 512);
+        var offsetsStart = (page[^1] + 1) * sizeof(int);
+        var shared = page[offsetsStart];
+        Assert.Equal(shared, page[offsetsStart + 2]);
+        Assert.Equal(rich, Read(streams).Paragraphs[0].Runs[2].Style);
+
+        // The high byte of sprmCFBold is a valid record length at a distinct even offset.
+        Assert.Equal(8, page[shared * 2 + 2]);
+        page[offsetsStart + 3] = (byte)(shared + 1);
+        var error = Assert.Throws<InvalidDataException>(() => Read(streams));
+        Assert.Contains("overlapping FKP property records", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void WritesOneParagraphMarkForAnEmptyStory()
     {
         var streams = Write(new([]));

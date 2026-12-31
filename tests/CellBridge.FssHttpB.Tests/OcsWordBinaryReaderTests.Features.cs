@@ -20,6 +20,32 @@ public sealed partial class OcsWordBinaryReaderTests
         Assert.Throws<InvalidDataException>(() => Read(Simple(chpx: [0x59, 0x28, (byte)effect])));
 
     [Fact]
+    public void ReadsBoldRedFormattingWhenNoFontSubstitutionIsNeeded()
+    {
+        var document = Read(Simple(chpx: [0x35, 0x08, 1, 0x86, 0x2A, 0, 0x70, 0x68, 0xFF, 0, 0, 0]));
+        var run = Assert.Single(Assert.Single(document.Paragraphs).Runs);
+        Assert.Equal(new OcsWordStyle(Bold: true, ColorRgb: 0xFF0000), run.Style);
+    }
+
+    [Theory]
+    [InlineData(0x01)]
+    [InlineData(0x02)]
+    [InlineData(0x04)]
+    public void ClassifiesFontSubstitutionAsUnsupported(int fontFixup)
+    {
+        Assert.Throws<OcsWordUnsupportedFeatureException>(() => Read(Simple(chpx:
+            [0x35, 0x08, 1, 0x86, 0x2A, (byte)fontFixup, 0x70, 0x68, 0xFF, 0, 0, 0])));
+    }
+
+    [Theory]
+    [InlineData("862A03")] // FFM values are discrete.
+    [InlineData("862AFF")]
+    [InlineData("862A")] // Missing FFM operand.
+    [InlineData("862A01350802")] // Invalid bold operand after a valid font fixup.
+    public void RejectsMalformedFontFixupFormatting(string grpprl) =>
+        Assert.Throws<InvalidDataException>(() => Read(Simple(chpx: Convert.FromHexString(grpprl))));
+
+    [Fact]
     public void MalformedFormattingAndTextTakePrecedenceOverRecognizedEffects()
     {
         Assert.Throws<InvalidDataException>(() => Read(Simple(chpx: [0x59, 0x28])));

@@ -56,7 +56,7 @@ Hosts provide their own customer lifecycle and user interface.
 | Incremental transfers | Reuse stored file parts and send parts the client does not already have. |
 | Coauthoring | Two Windows desktops exchanged saved Word, Excel and PowerPoint changes under distinct accounts with AutoSave. Independent downloads retained both editors' changes. See [client coverage](docs/interoperability.md#client-coverage). |
 | Office RTC | Enabled by default for stored grants and immutable versioned policies. It carries presence, typing and client notifications. The server also [signals committed file changes](docs/interoperability.md#file-publication-notifications). Multiple hosts require [Redis coordination](docs/multi-host-rtc.md). Set `CellBridgeOptions.EnableOfficeRealTime = false` to disable it, or `Protocol:EnableOfficeRealTime=false` in WebDemo. |
-| Office collaboration | OCS is on by default for eligible `.xlsx` and `.pptx` files. Word uses MS-FSSHTTP and RTC by default. Set `EnableWordCollaboration = true` to offer `ocsb2` for single-section `.docx` files with supported text and direct formatting. PostgreSQL and SQL Server store pending edits separately from published files. See [configuration and recovery](docs/package-integration.md#office-collaboration) and [desktop evidence](docs/interoperability.md#office-collaboration). |
+| Office collaboration | OCS is on by default for eligible `.docx`, `.xlsx` and `.pptx` files. Set `EnableOfficeCollaboration = false` to disable OCS for all three formats. Other files use MS-FSSHTTP. PostgreSQL and SQL Server store pending edits separately from published files. See [configuration and recovery](docs/package-integration.md#office-collaboration) and [desktop evidence](docs/interoperability.md#office-collaboration). |
 | Programmatic Office editing | The .NET client, CellBridge CLI and opt-in MCP endpoint support targeted edits to existing `.xlsx`, `.docx` and `.pptx` files. See the [demo guide](docs/demo-library.md), [MCP Office tools](docs/mcp-workbooks.md) and [migration plan](docs/document-client-migration.md). The .NET client also supports [macro-enabled Office files](docs/macro-enabled-office.md). |
 
 Direct personal Microsoft accounts are currently unsupported in CellBridge's
@@ -125,8 +125,9 @@ The browser remembers your layout and theme across editors for this account.
 In Word's dark theme, **Switch Background** previews the page on white
 paper without changing the saved document or its printed colors.
 
-Choose **File** > **Download a copy** to save pending edits and download
-the current Office file. Open **File** > **Version history** to see who saved each
+Choose **File** > **Download a copy** to save your browser edits and download
+the current Office file. Word copies include accepted desktop collaboration
+edits even before the next published revision. Open **File** > **Version history** to see who saved each
 revision and when. Select an earlier version to inspect it read-only or
 download an exact copy. Choose **Back to current** to return. Writers can
 choose **Restore this version** and confirm to make that copy current as a

@@ -16,6 +16,8 @@ internal static class CollaborationRepositoryScenario
         var head = await CreateAsync(first, actor, "cas");
         var roomA = Repository(first);
         var roomB = Repository(second);
+        var metadata = Assert.IsAssignableFrom<ICollaborationStateReader>(roomB);
+        Assert.Null(await metadata.ReadRoomStateAsync(head.ResourceId, default));
         var initial = Start(head);
         Assert.True(await roomA.TryApplyCollaborationAsync(head.ResourceId, head.StateVersion, new(null, initial, [], [])));
 
@@ -23,6 +25,7 @@ internal static class CollaborationRepositoryScenario
         var readB = Assert.IsType<CollaborationState>((await roomB.ReadCollaborationAsync(head.ResourceId, null)).State);
         Assert.Equal(initial, readA);
         Assert.Equal(initial, readB);
+        Assert.Equal(initial, await metadata.ReadRoomStateAsync(head.ResourceId, default));
 
         var entryA = Record("client-a", 1);
         var entryB = Record("client-b", 2);
@@ -37,6 +40,7 @@ internal static class CollaborationRepositoryScenario
         var replay = await roomB.ReadCollaborationAsync(head.ResourceId, initial.Cursor);
         Assert.False(replay.IsSnapshot);
         var current = Assert.IsType<CollaborationState>(replay.State);
+        Assert.Equal(current, await metadata.ReadRoomStateAsync(head.ResourceId, default));
         Assert.Equal(Next(initial), current);
         EqualRecord(winner, Assert.Single(replay.Records));
         Assert.Empty(replay.Removed);

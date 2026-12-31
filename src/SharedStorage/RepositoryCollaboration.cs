@@ -5,6 +5,9 @@ namespace CellBridge.Storage.Shared;
 
 internal sealed partial class RelationalDocumentRepository<TContext> : ICollaborationRepository where TContext : DbContext
 {
+    internal ValueTask<CollaborationState?> ReadRoomStateAsync(Guid resourceId, CancellationToken ct) =>
+        ReadWithoutTransactionAsync(db => ReadCollaborationStateAsync(db, resourceId, ct), ct);
+
     public ValueTask<PendingCollaborationRead?> ReadPendingCollaborationAsync(Guid resourceId,
         CancellationToken cancellationToken = default) =>
         ReadAsync<PendingCollaborationRead?>(async db =>

@@ -209,6 +209,7 @@ internal static class OcsRegistration
         services.AddSingleton<OcsPackage>();
         services.AddSingleton<OcsCheckpoint>();
         services.AddSingleton<OcsUpdates>();
+        services.AddSingleton<OcsWordDownload>();
         services.AddSingleton<OcsRoomRegistry>();
         services.AddSingleton<IOcsRoomStore, OcsRoomStore>();
         services.AddHostedService<OcsRoomMaintenance>();

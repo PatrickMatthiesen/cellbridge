@@ -29,17 +29,18 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
         internal readonly OcsRoom Mutable;
         internal readonly ReaderWriterLockSlim Cache = new();
         internal OcsRoom? Published;
+        internal OcsStoredPart? WordDownloadPart;
         internal readonly LinkedListNode<Slot> Idle;
         internal int Users;
         internal DateTimeOffset LastUse;
 
         private void Publish(CollaborationChange change) =>
-            Publish(change.Expected, new(change.Next, false, change.Records, change.Removed));
+            Publish(change.Expected, new(change.Next, false, change.Records, change.Removed), localCommit: true);
 
         // The writer can also learn of a peer's commit while retrying. Only
         // advance from the selected base. A full reload can replace an older
         // cursor of the same epoch, but never a racing reader's newer view.
-        internal void Publish(CollaborationCursor? after, CollaborationRead read)
+        internal void Publish(CollaborationCursor? after, CollaborationRead read, bool localCommit = false)
         {
             Cache.EnterWriteLock();
             try
@@ -47,6 +48,7 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
                 if (Published?.Cursor != after &&
                     !(read.IsSnapshot && Published?.Cursor is { } current && read.State is { } next &&
                       current.Epoch == next.Cursor.Epoch && current.Version < next.Cursor.Version)) return;
+                SetWordDownloadPart(null);
                 if (read.State is null)
                 {
                     Published?.Clear();
@@ -54,6 +56,9 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
                     return;
                 }
                 (Published ??= new()).ApplyCommitted(read, Mutable);
+                // Only a successful local commit proves its prepared candidate was accepted.
+                if (localCommit && Published.Pending)
+                    SetWordDownloadPart(Mutable.Word?.ProjectionAt(Published.Sequence));
             }
             catch (Exception error) when (error is StorageCorruptionException or OcsCapacityException)
             {
@@ -63,6 +68,13 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
                 Published = null;
             }
             finally { Cache.ExitWriteLock(); }
+        }
+
+        internal void SetWordDownloadPart(OcsStoredPart? part)
+        {
+            part?.Blob.Retain();
+            WordDownloadPart?.Blob.Dispose();
+            WordDownloadPart = part;
         }
     }
 
@@ -109,6 +121,12 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
     internal readonly ref struct ReadLease(Slot slot, OcsRoom room)
     {
         internal OcsRoom Room => room;
+        internal OcsStoredPart? RetainWordDownloadPart()
+        {
+            var part = slot.WordDownloadPart;
+            part?.Blob.Retain();
+            return part;
+        }
         public void Dispose() => slot.Cache.ExitReadLock();
     }
 
@@ -123,6 +141,17 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             slot.Cache.EnterReadLock();
             try { return slot.Published?.Cursor; }
             finally { slot.Cache.ExitReadLock(); }
+        }
+
+        internal void RememberWordDownloadPart(CollaborationCursor cursor, OcsStoredPart part)
+        {
+            slot.Cache.EnterWriteLock();
+            try
+            {
+                if (slot.Published?.Cursor == cursor && slot.WordDownloadPart is null)
+                    slot.SetWordDownloadPart(part);
+            }
+            finally { slot.Cache.ExitWriteLock(); }
         }
 
         internal bool TryRead(CollaborationCursor? after, CollaborationRead read, OcsBlobBudget budget,
@@ -147,12 +176,14 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
                 if (room.Cursor != cursor)
                 {
                     if (room.Cursor != after) return false;
+                    slot.SetWordDownloadPart(null);
                     room.Refresh(read, budget, ct, forPoll: true);
                 }
                 if (!room.HasManifest && loaded is not null) room.InstallManifest(loaded.CopyManifest());
             }
             catch
             {
+                slot.SetWordDownloadPart(null);
                 slot.Published?.Clear();
                 throw;
             }
@@ -233,6 +264,7 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
     {
         RemoveIdle(slot);
         rooms.Remove(slot.Id);
+        slot.SetWordDownloadPart(null);
         slot.Published?.Clear();
         slot.Mutable.Clear();
         slot.Cache.Dispose();
@@ -348,6 +380,9 @@ internal sealed partial class OcsRoom
 
     internal bool CanWrite(string participant) => members[participant].CanWrite;
 
+    internal bool IsWordTransitionRetry(string participant) =>
+        members[participant].Transition?.Sequence == Sequence;
+
     internal bool ShouldReportWordCheckpoint(string participant, string fingerprint)
     {
         // The initial host file is already Word's merge base. For any later
@@ -453,9 +488,10 @@ internal sealed partial class OcsRoom
         while (deadlines.Count != 0 && deadlines.Min.Expires <= now) Leave(deadlines.Min.Participant);
     }
 
-    internal bool Matches(DocumentHead head) =>
-        Generation == head.LifecycleGeneration && ContentVersion == head.ContentVersion &&
-        path == head.Path && policy == head.Security.AuthorizationPolicy;
+    internal bool MatchesContent(DocumentHead head) =>
+        Generation == head.LifecycleGeneration && ContentVersion == head.ContentVersion && path == head.Path;
+
+    internal bool Matches(DocumentHead head) => MatchesContent(head) && policy == head.Security.AuthorizationPolicy;
 
     internal string? Join(DocumentHead head, OcsTicket ticket, string client, string? requestedSession, bool existing,
         string format = OcsFormats.Excel, bool readOnly = false)

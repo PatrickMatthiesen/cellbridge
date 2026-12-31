@@ -23,11 +23,14 @@ public sealed class OcsAccessTests
     private const string RtcToken = "DocumentAccessToken";
 
     [Theory]
+    [InlineData(".xlsx", true, false)]
     [InlineData(".xlsx", false, true)]
+    [InlineData(".pptx", true, false)]
     [InlineData(".pptx", false, true)]
-    [InlineData(".docx", false, false)]
-    [InlineData(".docx", true, true)]
-    public async Task Direct_processor_uses_its_own_format_options_for_discovery(string extension, bool word, bool discover)
+    [InlineData(".docx", true, false)]
+    [InlineData(".docx", false, true)]
+    public async Task Direct_processor_uses_its_own_collaboration_setting_for_discovery(
+        string extension, bool disableCollaboration, bool discover)
     {
         var documents = new CellBridgeDocumentService(TestStorage.Memory());
         var path = "/shared/report" + extension;
@@ -38,8 +41,10 @@ public sealed class OcsAccessTests
             _ => MinimalDocx.Create(),
         };
         await documents.CreateAsync(path, package, TestActor.Value);
+        var options = new CellBridgeOptions();
+        if (disableCollaboration) options.EnableOfficeCollaboration = false;
         var processor = new CellBridgeRequestProcessor(documents,
-            options: new() { EnableWordCollaboration = word }, collaborationProperties: new DirectProperties());
+            options: options, collaborationProperties: new DirectProperties());
         var enumerate = new FssHttpSubRequest { Type = SubRequestType.Properties, SubRequestToken = 1 };
         enumerate.SubRequestDataAttributes.Add("Properties", "PropertyEnumerate");
         var file = new FssHttpRequest { Url = Origin + path, SubRequests = [enumerate] };
@@ -88,41 +93,34 @@ public sealed class OcsAccessTests
     }
 
     [Fact]
-    public async Task Word_discovery_is_opt_in_and_keeps_rtc_properties()
+    public async Task Word_discovery_is_enabled_by_default_and_rtc_survives_disabling_ocs()
     {
         using var fixture = new Fixture();
         var head = await fixture.CreateAsync("/shared/Report.DOCX", MinimalDocx.Create());
         var actor = TestActor.Value;
         var ids = new[] { Endpoint, Source, Token, Ttl, RtcToken, "vti_filesize" };
 
-        Assert.False(fixture.Options.EnableWordCollaboration);
         var get = await fixture.ReadPropertiesAsync(head, actor, ids, rtc: true);
-        Assert.Equal(new[] { Ttl, RtcToken, "vti_filesize" }, get.Keys);
-        var enumerate = await fixture.ReadPropertiesAsync(head, actor, rtc: true);
-        Assert.Contains(RtcToken, enumerate.Keys);
-        Assert.DoesNotContain(Endpoint, enumerate.Keys);
-        Assert.DoesNotContain(Token, enumerate.Keys);
-        Assert.Equal(0, fixture.OcsProperties.DiscoveryCalls);
-        Assert.Equal(0, fixture.OcsProperties.GetCalls);
-
-        // Direct discovery must also short-circuit before the repository observes cancellation.
-        Assert.False(await fixture.Ocs.CanDiscoverAsync(head, actor, Origin, new CancellationToken(canceled: true)));
-        Assert.Empty(await fixture.Ocs.GetPropertiesAsync(head, actor, Origin, true, new CancellationToken(canceled: true)));
-
-        fixture.Options.EnableWordCollaboration = true;
-        get = await fixture.ReadPropertiesAsync(head, actor, ids, rtc: true);
         Assert.Equal(Origin + Mount + "/shared/Report.DOCX", get[Source]);
         var ticket = fixture.ReadTicket(get);
         Assert.NotNull(await fixture.Ocs.AuthorizeAsync(ticket, CancellationToken.None));
-        enumerate = await fixture.ReadPropertiesAsync(head, actor, rtc: true);
+        var enumerate = await fixture.ReadPropertiesAsync(head, actor, rtc: true);
         Assert.All(ids, id => Assert.Contains(id, enumerate.Keys));
-        Assert.Equal(1, fixture.OcsProperties.DiscoveryCalls);
-        Assert.Equal(1, fixture.OcsProperties.GetCalls);
 
         fixture.Options.EnableOfficeCollaboration = false;
         get = await fixture.ReadPropertiesAsync(head, actor, ids, rtc: true);
         Assert.Equal(new[] { Ttl, RtcToken, "vti_filesize" }, get.Keys);
+        enumerate = await fixture.ReadPropertiesAsync(head, actor, rtc: true);
+        Assert.Contains(RtcToken, enumerate.Keys);
+        Assert.DoesNotContain(Endpoint, enumerate.Keys);
+        Assert.DoesNotContain(Token, enumerate.Keys);
+        Assert.Equal(1, fixture.OcsProperties.DiscoveryCalls);
+        Assert.Equal(1, fixture.OcsProperties.GetCalls);
         Assert.Null(await fixture.Ocs.AuthorizeAsync(ticket, CancellationToken.None));
+
+        // Direct discovery must also short-circuit before the repository observes cancellation.
+        Assert.False(await fixture.Ocs.CanDiscoverAsync(head, actor, Origin, new CancellationToken(canceled: true)));
+        Assert.Empty(await fixture.Ocs.GetPropertiesAsync(head, actor, Origin, true, new CancellationToken(canceled: true)));
     }
 
     [Fact]

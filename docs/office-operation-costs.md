@@ -276,13 +276,27 @@ The reader checks length, ordinal order and the content digest. An
 empty object still needs a matching metadata row.
 
 PowerPoint discovery caches unsupported naming metadata by validated ZIP
-index digest. When `EnableWordCollaboration` is true, discovery parses
+index digest. When `EnableOfficeCollaboration` is true, discovery parses
 the XML and validates the binary layout. The first opener of that version
 uses the saved layout to write the streams once. The cache holds at most
 16 parsed documents covering up to 4 MiB of uncompressed source XML.
-Lookups and insertions discard prepared inputs at least 30 seconds old.
+Word can wait about 30 seconds before joining. The cache keeps prepared
+inputs for up to one minute of reuse before a join requires another read.
 The parsed models and layout indexes add managed memory.
 Discovery releases its scratch pages and rents no room pages.
+
+For a changed Word projection, the host serializes `word/document.xml`
+once into a bounded buffer. It parses the result before acknowledging
+the update. Preserved XML can include empty runs that count toward the
+reader's limits but do not appear in the edited text model. The host
+reuses the validated projection when it publishes that revision.
+
+Explicit current Word downloads check pending collaboration metadata.
+With pending edits, the host uses the indexed package and replaces
+`word/document.xml` in the response stream. It can reuse a retained
+projection or reconstruct it from the stored collaboration state on a cold
+host. The download does not commit a file or add history. Ordinary Office
+reads and historical downloads skip this check.
 
 Excel checkpoints store changed workbook entries with the existing
 revision history. A peer can apply additions, replacements and removals

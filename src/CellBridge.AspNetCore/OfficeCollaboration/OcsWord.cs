@@ -7,6 +7,8 @@ using CellBridge.Storage.Abstractions;
 
 namespace CellBridge.AspNetCore;
 
+internal sealed record OcsWordSource(OcsWordXml Xml, CompressedPackageEdit.ReplacementBudget ReplacementBudget);
+
 // Word's ocsb2 dictionary contains a binary document and a skeletal ZIP.
 // The skeletal document.xml is empty, even when the binary document has text.
 // It is only for exchange with Word. Publication edits the original package.
@@ -45,10 +47,10 @@ internal sealed class OcsWord : IDisposable
     private readonly OcsBlobBudget budget;
     private readonly OcsWordDefaults defaults;
     private readonly uint documentId;
-    private OcsWordXml? original;
+    private OcsWordSource? original;
 
-    private OcsWord(OcsWordXml xml, OcsWordDocument document, OcsBlobBudget budget) =>
-        (original, defaults, documentId, this.budget) = (xml, document.Defaults, document.DocumentId, budget);
+    private OcsWord(OcsWordSource source, OcsWordDocument document, OcsBlobBudget budget) =>
+        (original, defaults, documentId, this.budget) = (source, document.Defaults, document.DocumentId, budget);
 
     private OcsWord(OcsWord source)
     {
@@ -65,10 +67,10 @@ internal sealed class OcsWord : IDisposable
     internal OcsManifest CopyManifest() =>
         new(generated.ToDictionary(p => p.Key, p => p.Value.Value, StringComparer.Ordinal), null, new(this));
 
-    internal static OcsManifest CreateManifest(OcsWordXml xml, OcsWordDocument document,
+    internal static OcsManifest CreateManifest(OcsWordSource source, OcsWordDocument document,
         OcsWordBinaryWriter.WritePrepared write, OcsBlobBudget budget, CancellationToken ct)
     {
-        var result = new OcsWord(xml, document, budget);
+        var result = new OcsWord(source, document, budget);
         var entries = new Dictionary<string, OcsValue>(StringComparer.Ordinal);
         try
         {
@@ -271,6 +273,9 @@ internal sealed class OcsWord : IDisposable
     internal async ValueTask EnsureSourceAsync(OcsPackage package, DocumentHead head,
         CancellationToken ct) => original ??= await package.ReadWordSourceAsync(head, ct);
 
+    internal async ValueTask EnsureSourceAsync(OcsPackage package, ChunkMapStream parent,
+        CancellationToken ct) => original ??= await package.ReadWordSourceAsync(parent, ct);
+
     internal bool TryPrepareUpdate(long sequence, IReadOnlyDictionary<string, OcsStoredPart> current,
         IReadOnlyDictionary<string, OcsStoredPart?> changes, CancellationToken ct, out CompressedPackagePart? part)
     {
@@ -311,21 +316,35 @@ internal sealed class OcsWord : IDisposable
                 prior.Value.BlobReference != styles.Value.BlobReference
                 ? prior.Blob.OpenRead() : null;
             var document = OcsWordBinaryReader.Read(body, table, ct, Resolve, defaults, documentId, previousStyles);
-            using var output = new OcsPartBuffer(budget);
-            ClearProjection();
             var source = original ?? throw new InvalidOperationException("The Word checkpoint source was not selected.");
-            if (source.Write(document, output, ct))
+            var candidate = source.Xml.WritePart(document, budget, ct);
+            OcsWordXml? candidateXml = null;
+            if (candidate is not null)
             {
-                projected = output.Finish();
-                using var input = projected.Blob.OpenRead();
-                projectedXml = OcsWordXml.Read(input, ct);
+                try
+                {
+                    if (changes is not null && !source.ReplacementBudget.Fits(candidate.Blob.Length, candidate.ExpandedBytes))
+                        throw new OcsWordUnsupportedFeatureException("The Word edit exceeds the ZIP package size limit.");
+
+                    // Copied markup can count toward XML limits even when it is absent from the model.
+                    using var input = candidate.Blob.OpenRead();
+                    candidateXml = OcsWordXml.Read(input, ct);
+                }
+                catch
+                {
+                    candidate.Blob.Dispose();
+                    throw;
+                }
             }
+            // A declined edit can still require a checkpoint of the accepted projection.
+            ClearProjection();
+            projected = candidate;
+            projectedXml = candidateXml;
             preparedSequence = sequence;
         }
 
         if (projected is null) return null;
-        var attributes = OcsZipAttributes.Decode(projected.Value.Attributes);
-        return new(attributes.Method, projected.Blob.Blocks, attributes.Crc32, attributes.UncompressedBytes);
+        return DescribeProjection(projected);
 
         Stream? Resolve(string key)
         {
@@ -335,9 +354,19 @@ internal sealed class OcsWord : IDisposable
         }
     }
 
+    internal OcsStoredPart? ProjectionAt(long sequence) => preparedSequence == sequence ? projected : null;
+
+    internal static CompressedPackagePart DescribeProjection(OcsStoredPart part)
+    {
+        var attributes = OcsZipAttributes.Decode(part.Value.Attributes);
+        return new(attributes.Method, part.Blob.Blocks, attributes.Crc32, attributes.UncompressedBytes);
+    }
+
     internal void Published()
     {
-        if (projectedXml is not null) original = projectedXml;
+        // A Word checkpoint only replaces document.xml, so the byte budget
+        // calculated from the retained ZIP entries still applies.
+        if (projectedXml is not null) original = original! with { Xml = projectedXml };
         ClearProjection();
     }
 

@@ -27,7 +27,7 @@ internal sealed partial class OcsWordXml
             OmitXmlDeclaration = true,
             NewLineHandling = NewLineHandling.None
         });
-        source.Copy(new(declarationEnd, contentStart), xml.WriteRaw, ct);
+        source.Copy(new(declarationEnd, contentStart), xml, ct);
         for (var i = 0; i < edited.Paragraphs.Length; i++)
         {
             ct.ThrowIfCancellationRequested();
@@ -35,10 +35,10 @@ internal sealed partial class OcsWordXml
             var original = placement.SourceIndex < 0 ? null : paragraphs[placement.SourceIndex];
             if (original is not null)
             {
-                source.Copy(new(original.LeadingStart, original.Element.Start), xml.WriteRaw, ct);
+                source.Copy(new(original.LeadingStart, original.Element.Start), xml, ct);
                 if (placement.CopyOriginal)
                 {
-                    source.Copy(original.Element, xml.WriteRaw, ct);
+                    source.Copy(original.Element, xml, ct);
                     continue;
                 }
             }
@@ -48,11 +48,11 @@ internal sealed partial class OcsWordXml
         var tail = contentEnd;
         if (section != edited.Section)
         {
-            source.Copy(new(contentEnd, sectionMarkup?.Element.Start ?? bodyEnd), xml.WriteRaw, ct);
+            source.Copy(new(contentEnd, sectionMarkup?.Element.Start ?? bodyEnd), xml, ct);
             WriteSection(xml, edited.Section, ct);
             tail = sectionMarkup?.Element.End ?? bodyEnd;
         }
-        source.Copy(new(tail, source.Length), xml.WriteRaw, ct);
+        source.Copy(new(tail, source.Length), xml, ct);
     }
 
     private void WriteParagraph(XmlWriter xml, OcsWordParagraph paragraph, Paragraph? original, Placement placement,
@@ -62,9 +62,9 @@ internal sealed partial class OcsWordXml
         var prefix = prefixes.Word;
         xml.WriteStartElement(prefix, "p", word);
         WriteParagraphAttributes(xml, original?.Attributes, prefixes, placement);
-        if (original is not null && ParagraphComparer.Instance.Equals(original.Model, paragraph))
+        if (original is not null && placement.CopyContent)
         {
-            source.Copy(original.Content, xml.WriteRaw, ct);
+            source.Copy(original.Content, xml, ct);
             xml.WriteEndElement();
             return;
         }
@@ -72,15 +72,15 @@ internal sealed partial class OcsWordXml
         var mark = NormalizeFonts(paragraph.Mark);
         var properties = original?.Properties ?? default;
         if (old is not null && old.Mark == mark && old.Alignment == paragraph.Alignment)
-            source.Copy(properties.Element, xml.WriteRaw, ct);
+            source.Copy(properties.Element, xml, ct);
         else if (properties.Element != default || mark != default || paragraph.Alignment != OcsWordAlignment.Left)
         {
             var propertyPrefix = properties.Prefix ?? prefix;
             xml.WriteStartElement(propertyPrefix, "pPr", word);
             WriteAttributes(xml, properties.Attributes);
-            source.Copy(properties.Style, xml.WriteRaw, ct);
+            source.Copy(properties.Style, xml, ct);
             if (old is not null && paragraph.Alignment == old.Alignment)
-                source.Copy(properties.Alignment, xml.WriteRaw, ct);
+                source.Copy(properties.Alignment, xml, ct);
             else if (paragraph.Alignment != OcsWordAlignment.Left || properties.Alignment != default)
             {
                 WriteProperty(xml, propertyPrefix, "jc", paragraph.Alignment switch
@@ -93,7 +93,7 @@ internal sealed partial class OcsWordXml
             }
 
             if (old is not null && mark == old.Mark)
-                source.Copy(properties.Mark, xml.WriteRaw, ct);
+                source.Copy(properties.Mark, xml, ct);
             else
                 WriteStyle(xml, propertyPrefix, mark, old?.Mark ?? default);
             xml.WriteEndElement();
@@ -116,7 +116,7 @@ internal sealed partial class OcsWordXml
         var style = NormalizeFonts(run.Style);
         if (original is not null && original.Model.Text == run.Text && original.Model.Style == style)
         {
-            source.Copy(original.Element, xml.WriteRaw, ct);
+            source.Copy(original.Element, xml, ct);
             return;
         }
 
@@ -124,7 +124,7 @@ internal sealed partial class OcsWordXml
         xml.WriteStartElement(runPrefix, "r", word);
         WriteAttributes(xml, original?.Attributes);
         if (original is not null && original.Model.Style == style)
-            source.Copy(original.Properties, xml.WriteRaw, ct);
+            source.Copy(original.Properties, xml, ct);
         else
             WriteStyle(xml, runPrefix, style, original?.Model.Style ?? default);
 

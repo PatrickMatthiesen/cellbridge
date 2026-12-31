@@ -11,6 +11,7 @@ using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
 namespace CellBridge.Editors.AspNetCore;
@@ -113,15 +114,32 @@ internal static partial class BrowserDocumentEndpoints
             actor = ScopeVersionActor(actor, head, DocumentAccess.Read);
         }
 
-        return await WithOpenDocumentAsync(context, id, actor, documents, format,
-            context.Request.Query["version"].ToString(), DocumentAccess.Read, operations: false, (opened, _) =>
-            {
-                context.RequestAborted.ThrowIfCancellationRequested();
-                context.Response.Headers.XContentTypeOptions = "nosniff";
-                context.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
-                return Task.FromResult(Results.File(opened.Content, OfficeDocumentFormat.ForPath(opened.Current.Path)!.MediaType,
-                    Path.GetFileName(opened.Current.Path)));
-            }, number);
+        var copies = number is null && format.Extension == ".docx" && HttpMethods.IsGet(context.Request.Method)
+            ? context.RequestServices.GetService<OcsWordDownload>() : null;
+        try
+        {
+            return await WithOpenDocumentAsync(context, id, actor, documents, format,
+                context.Request.Query["version"].ToString(), DocumentAccess.Read, operations: false, (opened, _) =>
+                {
+                    context.RequestAborted.ThrowIfCancellationRequested();
+                    if (copies is not null && CheckPackageSize(opened.Content.Length, format) is { } error)
+                        return Task.FromResult(error);
+                    context.Response.Headers.XContentTypeOptions = "nosniff";
+                    context.Response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
+                    return Task.FromResult(Results.File(opened.Content, OfficeDocumentFormat.ForPath(opened.Current.Path)!.MediaType,
+                        Path.GetFileName(opened.Current.Path)));
+                }, number, copies is null ? null : OpenCopyAsync);
+        }
+        catch (OcsWordDownloadConflictException)
+        {
+            return Stale(format);
+        }
+
+        async ValueTask<(Stream? Copy, bool OpenBase)> OpenCopyAsync(DocumentHead head, CancellationToken ct)
+        {
+            var copy = await copies!.RefreshAsync(head, actor, ct);
+            return (copy?.Content, copy is null);
+        }
     }
 
     private static async Task<IResult> UsePackageAsync(HttpContext context, DocumentDownload opened,
@@ -240,7 +258,8 @@ internal static partial class BrowserDocumentEndpoints
 
     private static async Task<IResult> WithOpenDocumentAsync(HttpContext context, Guid id, CellBridgeActor actor,
         CellBridgeDocumentService documents, DocumentFormat format, string? expectedVersion, DocumentAccess required,
-        bool operations, Func<DocumentDownload, DocumentAccess, Task<IResult>> action, ulong? revision = null)
+        bool operations, Func<DocumentDownload, DocumentAccess, Task<IResult>> action, ulong? revision = null,
+        Func<DocumentHead, CancellationToken, ValueTask<(Stream? Copy, bool OpenBase)>>? openCurrentCopy = null)
     {
         var cancellationToken = context.RequestAborted;
         if (!documents.UsesStoredGrants && required.HasFlag(DocumentAccess.Write))
@@ -253,7 +272,7 @@ internal static partial class BrowserDocumentEndpoints
         // The service rechecks grants and lifecycle even when the callback declines.
         IResult? error = null;
         var (package, access) = await documents.OpenDocumentIfAsync(new DocumentIdentity.Resource(id), revision,
-            actor, ShouldOpen, cancellationToken);
+            actor, ShouldOpen, cancellationToken, openCurrentCopy: openCurrentCopy);
         if (package is null) return error!;
         return await UsePackageAsync(context, package, async opened =>
         {

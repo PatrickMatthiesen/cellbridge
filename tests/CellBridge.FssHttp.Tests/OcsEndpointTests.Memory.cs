@@ -27,11 +27,8 @@ public sealed partial class OcsEndpointTests
         var before = await first.FileKnowledgeAsync();
         clock.Now += TimeSpan.FromSeconds(3);
         var replacement = await first.GetTicketAsync(owner);
-        await using var limited = await Fixture.StartAsync(shared: first, clock: clock, configure: options =>
-        {
-            options.EnableWordCollaboration = true;
-            options.MaxRequestBytes = 1024;
-        });
+        await using var limited = await Fixture.StartAsync(shared: first, clock: clock,
+            configure: options => options.MaxRequestBytes = 1024);
         using var remote = limited.Client();
         using (var request = RevisionRequest(replacement, writer, WordPoll()))
             await AssertRejectedAsync(remote, request, HttpStatusCode.RequestEntityTooLarge);

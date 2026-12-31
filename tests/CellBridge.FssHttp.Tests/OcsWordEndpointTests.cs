@@ -29,7 +29,7 @@ public sealed partial class OcsEndpointTests
     private static readonly XNamespace WordXml = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
     private static Task<Fixture> StartWordAsync(byte[]? document = null, TimeProvider? clock = null, Fixture? shared = null) =>
-        Fixture.StartAsync(configure: options => options.EnableWordCollaboration = true, documentPath: WordPath,
+        Fixture.StartAsync(documentPath: WordPath,
             originalWorkbook: shared is null ? document ?? MinimalDocx.Create(OriginalWordText) : null,
             clock: clock, shared: shared);
 
@@ -42,14 +42,16 @@ public sealed partial class OcsEndpointTests
         var ticket = await enabled.GetTicketAsync(owner);
         var member = await JoinWordAsync(ocs, ticket, "existing-word-client");
 
-        await using var disabled = await Fixture.StartAsync(shared: enabled);
+        await using var disabled = await Fixture.StartAsync(enabled: false, shared: enabled);
         using var native = disabled.Client("writer");
         using var disabledOcs = disabled.Client();
         AssertDiscoveryOmitted(await disabled.DiscoverAsync(native));
         using (var join = JoinRequest(ticket, "new-word-client", Frame(WordJoinControl)))
-            await AssertRejectedAsync(disabledOcs, join, HttpStatusCode.Forbidden);
+        using (var response = await disabledOcs.SendAsync(join))
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         using (var poll = SessionRequest(ticket, member, "GET_REVISION", WordPoll()))
-            await AssertRejectedAsync(disabledOcs, poll, HttpStatusCode.Forbidden);
+        using (var response = await disabledOcs.SendAsync(poll))
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
 
         await using var writer = await OpenWordWriterAsync(native);
         var snapshot = writer.GetSnapshot();
@@ -363,6 +365,43 @@ public sealed partial class OcsEndpointTests
     }
 
     [Fact]
+    public async Task Word_rejects_an_invalid_projection_before_acknowledgement_and_flushes_the_prior_edit()
+    {
+        var package = RewriteWordDocument(document =>
+            Assert.Single(document.Descendants(WordXml + "body")).AddFirst(new XElement(WordXml + "p",
+                Enumerable.Range(1, OcsWordDocument.MaxRuns - 1).Select(_ => new XElement(WordXml + "r")))));
+        await using var fixture = await StartWordAsync(document: package, clock: new TicketClock());
+        using var owner = fixture.Client("writer");
+        using var ocs = fixture.Client();
+        await using var native = await OpenWordWriterAsync(owner);
+        var ticket = await fixture.GetTicketAsync(owner);
+        var writer = await JoinWordAsync(ocs, ticket, native.ClientId.ToString("B"));
+        var (snapshot, blobs) = await GetRevisionAsync(ocs, ticket, writer, WordPoll());
+        var baseline = snapshot.GetProperty("NewRevisionId");
+        var model = ReadWordDocument(PresentationParts(snapshot), blobs);
+        model.Paragraphs[1] = model.Paragraphs[1] with { Runs = [new(EditedWordText)] };
+        var parts = CreateWordStreams(model);
+        await StageAsync(ocs, ticket, writer, parts);
+        var pending = AssertNextRevision(baseline, await AcceptUpdateAsync(ocs, ticket, writer, WordUpdate(baseline, parts)));
+
+        // The extra run fits in the binary model. It exceeds the XML run limit
+        // when combined with the empty runs preserved in the first paragraph.
+        var invalid = CreateWordStreams(model with { Paragraphs = [.. model.Paragraphs, new([new("Rejected text")])] });
+        using (var request = SessionRequestWithBlobs(ticket, writer, "UPDATE", WordUpdate(pending, invalid), invalid))
+            await AssertRejectedAsync(ocs, request, HttpStatusCode.BadRequest);
+
+        Assert.Equal(package, await owner.GetByteArrayAsync(WordPath));
+        var (saved, _) = await GetRevisionAsync(ocs, ticket, writer, WordPoll(pending, synchronize: true));
+        Assert.True(JsonElement.DeepEquals(pending, saved.GetProperty("LastKnownHostState").GetProperty("OCSRevisionId")));
+        var downloaded = await owner.GetByteArrayAsync(WordPath);
+        using var archive = new ZipArchive(new MemoryStream(downloaded));
+        using var input = archive.GetEntry(WordDocumentPart)!.Open();
+        var published = XDocument.Load(input);
+        Assert.Equal(EditedWordText, Assert.Single(published.Descendants(WordXml + "t")).Value);
+        Assert.Equal(OcsWordDocument.MaxRuns, published.Descendants(WordXml + "r").Count());
+    }
+
+    [Fact]
     public async Task Undoing_an_edit_before_the_checkpoint_releases_the_fence_without_publishing_a_copy()
     {
         await using var fixture = await StartWordAsync(clock: new TicketClock());
@@ -400,8 +439,9 @@ public sealed partial class OcsEndpointTests
     [InlineData(true, false, WordDataStream)]
     [InlineData(true, true, WordDataStream)]
     [InlineData(true, false, "pkg/word/commentsExtensible.xml")]
-    public async Task Word_returns_to_the_host_for_rich_content_without_acknowledging_or_losing_edits(
-        bool priorEdit, bool alreadyPublished, string key)
+    [InlineData(true, false, WordDataStream, true)]
+    public async Task Word_recovers_from_rich_content_without_acknowledging_or_losing_edits(
+        bool priorEdit, bool alreadyPublished, string key, bool supportedRetry = false)
     {
         var clock = new TicketClock();
         await using var first = await StartWordAsync(clock: clock);
@@ -448,6 +488,19 @@ public sealed partial class OcsEndpointTests
         }
         await using var restarted = await StartWordAsync(shared: first, clock: clock);
         using var fresh = restarted.Client();
+        if (supportedRetry)
+        {
+            // Word resends the text without the unsupported part. No idle poll or leave is needed.
+            var replacement = CreateWordStreams(candidate);
+            await StageAsync(fresh, ticket, writer, replacement);
+            var accepted = await AcceptUpdateAsync(fresh, ticket, writer, WordUpdate(current, replacement));
+            var recovered = AssertNextRevision(current, accepted);
+            Assert.True(JsonElement.DeepEquals(recovered, SavedRevision(accepted)));
+            using var archive = new ZipArchive(new MemoryStream(await owner.GetByteArrayAsync(WordPath)));
+            using var input = archive.GetEntry(WordDocumentPart)!.Open();
+            Assert.Equal("Save this through CellStorage", Assert.Single(XDocument.Load(input).Descendants(WordXml + "t")).Value);
+            return;
+        }
         using (var request = SessionRequestWithBlobs(ticket, writer, "UPDATE", WordUpdate(current, changes), changes))
             await AssertRejectedAsync(fresh, request, HttpStatusCode.Gone);
 
@@ -683,7 +736,11 @@ public sealed partial class OcsEndpointTests
 
     private static UpdatePart CreateWordRawPart(string key, byte[] payload) => new(key, BlobChecksum(payload), "", payload);
 
-    private static byte[] CreateWordPackageWithDirectFont()
+    private static byte[] CreateWordPackageWithDirectFont() => RewriteWordDocument(document =>
+        Assert.Single(document.Descendants(WordXml + "r")).AddFirst(new XElement(WordXml + "rPr",
+            new XElement(WordXml + "rFonts", new XAttribute(WordXml + "ascii", "Courier New")))));
+
+    private static byte[] RewriteWordDocument(Action<XDocument> edit)
     {
         using var stream = new MemoryStream();
         stream.Write(MinimalDocx.Create(OriginalWordText));
@@ -691,8 +748,7 @@ public sealed partial class OcsEndpointTests
         using (var entry = zip.GetEntry(WordDocumentPart)!.Open())
         {
             var document = XDocument.Load(entry);
-            Assert.Single(document.Descendants(WordXml + "r")).AddFirst(new XElement(WordXml + "rPr",
-                new XElement(WordXml + "rFonts", new XAttribute(WordXml + "ascii", "Courier New"))));
+            edit(document);
             entry.SetLength(0);
             document.Save(entry);
         }

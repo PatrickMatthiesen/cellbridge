@@ -10,6 +10,7 @@ internal sealed partial class OcsWordXml
     private sealed partial class Parser(Source source, XmlReader reader, CancellationToken ct)
     {
         private readonly HashSet<uint> paragraphIds = [];
+        private readonly List<Run> contents = [];
         private readonly char[] textBuffer = new char[1024];
         private readonly StringBuilder text = new();
         private string word = "";
@@ -89,7 +90,7 @@ internal sealed partial class OcsWordXml
             var properties = default(Properties);
             var alignment = OcsWordAlignment.Left;
             var mark = default(OcsWordStyle);
-            var contents = new List<Run>();
+            contents.Clear();
             if (!empty)
             {
                 if (Is("pPr"))
@@ -109,10 +110,11 @@ internal sealed partial class OcsWordXml
                 contentEnd = source.TagStart(reader);
                 end = End("p");
             }
-            var model = new OcsWordParagraph(contents.Select(run => run.Model).ToArray(), mark, alignment)
+            var paragraphRuns = contents.ToArray();
+            var model = new OcsWordParagraph(Array.ConvertAll(paragraphRuns, static run => run.Model), mark, alignment)
                 { ParagraphId = id, TextId = textId };
             return new(model, leadingStart, new(start, end), new(contentStart, contentEnd),
-                prefixes, attributes, properties, contents.ToArray());
+                prefixes, attributes, properties, paragraphRuns);
         }
 
         private uint ReadWordId(string name)
@@ -436,6 +438,7 @@ internal sealed partial class OcsWordXml
 
         private Attribute[] ReadAttributes()
         {
+            if (!reader.HasAttributes) return [];
             var attributes = new Attribute[reader.AttributeCount];
             for (var i = 0; i < attributes.Length; i++)
             {
