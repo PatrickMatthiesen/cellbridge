@@ -25,22 +25,39 @@ internal static class ZipChunking
     internal static IReadOnlyList<(int Offset, int Length)> PlanChunks(int totalLength, IReadOnlyList<int> boundaries,
         int maxChunkSize = FsshttpdChunker.DefaultChunkSize)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChunkSize);
-        if (totalLength == 0) return [(0, 0)];
         var chunks = new List<(int Offset, int Length)>();
-        int start = 0;
+        int offset = 0;
+        foreach (int count in ChunkLengths(totalLength, boundaries, maxChunkSize))
+        {
+            chunks.Add((offset, count));
+            offset += count;
+        }
+        return chunks;
+    }
+
+    // A stream can span more than one array. Only an individual read needs an int size.
+    internal static IEnumerable<int> ChunkLengths(long totalLength, IReadOnlyList<int> boundaries,
+        int maxChunkSize = FsshttpdChunker.DefaultChunkSize)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChunkSize);
+        ArgumentOutOfRangeException.ThrowIfNegative(totalLength);
+        if (totalLength == 0)
+        {
+            yield return 0;
+            yield break;
+        }
+        long start = 0;
         for (int i = 0; i <= boundaries.Count; i++)
         {
-            int end = i < boundaries.Count ? boundaries[i] : totalLength;
+            long end = i < boundaries.Count ? boundaries[i] : totalLength;
             if (end <= start || end > totalLength) throw new InvalidDataException("Invalid ZIP chunk boundary.");
             while (start < end)
             {
-                int length = Math.Min(maxChunkSize, end - start);
-                chunks.Add((start, length));
+                int length = (int)Math.Min(maxChunkSize, end - start);
+                yield return length;
                 start += length;
             }
         }
-        return chunks;
     }
 
     internal static IReadOnlyList<int> FindBoundaries(ReadOnlySpan<byte> bytes, int minAlignedRecordSize = DefaultMinAlignedRecordSize)

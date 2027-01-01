@@ -24,10 +24,10 @@ internal static class MacroPackagePreservation
     private static readonly XNamespace WordExtensions = "http://schemas.microsoft.com/office/word/2006/wordml";
     private static readonly XName Ignorable = XName.Get("Ignorable", "http://schemas.openxmlformats.org/markup-compatibility/2006");
 
-    internal readonly record struct PreservedSegment(bool FromCandidate, long CandidateOffset, int Length, ReadOnlyMemory<byte> Literal)
+    internal readonly record struct PreservedSegment(bool FromCandidate, long CandidateOffset, long Length, ReadOnlyMemory<byte> Literal)
     {
         internal bool CanPackXml { get; init; }
-        internal static PreservedSegment Candidate(long offset, int length, bool canPackXml) =>
+        internal static PreservedSegment Candidate(long offset, long length, bool canPackXml) =>
             new(true, offset, length, default) { CanPackXml = canPackXml };
         internal static PreservedSegment Bytes(ReadOnlyMemory<byte> literal, bool canPackXml = false) =>
             new(false, 0, literal.Length, literal) { CanPackXml = canPackXml };
@@ -60,11 +60,11 @@ internal static class MacroPackagePreservation
                 }
 
                 candidate.Position = segment.CandidateOffset;
-                int remaining = segment.Length;
+                long remaining = segment.Length;
                 while (remaining > 0)
                 {
                     ct.ThrowIfCancellationRequested();
-                    int toRead = Math.Min(remaining, buffer.Length);
+                    int toRead = (int)Math.Min(remaining, buffer.Length);
                     int read = await candidate.ReadAsync(buffer.AsMemory(0, toRead), ct);
                     if (read == 0) throw new InvalidDataException("Unexpected end of candidate ZIP archive.");
                     await destination.WriteAsync(buffer.AsMemory(0, read), ct);
@@ -174,7 +174,7 @@ internal static class MacroPackagePreservation
         // Read replaced VBA records from the original revision.
         if (stored.Stream is ChunkMapStream originalChunks)
         {
-            var ranges = replacements.Values.Select(r => (r.Cd.LocalHeaderOffset, (long)r.LocalRecordLength)).ToArray();
+            var ranges = replacements.Values.Select(r => (r.Cd.LocalHeaderOffset, r.LocalRecordLength)).ToArray();
             if (ranges.Length > 0) await originalChunks.WarmRangesAsync(ranges, ct);
         }
 
@@ -220,17 +220,16 @@ internal static class MacroPackagePreservation
         return new PreservedDeltaPlan(segments.ToArray(), totalLength);
     }
 
-    private static bool CanPackXml(OfficePackageValidation.CdEntry cd, int localRecordLength) =>
+    private static bool CanPackXml(OfficePackageValidation.CdEntry cd, long localRecordLength) =>
         localRecordLength < ZipChunking.DefaultMinAlignedRecordSize && ZipChunking.IsXmlPart(cd.RawName);
 
-    private static void AppendCandidateSegment(List<PreservedSegment> segments, long offset, int length, bool canPackXml)
+    private static void AppendCandidateSegment(List<PreservedSegment> segments, long offset, long length, bool canPackXml)
     {
         if (length <= 0) return;
         if (segments.Count > 0 && segments[^1] is { FromCandidate: true } last &&
-            last.CandidateOffset + last.Length == offset &&
-            (long)last.Length + length <= int.MaxValue)
+            last.CandidateOffset + last.Length == offset)
         {
-            segments[^1] = last with { Length = last.Length + length, CanPackXml = last.CanPackXml && canPackXml };
+            segments[^1] = last with { Length = checked(last.Length + length), CanPackXml = last.CanPackXml && canPackXml };
             return;
         }
         segments.Add(PreservedSegment.Candidate(offset, length, canPackXml));
@@ -519,7 +518,7 @@ internal static class MacroPackagePreservation
         internal long NextBoundary { get; } = nextBoundary;
         internal ValidatedZipEntry? Validated { get; } = validated;
         internal int LocalHeaderLength { get; set; } = validated?.LocalHeaderLength ?? -1;
-        internal int LocalRecordLength { get; set; } = validated?.LocalRecordLength ?? -1;
+        internal long LocalRecordLength { get; set; } = validated?.LocalRecordLength ?? -1;
     }
 
     private sealed class RawZipArchive
@@ -636,14 +635,15 @@ internal static class MacroPackagePreservation
                 int descriptorLength = (entry.Cd.Flags & 8) != 0
                     ? await OfficePackageValidation.ValidateDataDescriptorAsync(Stream, payloadEnd, entry.NextBoundary, entry.Cd, ct)
                     : 0;
-                entry.LocalRecordLength = checked((int)(entry.LocalHeaderLength + entry.Cd.CompressedSize + descriptorLength));
+                entry.LocalRecordLength = checked(entry.LocalHeaderLength + entry.Cd.CompressedSize + descriptorLength);
             }
         }
 
         internal async ValueTask<byte[]> ReadRawLocalRecordAsync(RawZipEntry entry, CancellationToken ct)
         {
             await EnsureLocalRecordLengthsAsync([entry], ct);
-            var bytes = new byte[entry.LocalRecordLength];
+            if (entry.LocalRecordLength > Array.MaxLength) throw new InvalidDataException(Error);
+            var bytes = new byte[(int)entry.LocalRecordLength];
             await ReadExactAtAsync(Stream, entry.Cd.LocalHeaderOffset, bytes, ct);
             return bytes;
         }

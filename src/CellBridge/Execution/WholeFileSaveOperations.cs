@@ -39,13 +39,20 @@ public sealed partial class CellBridgeDocumentService
             (expectedLifecycleGeneration, expectedRevision), null, cancellationToken, restore: new(digest, openSource));
     }
 
+    internal static long WholeFileLimit(string path, StorageLimits limits) =>
+        OfficeDocumentFormat.ForPath(path) is not null
+            ? limits.MaxDocumentBytes : Math.Min(limits.MaxDocumentBytes, Array.MaxLength);
+
+    private sealed record VerifiedUpload(FileStream Content, string Sha256);
+
     private sealed record NoteRestore(string Digest, Func<CancellationToken, ValueTask<Stream>> OpenSource);
 
     private async ValueTask<WholeFileSaveResult> SaveWholeFileCoreAsync(Guid resourceId, Stream? content,
         string operationKey, CellBridgeActor actor, (long Lifecycle, ulong Revision)? expected, string? hostLockToken,
-        CancellationToken cancellationToken, OneNoteWrite? online = null, NoteRestore? restore = null)
+        CancellationToken cancellationToken, OneNoteWrite? online = null, NoteRestore? restore = null,
+        VerifiedUpload? verified = null, ResumableFileTransfer? transfer = null)
     {
-        if (restore is null && online is null) ArgumentNullException.ThrowIfNull(content);
+        if (restore is null && online is null && transfer is null) ArgumentNullException.ThrowIfNull(content);
         ArgumentNullException.ThrowIfNull(actor);
         ArgumentException.ThrowIfNullOrWhiteSpace(operationKey);
         if (operationKey.Length > 256) throw new ArgumentException("The save key exceeds 256 characters.", nameof(operationKey));
@@ -78,6 +85,8 @@ public sealed partial class CellBridgeDocumentService
             }
         }
         await using var restoreContent = source;
+        var limit = WholeFileLimit(before.Head.Path, provider.Limits);
+        var rooms = actor.CollaborationScope is null ? provider.Documents as ICollaborationRepository : null;
         if (prior.Receipt is null)
         {
             RequireExpected(before.Head);
@@ -85,9 +94,36 @@ public sealed partial class CellBridgeDocumentService
             if (DocumentControlReducer.ValidateWholeFile(before, Admission(actor, before.Head), hostLockToken,
                 expected?.Revision) is { } lockError)
                 throw new DocumentOperationLockException(lockError);
+            // Ordinary saves compare the staged bytes first. An unchanged save can
+            // record a receipt without replacing the pending room's base package.
+            if (transfer is not null && verified is null && online is null && restore is null)
+                await IndexedPartitionSavePreparer.CheckPendingAsync(rooms, resourceId, cancellationToken);
         }
 
-        await using var staged = online is null ? OpenSaveStagingStream() : null;
+        if (transfer is not null)
+        {
+            // An accepted retry needs no transport. On a fresh upload, check the lock,
+            // actor and selected version again after the potentially long transfer.
+            var version = expected!.Value;
+            var checkpoint = transfer.Bind(limit,
+                ["save", actor.Identity.Subject, operationKey, resourceId.ToString("N"),
+                    FormattableString.Invariant($"{version.Lifecycle}/{version.Revision}")], logger);
+            if (prior.Receipt is not null)
+            {
+                digest = SaveDigest(transfer.Length, checkpoint.Sha256);
+                if (await ReplayAsync(cancellationToken, prior) is { } accepted)
+                {
+                    checkpoint.TryCleanup();
+                    return accepted;
+                }
+            }
+            return await checkpoint.ReceiveAsync(
+                (file, hash) => SaveWholeFileCoreAsync(resourceId, file, operationKey, actor,
+                    expected, hostLockToken, cancellationToken, verified: new(file, hash)), cancellationToken);
+        }
+
+        await using var owned = online is null && verified is null ? OpenSaveStagingStream() : null;
+        var staged = verified?.Content ?? owned;
         long length;
         string? sha256;
         if (online is not null)
@@ -98,19 +134,18 @@ public sealed partial class CellBridgeDocumentService
         }
         else
         {
-            (length, sha256) = await DocumentStagingContent.CopyAndHashAsync(restoreContent ?? content!, staged!,
-                "document bytes", Math.Min(provider.Limits.MaxDocumentBytes, Array.MaxLength), cancellationToken);
+            if (verified is not null)
+            {
+                length = verified.Content.Length;
+                StorageLimits.Check("document bytes", length, limit);
+                sha256 = verified.Sha256;
+            }
+            else (length, sha256) = await DocumentStagingContent.CopyAndHashAsync(restoreContent ?? content!, staged!,
+                "document bytes", limit, cancellationToken);
         }
         // A native upload has client-chosen identities. Its generated merged
         // index and server serials may differ across concurrent retries.
-        if (digest is null)
-        {
-            var lockDigest = hostLockToken is null ? "none" : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(hostLockToken)));
-            var digestInput = expected is { } version
-                ? string.Create(CultureInfo.InvariantCulture, $"conditional:{version.Lifecycle}:{version.Revision}:{length}:{sha256}:{lockDigest}")
-                : string.Create(CultureInfo.InvariantCulture, $"{length}:{sha256}:{lockDigest}");
-            digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(digestInput)));
-        }
+        digest ??= SaveDigest(length, sha256);
         if (await ReplayAsync(cancellationToken) is { } replay) return replay;
 
         StorageLimits.Check("whole-file save receipts", before.Head.Counters.WholeFileSaveReceipts + 1L, provider.Limits.MaxWholeFileSaveReceipts);
@@ -180,30 +215,39 @@ public sealed partial class CellBridgeDocumentService
                     true, provider.Documents, stagingContent, provider.Limits, cancellationToken, wholeCandidate: validatedDoc)
                 : null;
             IndexedPartitionSavePreparer.ValidatedWholeFile selectedFile;
-            FsshttpbCellSubRequest operation;
-            DataElementPackage package;
-            if (online is { PreviousChunks: { } prevChunks, Plan: { } deltaPlan })
-            {
-                (operation, package, var packageDigest) = await graph.BuildFromOneNoteDeltaAsync(
-                    1, prevChunks, deltaPlan, cancellationToken);
-                selectedFile = new(before.Head.Path, deltaPlan.TotalLength, Sha256: null, ValidatedZip: null, PackageDigest: packageDigest);
-            }
-            else
-            {
-                selectedFile = preserved?.File ?? new IndexedPartitionSavePreparer.ValidatedWholeFile(
-                    before.Head.Path, length, sha256, validatedDoc);
-                (operation, package) = await graph.BuildAsync(1, preserved?.Content ?? staged!, file.Knowledge,
-                    selectedFile, cancellationToken);
-            }
             var admission = Admission(actor, before.Head);
             IndexedPreparedSave prepared;
             try
             {
+                FsshttpbCellSubRequest operation;
+                DataElementPackage package;
+                if (online is { PreviousChunks: { } prevChunks, Plan: { } deltaPlan })
+                {
+                    (operation, package, var packageDigest) = await graph.BuildFromOneNoteDeltaAsync(
+                        1, prevChunks, deltaPlan, cancellationToken);
+                    selectedFile = new(before.Head.Path, deltaPlan.TotalLength, Sha256: null, ValidatedZip: null, PackageDigest: packageDigest);
+                }
+                else
+                {
+                    selectedFile = preserved?.File ?? new IndexedPartitionSavePreparer.ValidatedWholeFile(
+                        before.Head.Path, length, sha256, validatedDoc);
+                    var stream = preserved?.Content ?? staged!;
+                    if (selectedFile.Length > PendingSaveContent.MaxBytes && selectedFile.ValidatedZip is not null)
+                    {
+                        var scope = new IndexedGraphScope(resourceId, before.Head.LifecycleGeneration, 0);
+                        selectedFile = selectedFile with
+                        {
+                            Streamed = new(scope, stagingContent, provider.Limits, stream, creating: false),
+                        };
+                    }
+                    (operation, package) = await graph.BuildAsync(1, stream, file.Knowledge,
+                        selectedFile, cancellationToken);
+                }
                 prepared = await IndexedPartitionSavePreparer.PrepareWholeFileAsync(preparation, operation, package,
                     admission, provider.Documents,
                     stagingContent, provider.Limits,
                     cancellationToken, new DocumentWriteContext(identity, digest, hostLockToken) { ExpectedRevisionNumber = expected?.Revision },
-                    selectedFile);
+                    selectedFile with { CheckPendingRoom = rooms is not null });
             }
             catch (StagingAdmissionChangedException)
             {
@@ -249,6 +293,15 @@ public sealed partial class CellBridgeDocumentService
         actor = await AuthorizeActorAsync(actor, selected.Current, DocumentAccess.Write, cancellationToken);
         Demand(actor, selected.Current, DocumentAccess.Write);
         return new(revision, false);
+
+        string SaveDigest(long length, string? sha256)
+        {
+            var lockDigest = hostLockToken is null ? "none" : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(hostLockToken)));
+            var digestInput = expected is { } version
+                ? string.Create(CultureInfo.InvariantCulture, $"conditional:{version.Lifecycle}:{version.Revision}:{length}:{sha256}:{lockDigest}")
+                : string.Create(CultureInfo.InvariantCulture, $"{length}:{sha256}:{lockDigest}");
+            return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(digestInput)));
+        }
 
         void RequireExpected(DocumentHead current)
         {

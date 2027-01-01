@@ -116,7 +116,17 @@ public static class IndexedPartitionSavePreparer
     // graph it creates from that input. Never trust a public write context as proof.
     internal readonly record struct ValidatedWholeFile(string Path, long Length, string? Sha256,
         OfficePackageValidation.ValidatedDocumentResult? ValidatedZip,
-        string? PackageDigest = null, ValidatedZipIndex? ReuseIndex = null);
+        string? PackageDigest = null, ValidatedZipIndex? ReuseIndex = null)
+    {
+        internal StreamedFileGroups? Streamed { get; init; }
+        internal bool CheckPendingRoom { get; init; }
+    }
+
+    internal static async ValueTask CheckPendingAsync(ICollaborationRepository? rooms, Guid resourceId, CancellationToken ct)
+    {
+        if (rooms is not null && await rooms.ReadPendingCollaborationAsync(resourceId, ct) is { State.Pending: true })
+            throw new WholeFileSaveConflictException("The document has pending collaboration edits.");
+    }
 
     internal static ValueTask<IndexedPreparedSave> PrepareWholeFileAsync(SavePreparationRead preparation,
         FsshttpbCellSubRequest operation, DataElementPackage package, DocumentActorAdmission admission,
@@ -181,9 +191,16 @@ public static class IndexedPartitionSavePreparer
             var currentGroupIds = preparation.Partition.Bindings.Select(binding => binding.GroupElement);
             var currentSource = new PreparedGraphSource(scope, before.StorageIndex, preparation.Partition.Mappings,
                 source, graphRead, currentGroupIds, preparation.PreparedMappingKeys);
+            var streamed = validatedFile?.Streamed;
             var descriptors = graphRead?.SubmittedElements ??
                 await source.ReadElementsAsync(scope, incoming.Keys.ToArray(), cancellationToken);
             var existing = descriptors.ToDictionary(element => element.Id);
+            if (streamed is not null)
+            {
+                var ids = streamed.Elements.Select(group => group.Id).ToArray();
+                foreach (var old in await source.ReadElementsAsync(scope, ids, cancellationToken))
+                    existing.Add(old.Id, old);
+            }
             var knownDescriptors = MergeKnownElements(descriptors, graphRead?.CurrentElements ?? []);
             if (!incoming.TryGetValue(IndexedDocumentGraph.Capture(put.StorageIndex), out var proposed))
                 return Reject(operation.RequestId, CellErrorCode.ReferencedDataElementNotFound, "Missing uploaded storage index.");
@@ -216,8 +233,10 @@ public static class IndexedPartitionSavePreparer
                 return Reject(operation.RequestId, CellErrorCode.CoherencyFailure, "An affected storage-index mapping is no longer coherent.");
             var addedIds = incoming.Where(pair => pair.Value.DataElementType != DataElementType.StorageIndexDataElementData &&
                 !existing.ContainsKey(pair.Key)).Select(pair => pair.Key).ToArray();
-            StorageLimits.Check("graph elements", head.Counters.GraphElements + (long)addedIds.Length, limits.MaxGraphElements);
-            StorageLimits.Check("graph bytes", head.Counters.GraphBytes + addedIds.Sum(id => incoming[id].Data!.LongLength), limits.MaxGraphBytes);
+            var newChunks = streamed?.Elements.Where(element => !existing.ContainsKey(element.Id)).ToArray() ?? [];
+            StorageLimits.Check("graph elements", checked(head.Counters.GraphElements + (long)addedIds.Length + newChunks.Length), limits.MaxGraphElements);
+            StorageLimits.Check("graph bytes", checked(head.Counters.GraphBytes + addedIds.Sum(id => incoming[id].Data!.LongLength)
+                + newChunks.Sum(element => element.Payload.Length)), limits.MaxGraphBytes);
             // MS-FSSHTTPB 2.2.2.1.4 applies only the selected index. Expected mappings
             // constrain target coherency; they do not create stored serial claims.
             // Validate submitted serial claims even when an echo reuses a persisted mapping.
@@ -280,6 +299,26 @@ public static class IndexedPartitionSavePreparer
                 .Select(element => element.DataElementType == DataElementType.StorageIndexDataElementData
                     ? new IndexedElementMetadata { Mappings = updates.Select(mapping => Capture(scope, proposedId, mapping)).ToImmutableArray() }
                     : IndexedDocumentGraph.ReadMetadata(scope, element, parsed)).ToArray();
+            // Chunk payloads already have immutable handles. Resolve them through the same
+            // metadata overlay, retaining the original server serial for reused groups.
+            var streamedById = new Dictionary<ExtendedId, GraphElementState>();
+            if (streamed is not null)
+            {
+                records = [.. records, .. streamed.Records];
+                foreach (var group in streamed.Elements)
+                {
+                    if (incoming.ContainsKey(group.Id))
+                        throw new InvalidDataException("A streamed group conflicts with a manifest element.");
+                    if (existing.TryGetValue(group.Id, out var old))
+                    {
+                        if (group.Type != old.Type || group.Payload.Length != old.Payload.Length ||
+                            group.Payload.Sha256 != old.Payload.Sha256)
+                            throw new StorageCorruptionException("A stored file chunk has a conflicting immutable identity.");
+                        streamedById.Add(group.Id, old);
+                    }
+                    else streamedById.Add(group.Id, group with { Serial = new(before.Identity.SerialGuid, checked(++knowledge)) });
+                }
+            }
             var overlay = new CandidateSource(scope, index, before.StorageIndex, updates,
                 new IndexedGraphOverlaySource(scope, records, currentSource), currentSource, loader);
             var manifestMapping = await overlay.FindMappingAsync(scope, index, new(IndexedMappingKind.Manifest), cancellationToken);
@@ -407,7 +446,9 @@ public static class IndexedPartitionSavePreparer
                 var storedIdsNeeded = new List<ExtendedId>();
                 foreach (var elementId in fileGroupIds.Concat(fileBlobIds))
                 {
-                    if (prepared.TryGetValue(elementId, out var payload))
+                    if (streamedById.TryGetValue(elementId, out var group))
+                        elementHandles[elementId] = group.Payload;
+                    else if (prepared.TryGetValue(elementId, out var payload))
                     {
                         elementHandles[elementId] = payload.Handle;
                         inMemoryElements[payload.Handle.Key] = payload;
@@ -500,17 +541,21 @@ public static class IndexedPartitionSavePreparer
                         throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
                     if (validatedFile.Value.Sha256 is { } expectedFlatSha256)
                     {
-                        // Whole-file upload chunks are already in memory; verify flat SHA-256 directly over slices.
-                        using var flatHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                        foreach (var slice in chunkMap.Slices)
+                        if (streamed is not null)
+                            await streamed.VerifyAsync(chunkMap, expectedFlatSha256, cancellationToken);
+                        else
                         {
-                            var bytes = inMemoryElements.TryGetValue(slice.ElementHandle.Key, out var payload)
-                                ? payload.Bytes
-                                : await content.ReadVerifiedAsync(slice.ElementHandle, limits.MaxObjectBytes, cancellationToken);
-                            flatHash.AppendData(bytes, slice.OffsetInElement, slice.Length);
+                            using var flatHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                            foreach (var slice in chunkMap.Slices)
+                            {
+                                var bytes = inMemoryElements.TryGetValue(slice.ElementHandle.Key, out var payload)
+                                    ? payload.Bytes
+                                    : await content.ReadVerifiedAsync(slice.ElementHandle, limits.MaxObjectBytes, cancellationToken);
+                                flatHash.AppendData(bytes, slice.OffsetInElement, slice.Length);
+                            }
+                            if (Convert.ToHexStringLower(flatHash.GetHashAndReset()) != expectedFlatSha256)
+                                throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
                         }
-                        if (Convert.ToHexStringLower(flatHash.GetHashAndReset()) != expectedFlatSha256)
-                            throw new StorageCorruptionException("The resolved graph disagrees with the validated whole-file upload.");
                         zipIndex = validatedFile.Value.ValidatedZip?.ToIndex(chunkMap);
                         if ((zipIndex is null) != (hostExtension is not null))
                             throw new StorageCorruptionException("The whole-file validation does not match the document format.");
@@ -581,7 +626,7 @@ public static class IndexedPartitionSavePreparer
             required.UnionWith(incoming.Where(pair => pair.Value.DataElementType != DataElementType.StorageIndexDataElementData).Select(pair => pair.Key));
             required.Remove(index);
             var visibleIds = (await source.ReadVisibleElementIdsAsync(scope,before.PublicationSequence,required.ToArray(),cancellationToken)).ToHashSet();
-            var activationIds = required.Where(id => !visibleIds.Contains(id) && !incoming.ContainsKey(id)).ToArray();
+            var activationIds = required.Where(id => !visibleIds.Contains(id) && !incoming.ContainsKey(id) && !streamedById.ContainsKey(id)).ToArray();
             var reactivated = await source.ReadElementsAsync(scope,activationIds,cancellationToken);
             if (reactivated.Length != activationIds.Length) throw new InvalidDataException("Missing retained candidate closure.");
             var retainedRecords = new List<IndexedElementMetadata>();
@@ -594,6 +639,7 @@ public static class IndexedPartitionSavePreparer
             // Non-coalescing PutChanges returns conservative knowledge of accepted records only.
             // The protocol prohibits complete knowledge here; whole QueryChanges builds its own current knowledge.
             var ranges = IndexedDocumentGraph.NormalizeRanges(reactivated.Select(element => element.Serial)
+                .Concat(streamedById.Values.Select(group => group.Serial))
                 .Concat(incoming.Values.Where(element => element.DataElementType != DataElementType.StorageIndexDataElementData)
                     .Select(element => new SerialId(element.SerialNumber.Guid, element.SerialNumber.Value)))
                 .Select(serial => new GraphSerialRange(serial.Guid, serial.Value, serial.Value))
@@ -638,12 +684,20 @@ public static class IndexedPartitionSavePreparer
             for (int i = 0; i < addedIds.Length; i++) payloads[i] = prepared[addedIds[i]];
             if (storesResponse) payloads[^1] = new(responseBytes);
             using (CellBridgeMetrics.Measure(CellBridgePhase.ContentStaging))
+            {
+                // Avoid charging a known conflict. Publication still fences room changes under the document guard.
+                if (validatedFile is { CheckPendingRoom: true } && source is ICollaborationRepository rooms)
+                    await CheckPendingAsync(rooms, head.ResourceId, cancellationToken);
+                if (streamed is not null)
+                    await streamed.StageChangesAsync(newChunks, cancellationToken);
                 await content.WritePreparedAsync(payloads, cancellationToken);
+            }
             // Protocol acknowledgements share staging with canonical elements. Trusted whole-file
             // and restore operations retain their typed receipt without a binary response object.
             ContentHandle? responseHandle = storesResponse ? payloads[^1].Handle : null;
             var staged = ImmutableArray.CreateBuilder<GraphElementState>();
             staged.AddRange(reactivated);
+            staged.AddRange(streamedById.Values);
             foreach (var (id, element) in incoming.Where(pair => pair.Value.DataElementType != DataElementType.StorageIndexDataElementData))
             {
                 var handle = existing.TryGetValue(id, out var old) ? old.Payload : prepared[id].Handle;

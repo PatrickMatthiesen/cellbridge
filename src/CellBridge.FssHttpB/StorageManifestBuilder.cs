@@ -513,7 +513,8 @@ public static class StorageManifestBuilder
 
     // File nodes and opaque objects share the same manifest and index. Build only the selected group.
     internal static FsshttpbResponse BuildResponse(ulong requestId, StableIdentity identity,
-        ulong knowledgeSequence, byte[] objectGroupData, IReadOnlyList<DataElement>? additionalGroups = null)
+        ulong knowledgeSequence, byte[] objectGroupData, IReadOnlyList<ExGuid>? additionalGroupIds = null,
+        IReadOnlyList<DataElement>? additionalGroups = null)
     {
         var (storageManifest, cellManifest, revisionManifest, objectGroup, objectDataBlob, objectIdentifier,
             revision, cell, serial) = identity;
@@ -529,7 +530,7 @@ public static class StorageManifestBuilder
         var cellManifestSerial = new SerialNumber(serial, 2);
         var revisionManifestSerial = new SerialNumber(serial, 3);
         var objectGroupSerial = new SerialNumber(serial, 4);
-        var objectDataBlobSerial = new SerialNumber(serial, 5UL + (ulong)(additionalGroups?.Count ?? 0));
+        var objectDataBlobSerial = new SerialNumber(serial, 5UL + (ulong)(additionalGroupIds?.Count ?? 0));
 
         var storageManifestElement = BuildStorageManifestDataElement(
             storageManifest, storageManifestSerial, manifestRoot, cell);
@@ -540,8 +541,7 @@ public static class StorageManifestBuilder
         var revisionManifestElement = BuildRevisionManifestDataElement(
             revisionManifest, revisionManifestSerial,
             revision, ExGuid.Null,
-            manifestRoot, objectIdentifier, additionalGroups is null ? [objectGroup]
-                : additionalGroups.Select(g => g.DataElementExtendedGuid).Prepend(objectGroup));
+            manifestRoot, objectIdentifier, additionalGroupIds is null ? [objectGroup] : additionalGroupIds.Prepend(objectGroup));
 
         var objectGroupElement = new DataElement(DataElementType.ObjectGroupDataElementData, objectGroup, objectGroupSerial)
         {

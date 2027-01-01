@@ -13,8 +13,9 @@ internal static class AdminArguments
           set-user --subject local:ID [--enabled true|false] [--can-create true|false] [--display-name NAME]
           grant --subject local:ID --resource-id GUID --access none|read|write
           set-owner --subject local:ID --resource-id GUID
-          import-directory --directory PATH --owner local:ID
+          import-directory --directory PATH --owner local:ID [--resume-directory PATH]
           seed-test-user (Testing environment only)
+        Use a separate private --resume-directory to retry interrupted imports.
         Set ConnectionStrings__cellbridge with operator credentials.
         create-user reads a password line from stdin. set-user requires at least one change.
         """;
@@ -29,7 +30,7 @@ internal static class AdminArguments
             "set-user" => OperatorCommand.Parse(args, ["subject"], "enabled", "can-create", "display-name"),
             "grant" => OperatorCommand.Parse(args, ["subject", "resource-id", "access"]),
             "set-owner" => OperatorCommand.Parse(args, ["subject", "resource-id"]),
-            "import-directory" => OperatorCommand.Parse(args, ["directory", "owner"]),
+            "import-directory" => OperatorCommand.Parse(args, ["directory", "owner"], "resume-directory"),
             "seed-test-user" => OperatorCommand.Parse(args, []),
             _ => throw new UsageException("Unknown Admin command."),
         };
