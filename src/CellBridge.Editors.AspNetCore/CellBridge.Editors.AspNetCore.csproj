@@ -9,6 +9,7 @@
     <_EditorNpmFingerprint>$(_EditorAssetTools)/node_modules/.cellbridge-inputs</_EditorNpmFingerprint>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="StackExchange.Redis" Version="3.6.0" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../CellBridge.AspNetCore/CellBridge.AspNetCore.csproj" />
     <ProjectReference Include="../CellBridge.Client/CellBridge.Client.csproj" />
