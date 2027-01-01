@@ -25,6 +25,7 @@
 
   <ItemGroup><ProjectReference Include="../CellBridge.Authentication/CellBridge.Authentication.csproj" /></ItemGroup>
   <ItemGroup>
+    <PackageReference Include="StackExchange.Redis" Version="3.6.0" />
     <InternalsVisibleTo Include="CellBridge.WebDemo.Tests" />
     <InternalsVisibleTo Include="CellBridge.Benchmarks" />
   </ItemGroup>

@@ -6,6 +6,7 @@
     <PackageDescription>Stateful MCP tools for CellBridge Word, Excel and PowerPoint documents.</PackageDescription>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="StackExchange.Redis" Version="3.6.0" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../CellBridge.AspNetCore/CellBridge.AspNetCore.csproj" />
     <ProjectReference Include="../CellBridge.Client/CellBridge.Client.csproj" />
