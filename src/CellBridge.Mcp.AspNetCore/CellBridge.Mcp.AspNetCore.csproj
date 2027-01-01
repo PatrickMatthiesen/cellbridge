@@ -6,6 +6,7 @@
     <PackageDescription>Stateful MCP tools for CellBridge Word, Excel and PowerPoint documents.</PackageDescription>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../CellBridge.AspNetCore/CellBridge.AspNetCore.csproj" />
     <ProjectReference Include="../CellBridge.Client/CellBridge.Client.csproj" />

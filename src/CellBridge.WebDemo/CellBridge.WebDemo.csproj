@@ -25,6 +25,7 @@
 
   <ItemGroup><ProjectReference Include="../CellBridge.Authentication/CellBridge.Authentication.csproj" /></ItemGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
     <InternalsVisibleTo Include="CellBridge.WebDemo.Tests" />
     <InternalsVisibleTo Include="CellBridge.Benchmarks" />
   </ItemGroup>
