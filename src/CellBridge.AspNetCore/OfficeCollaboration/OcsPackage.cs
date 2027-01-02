@@ -13,7 +13,10 @@ internal sealed record OcsValue(string BlobReference, long BlobSize,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Attributes);
 internal sealed record OcsStoredPart(OcsValue Value, OcsBlob Blob, uint ExpandedBytes);
 internal sealed record OcsPackageIndex(DocumentPackage Package, FileChunkMap Map,
-    Dictionary<string, (long Offset, long Length)> Ranges);
+    Dictionary<string, (long Offset, long Length)> Ranges)
+{
+    internal int Weight => checked(1 + Map.Slices.Length + Ranges.Count);
+}
 
 internal sealed record OcsManifest(Dictionary<string, OcsValue> Entries, OcsPresentation? Presentation,
     OcsWord? Word = null, OcsPackageIndex? PackageIndex = null) : IDisposable

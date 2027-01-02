@@ -7,32 +7,141 @@ namespace CellBridge.AspNetCore;
 // A writer can prepare an edit or publish a package for a long time.
 // Readers pin the same slot but only consult its committed view. The
 // registry lock protects slot lifetime and never waits on the slot locks.
-internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomRegistry.MaxRooms) : IDisposable
+internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomRegistry.MaxRooms,
+    int maxRetainedPackageIndexWeight = OcsRoomRegistry.MaxRetainedPackageIndexWeight) : IDisposable
 {
     internal const int MaxRooms = 128;
+    internal const int MaxRetainedPackageIndexWeight = 16 * 1024;
     private readonly object sync = new();
     private readonly Dictionary<Guid, Slot> rooms = [];
     private readonly LinkedList<Slot> idle = [];
+    private readonly PackageIndexBudget packageIndexes = new(maxRetainedPackageIndexWeight);
     private bool disposed;
+
+    internal long RetainedPackageIndexWeight => packageIndexes.RetainedWeight;
+
+    // This leaf lock can be taken from either the registry or a slot. Index
+    // references are updated inside it without waiting for any slot locks.
+    internal sealed class PackageIndexBudget(int maxWeight)
+    {
+        private readonly object budgetSync = new();
+        private readonly LinkedList<Slot> indexed = [];
+        private long retainedWeight;
+
+        internal long RetainedWeight
+        {
+            get { lock (budgetSync) return retainedWeight; }
+        }
+
+        internal bool TryRetainPackageIndex(Slot slot, OcsRoom room, OcsPackageIndex? index)
+        {
+            if (index is null)
+            {
+                ReleasePackageIndex(slot);
+                return false;
+            }
+
+            int weight = index.Weight;
+            lock (budgetSync)
+            {
+                Remove(slot);
+                if (weight > maxWeight)
+                {
+                    slot.ClearRetainedPackageIndex();
+                    return false;
+                }
+
+                while (retainedWeight + weight > maxWeight && indexed.First is { } oldest)
+                {
+                    Remove(oldest.Value);
+                    oldest.Value.ClearRetainedPackageIndex();
+                }
+
+                indexed.AddLast(slot.IndexedNode);
+                slot.RetainedIndexWeight = weight;
+                retainedWeight += weight;
+                slot.SetRetainedPackageIndex(room, index);
+                return true;
+            }
+        }
+
+        internal void ReleasePackageIndex(Slot slot)
+        {
+            lock (budgetSync)
+            {
+                Remove(slot);
+                slot.ClearRetainedPackageIndex();
+            }
+        }
+
+        internal void TouchPackageIndex(Slot slot)
+        {
+            lock (budgetSync)
+            {
+                if (slot.IndexedNode.List is null || slot.IndexedNode == indexed.Last) return;
+                indexed.Remove(slot.IndexedNode);
+                indexed.AddLast(slot.IndexedNode);
+            }
+        }
+
+        private void Remove(Slot slot)
+        {
+            if (slot.IndexedNode.List is null) return;
+            indexed.Remove(slot.IndexedNode);
+            retainedWeight -= slot.RetainedIndexWeight;
+            slot.RetainedIndexWeight = 0;
+        }
+    }
 
     internal sealed class Slot
     {
-        internal Slot(Guid id)
+        private readonly PackageIndexBudget packageIndexes;
+
+        internal Slot(Guid id, PackageIndexBudget packageIndexes)
         {
+            this.packageIndexes = packageIndexes;
             Id = id;
             Idle = new(this);
-            Mutable = new(Publish);
+            IndexedNode = new(this);
+            Mutable = new(Publish, ChangePackageIndex);
         }
 
         internal readonly Guid Id;
         internal readonly SemaphoreSlim Writer = new(1, 1);
         internal readonly OcsRoom Mutable;
         internal readonly ReaderWriterLockSlim Cache = new();
-        internal OcsRoom? Published;
+        internal volatile OcsRoom? Published;
         internal OcsStoredPart? WordDownloadPart;
         internal readonly LinkedListNode<Slot> Idle;
+        internal readonly LinkedListNode<Slot> IndexedNode;
+        internal int RetainedIndexWeight;
         internal int Users;
         internal DateTimeOffset LastUse;
+
+        internal OcsRoom GetOrCreatePublished() => Published ??= new(onPackageIndexChanged: ChangePackageIndex);
+
+        internal void TouchPackageIndex(OcsRoom room)
+        {
+            if (room.PackageIndex is not null) packageIndexes.TouchPackageIndex(this);
+        }
+
+        private void ChangePackageIndex(OcsRoom room, OcsPackageIndex? index) =>
+            packageIndexes.TryRetainPackageIndex(this, room, index);
+
+        internal void SetRetainedPackageIndex(OcsRoom room, OcsPackageIndex index)
+        {
+            // The writer and reader can see different package versions. The
+            // slot retains at most one index, even when both views share it.
+            var other = room == Mutable ? Published : Mutable;
+            if (other is not null && !ReferenceEquals(other.PackageIndex, index)) other.WritePackageIndex(null);
+            room.WritePackageIndex(index);
+        }
+
+        internal void ClearRetainedPackageIndex()
+        {
+            Mutable.WritePackageIndex(null);
+            Published?.WritePackageIndex(null);
+        }
 
         private void Publish(CollaborationChange change) =>
             Publish(change.Expected, new(change.Next, false, change.Records, change.Removed), localCommit: true);
@@ -51,23 +160,29 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
                 SetWordDownloadPart(null);
                 if (read.State is null)
                 {
-                    Published?.Clear();
-                    Published = null;
+                    DiscardPublished();
                     return;
                 }
-                (Published ??= new()).ApplyCommitted(read, Mutable);
+                var room = GetOrCreatePublished();
+                room.ApplyCommitted(read, Mutable);
                 // Only a successful local commit proves its prepared candidate was accepted.
-                if (localCommit && Published.Pending)
-                    SetWordDownloadPart(Mutable.Word?.ProjectionAt(Published.Sequence));
+                if (localCommit && room.Pending)
+                    SetWordDownloadPart(Mutable.Word?.ProjectionAt(room.Sequence));
             }
             catch (Exception error) when (error is StorageCorruptionException or OcsCapacityException)
             {
                 // Storage already committed. Discard a view that cannot be
                 // advanced and let the next poll fetch the authoritative pages.
-                Published?.Clear();
-                Published = null;
+                DiscardPublished();
             }
             finally { Cache.ExitWriteLock(); }
+        }
+
+        private void DiscardPublished()
+        {
+            if (Published is { } room) room.Clear();
+            else packageIndexes.ReleasePackageIndex(this);
+            Published = null;
         }
 
         internal void SetWordDownloadPart(OcsStoredPart? part)
@@ -174,6 +289,7 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             slot.Cache.EnterReadLock();
             if (slot.Published is { } cached && cached.Cursor == cursor && (cached.HasManifest || loaded is null))
             {
+                slot.TouchPackageIndex(cached);
                 lease = new(slot, cached);
                 return true;
             }
@@ -182,7 +298,7 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             slot.Cache.EnterWriteLock();
             try
             {
-                var room = slot.Published ??= new();
+                var room = slot.GetOrCreatePublished();
                 // Never apply a delta to another base, or answer for a newer
                 // cursor using the grant selected for this one.
                 if (room.Cursor != cursor)
@@ -206,6 +322,7 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             slot.Cache.EnterReadLock();
             if (slot.Published is { } current && current.Cursor == cursor)
             {
+                slot.TouchPackageIndex(current);
                 lease = new(slot, current);
                 return true;
             }
@@ -230,7 +347,7 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
                     if (idle.First is not { } oldest) throw new OfficeRealTimeAdmissionBusyException();
                     Evict(oldest.Value);
                 }
-                rooms.Add(id, slot = new(id));
+                rooms.Add(id, slot = new(id, packageIndexes));
             }
             RemoveIdle(slot);
             // Pin readers and queued writers too. Only an unpinned slot can be evicted.
@@ -251,6 +368,7 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             Release(slot, entered: false);
             throw;
         }
+        slot.TouchPackageIndex(slot.Mutable);
         return new(this, slot);
     }
 
@@ -388,7 +506,7 @@ internal sealed partial class OcsRoom
         private set
         {
             // Checkpoints can patch the wire dictionary without reloading the ZIP ranges.
-            if (contentVersion != value) PackageIndex = null;
+            if (contentVersion != value) ClearPackageIndex();
             contentVersion = value;
         }
     }
@@ -455,7 +573,11 @@ internal sealed partial class OcsRoom
         blob.Dispose();
     }
 
-    internal void Clear() => Reset(keepManifest: false);
+    internal void Clear()
+    {
+        PackageIndex = null;
+        Reset(keepManifest: false);
+    }
 
     private void Reset(bool keepManifest)
     {
@@ -470,7 +592,7 @@ internal sealed partial class OcsRoom
         if (!keepManifest)
         {
             ReleaseManifest();
-            PackageIndex = null;
+            ClearPackageIndex();
             ContentVersion = 0;
         }
         pendingSince = lastWordEdit = null;

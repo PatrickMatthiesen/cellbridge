@@ -445,11 +445,11 @@ public static class IndexedPartitionSavePreparer
                     await using var chunkStream = new ChunkMapStream(chunkMap, content, limits.MaxObjectBytes, inMemoryElements);
                     if (hostExtension is null)
                     {
-                        zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
+                        var validation = await OfficePackageValidation.InspectChunkedDocumentAsync(
                             chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex,
                             cancellationToken, collectCollaborationIds, head.Package);
-                        if (collectCollaborationIds && head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase))
-                            ocsPresentationSupported = zipIndex.PresentationAliases.HasValue;
+                        zipIndex = validation.ToIndex(chunkMap);
+                        ocsPresentationSupported = validation.OcsPresentationSupported;
                         if (collectCollaborationIds && preparation.CurrentZipIndex is not null &&
                             head.Path.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase))
                             openWorkbook = () => new ChunkMapStream(chunkMap, content, limits.MaxObjectBytes, inMemoryElements);

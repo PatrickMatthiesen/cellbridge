@@ -281,9 +281,12 @@ public static partial class OneNoteStandaloneWriter
             writer.Write((ulong)file.Content.Length);
             writer.Write(0u);
             writer.Write(0ul);
-            if (file.Content.Length != 0)
-                _payloads.Add(new((long)chunk.Offset + FileDataHeaderSize, file.Content.Length,
-                    file.Content.Memory, file.Content.StreamOffset));
+            var content = file.Content;
+            // An unverified directory offset can make a nonempty attachment appear empty.
+            if (content.Length != 0 || !content.OffsetVerified)
+                _payloads.Add(new((long)chunk.Offset + FileDataHeaderSize, content.Length,
+                    content.Memory, content.StreamOffset, content.Envelope?.PayloadOffset ?? -1,
+                    content.Envelope?.PayloadLength ?? 0, content.OffsetVerified));
             for (int i = 0; i < padding; i++) writer.Write((byte)0);
             WriteGuid(writer, FileDataFooter);
             _fileData.Add(file.Id, (chunk, file.Content));

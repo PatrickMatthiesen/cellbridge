@@ -129,7 +129,7 @@ public static partial class OneNoteStandaloneWriter
                     if (effectiveOffset > info.PayloadLength)
                         throw new InvalidDataException("OneNote BLOB file data offset exceeds the envelope length.");
                     payloads.Add(info.Id, new(default, info.PayloadLength - effectiveOffset,
-                        info.PayloadOffset + effectiveOffset, info));
+                        info.PayloadOffset + effectiveOffset, info, OffsetVerified: false));
                     continue;
                 }
                 if (effectiveOffset == NotFileDataOffset)
@@ -142,18 +142,9 @@ public static partial class OneNoteStandaloneWriter
                 var prefix = buffer.AsMemory(0, Math.Min(DeferredBlobProbeSize, info.PayloadLength));
                 source.Position = info.PayloadOffset;
                 await source.ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false);
-                var reader = new BinaryReaderEx(prefix);
-                var header = StreamObjectHeaderStart.Parse(reader);
-                if (header.Type != StreamObjectTypeHeaderStart.ObjectDataBLOB || header.Compound != 0 ||
-                    reader.Position + (long)header.Length != info.PayloadLength)
-                    throw new InvalidDataException("Invalid OneNote BLOB envelope.");
-
-                // Only rooted file data requires the BLOB body to be a Binary Item.
-                var valid = Compact64bitInt.TryDecode(reader.RemainingSpan, out ulong length, out int compactLength) &&
-                    length == (ulong)(header.Length - compactLength);
-                int resolvedOffset = valid ? checked(reader.Position + compactLength) : NotFileDataOffset;
+                int resolvedOffset = ParseDeferredBlobFileDataOffset(prefix, info.PayloadLength);
                 probedFileDataOffsets?.Add(info.Id, resolvedOffset);
-                payloads.Add(info.Id, valid
+                payloads.Add(info.Id, resolvedOffset != NotFileDataOffset
                     ? new(default, info.PayloadLength - resolvedOffset, info.PayloadOffset + resolvedOffset, info)
                     : null);
             }
@@ -167,6 +158,21 @@ public static partial class OneNoteStandaloneWriter
             if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
         return payloads;
+    }
+
+    internal static int ParseDeferredBlobFileDataOffset(ReadOnlyMemory<byte> prefix, int payloadLength)
+    {
+        var reader = new BinaryReaderEx(prefix);
+        var header = StreamObjectHeaderStart.Read(reader, required: false);
+        if (header is not { Type: StreamObjectTypeHeaderStart.ObjectDataBLOB, Compound: 0 } ||
+            reader.Position + (long)header.Length != payloadLength)
+            throw new InvalidDataException("Invalid OneNote BLOB envelope.");
+
+        // Only rooted file data requires the BLOB body to be a Binary Item.
+        return Compact64bitInt.TryDecode(reader.RemainingSpan, out ulong length, out int compactLength) &&
+            length == (ulong)(header.Length - compactLength)
+            ? checked(reader.Position + compactLength)
+            : NotFileDataOffset;
     }
 
     private static void CheckHeaderProperties(OneNoteOnlineStore store, CellId root)
@@ -299,7 +305,7 @@ public static partial class OneNoteStandaloneWriter
     }
 
     private readonly record struct FileContent(ReadOnlyMemory<byte> Memory, int Length, long StreamOffset = -1,
-        GenericPartitionGraphSnapshot.DeferredBlobInfo? Envelope = null);
+        GenericPartitionGraphSnapshot.DeferredBlobInfo? Envelope = null, bool OffsetVerified = true);
     private sealed record FileData(Guid Id, ReadOnlyMemory<byte> Extension, FileContent Content);
     private sealed record SnapshotObject(uint Jcid, ObjectGroupObject Data, FileData? File);
     private sealed record Revision(ExGuid Id, SortedDictionary<uint, ExGuid> Roots, List<SnapshotObject> Objects,
@@ -311,12 +317,15 @@ public sealed class OneNoteStandaloneDocument
 {
     private readonly Segment[] _segments;
     private readonly Stream? _deferredSource;
+    private readonly bool[]? _verified;
 
     internal OneNoteStandaloneDocument(Segment[] segments, long length, Stream? deferredSource)
     {
         _segments = segments;
         Length = length;
         _deferredSource = deferredSource;
+        if (segments.Any(static segment => !segment.OffsetVerified))
+            _verified = Array.ConvertAll(segments, static segment => segment.OffsetVerified);
     }
 
     /// <summary>Gets the exact length of the standalone revision store in bytes.</summary>
@@ -326,13 +335,15 @@ public sealed class OneNoteStandaloneDocument
     public byte[] ToArray()
     {
         var result = GC.AllocateUninitializedArray<byte>(checked((int)Length));
-        foreach (var segment in _segments)
+        for (int i = 0; i < _segments.Length; i++)
         {
+            var segment = _segments[i];
             var slice = result.AsSpan((int)segment.Offset, (int)segment.Length);
             if (segment.StreamOffset < 0)
                 segment.Memory.Span.CopyTo(slice);
             else
             {
+                VerifySegmentEnvelope(i);
                 _deferredSource!.Position = segment.StreamOffset;
                 _deferredSource.ReadExactly(slice);
             }
@@ -345,26 +356,15 @@ public sealed class OneNoteStandaloneDocument
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(destination);
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(offset, Length);
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(length, Length - offset);
+        ValidateRange(offset, length);
         cancellationToken.ThrowIfCancellationRequested();
         if (length == 0) return;
-
-        int first = 0, last = _segments.Length - 1;
-        while (first < last)
-        {
-            int middle = first + (last - first) / 2;
-            if (_segments[middle].End <= offset) first = middle + 1;
-            else last = middle;
-        }
 
         byte[]? buffer = null;
         try
         {
             long end = offset + length;
-            for (int i = first; offset < end; i++)
+            for (int i = FindFirstSegment(offset); offset < end; i++)
             {
                 var segment = _segments[i];
                 int start = (int)(offset - segment.Offset);
@@ -373,10 +373,11 @@ public sealed class OneNoteStandaloneDocument
                     await destination.WriteAsync(segment.Memory.Slice(start, count), cancellationToken).ConfigureAwait(false);
                 else
                 {
-                    buffer ??= ArrayPool<byte>.Shared.Rent(64 * 1024);
+                    await VerifySegmentEnvelopeAsync(i, cancellationToken).ConfigureAwait(false);
                     _deferredSource!.Position = segment.StreamOffset + start;
                     for (int copied = 0; copied < count;)
                     {
+                        buffer ??= ArrayPool<byte>.Shared.Rent(64 * 1024);
                         var slice = buffer.AsMemory(0, Math.Min(count - copied, 64 * 1024));
                         await _deferredSource.ReadExactlyAsync(slice, cancellationToken).ConfigureAwait(false);
                         await destination.WriteAsync(slice, cancellationToken).ConfigureAwait(false);
@@ -392,7 +393,75 @@ public sealed class OneNoteStandaloneDocument
         }
     }
 
-    internal readonly record struct Segment(long Offset, long Length, ReadOnlyMemory<byte> Memory, long StreamOffset)
+    internal async ValueTask VerifyRangeAsync(long offset, long length, CancellationToken cancellationToken = default)
+    {
+        ValidateRange(offset, length);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_verified is null || length == 0) return;
+
+        long end = offset + length;
+        for (int i = FindFirstSegment(offset); i < _segments.Length && _segments[i].Offset < end; i++)
+            await VerifySegmentEnvelopeAsync(i, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ValidateRange(long offset, long length)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(offset, Length);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(length, Length - offset);
+    }
+
+    private int FindFirstSegment(long offset)
+    {
+        int first = 0, last = _segments.Length - 1;
+        while (first < last)
+        {
+            int middle = first + (last - first) / 2;
+            var segment = _segments[middle];
+            // Include an attachment reported as empty when the range starts at its payload.
+            if (segment.End < offset || (segment.End == offset && segment.Length != 0)) first = middle + 1;
+            else last = middle;
+        }
+        return first;
+    }
+
+    private void VerifySegmentEnvelope(int index)
+    {
+        if (_verified is null || _verified[index]) return;
+
+        var segment = _segments[index];
+        var prefix = new byte[Math.Min(OneNoteStandaloneWriter.DeferredBlobProbeSize, segment.EnvelopeLength)];
+        _deferredSource!.Position = segment.EnvelopeOffset;
+        try { _deferredSource.ReadExactly(prefix); }
+        catch (EndOfStreamException ex) { throw new InvalidDataException("Incomplete OneNote BLOB envelope.", ex); }
+        ValidateSegmentEnvelope(index, prefix);
+    }
+
+    private async ValueTask VerifySegmentEnvelopeAsync(int index, CancellationToken cancellationToken)
+    {
+        if (_verified is null || _verified[index]) return;
+
+        var segment = _segments[index];
+        var prefix = new byte[Math.Min(OneNoteStandaloneWriter.DeferredBlobProbeSize, segment.EnvelopeLength)];
+        _deferredSource!.Position = segment.EnvelopeOffset;
+        try { await _deferredSource.ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false); }
+        catch (EndOfStreamException ex) { throw new InvalidDataException("Incomplete OneNote BLOB envelope.", ex); }
+        ValidateSegmentEnvelope(index, prefix);
+    }
+
+    private void ValidateSegmentEnvelope(int index, ReadOnlyMemory<byte> prefix)
+    {
+        var segment = _segments[index];
+        int resolvedOffset = OneNoteStandaloneWriter.ParseDeferredBlobFileDataOffset(prefix, segment.EnvelopeLength);
+        int expectedOffset = checked((int)(segment.StreamOffset - segment.EnvelopeOffset));
+        if (resolvedOffset != expectedOffset || segment.EnvelopeLength - resolvedOffset != segment.Length)
+            throw new InvalidDataException("OneNote BLOB file data offset disagrees with its directory entry.");
+        _verified![index] = true;
+    }
+
+    internal readonly record struct Segment(long Offset, long Length, ReadOnlyMemory<byte> Memory, long StreamOffset,
+        long EnvelopeOffset = -1, int EnvelopeLength = 0, bool OffsetVerified = true)
     {
         internal Segment(long offset, ReadOnlyMemory<byte> memory) : this(offset, memory.Length, memory, -1) { }
         internal long End => Offset + Length;

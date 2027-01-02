@@ -157,15 +157,32 @@ internal static class DocumentDelivery
                             pendingOffsets = (offsetCache, cacheKey, probedOffsets);
                     }
                     else notebookExport = await OneNoteStandaloneWriter.BuildAsync(store, content, seed, ct);
+
+                    ct.ThrowIfCancellationRequested();
+                    StorageLimits.Check("standalone OneNote bytes", notebookExport.Length, service.Provider.Limits.MaxDocumentBytes);
+                    selection = Select(context.Request, selection!.Path, selection.Tag, selection.Modified, notebookExport.Length);
+                    if (HttpMethods.IsGet(context.Request.Method))
+                    {
+                        if (selection.Status == StatusCodes.Status206PartialContent)
+                        {
+                            var range = selection.Range!;
+                            long rangeStart = range.From!.Value;
+                            await notebookExport.VerifyRangeAsync(rangeStart, range.To!.Value - rangeStart + 1, ct);
+                        }
+                        else if (selection.Status == StatusCodes.Status200OK)
+                        {
+                            // Keep pre-header probes near the start of the export so the chunk cache can
+                            // serve the initial writes. The writer verifies later attachments as it reaches them.
+                            await notebookExport.VerifyRangeAsync(0, Math.Min(notebookExport.Length, 4L * 1024 * 1024), ct);
+                        }
+                    }
                 }
                 catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
                 {
+                    pendingOffsets = null;
                     exportError = StatusCodes.Status422UnprocessableEntity;
                     return;
                 }
-                ct.ThrowIfCancellationRequested();
-                StorageLimits.Check("standalone OneNote bytes", notebookExport.Length, service.Provider.Limits.MaxDocumentBytes);
-                selection = Select(context.Request, selection!.Path, selection.Tag, selection.Modified, notebookExport.Length);
                 return;
             }
             if (selection!.Status is not (StatusCodes.Status200OK or StatusCodes.Status206PartialContent)) return;

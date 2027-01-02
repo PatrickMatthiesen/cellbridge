@@ -368,10 +368,13 @@ an older section without this directory still loads its full graph.
 V3 online OneNote packages record each attachment's file-data offset in the
 BLOB directory. HTTP `HEAD` computes the standalone export length from the
 export layout. `GET` and single-range downloads stream the export directly
-from attachment chunks. These requests need no export cache or temporary
-files. Older V2 packages use a bounded per-host cache of probed offsets so
-repeat requests can skip probing attachment chunks. Every request checks
-access to the selected revision.
+from attachment chunks and verify each selected attachment's file-data offset
+against its BLOB envelope before sending its bytes. These requests need no
+export cache or temporary files. Attachments in V2 packages have unknown
+offsets. V3 packages created by metadata-only edits to V2 packages can keep
+those offsets unknown until the attachments are rewritten. Both use a bounded
+per-host cache of probed offsets to compute the layout on repeat requests.
+Every request checks access to the selected revision.
 
 For Office saves, CellBridge reads the ZIP end record and central directory,
 checks the file type and bounds each local record by the next record or

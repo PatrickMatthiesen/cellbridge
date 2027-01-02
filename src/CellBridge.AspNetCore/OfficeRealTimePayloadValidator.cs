@@ -14,13 +14,6 @@ internal static class OfficeRealTimePayloadValidator
         "HQ", "Id", "NT", "WEB"
     };
 
-    private static readonly HashSet<string> ChangeTokenFields = new(StringComparer.Ordinal)
-    {
-        "ChangeToken", "ClientId", "CorrelationId", "EventCommitTimestampUtc", "EventReason",
-        "EventRequestId", "EventSourceApp", "IsVerificationEvent", "PartIds", "Properties",
-        "Source", "SubscriptionId", "SyncToken"
-    };
-
     internal static bool IsValidPresencePayload(string? payload, Guid clientId, int maxPayloadBytes)
     {
         if (!TryParsePayload(payload, maxPayloadBytes, out var document)) return false;
@@ -83,7 +76,7 @@ internal static class OfficeRealTimePayloadValidator
         do
         {
             string name = properties.Current.Name;
-            if (ChangeTokenFields.Contains(name) || !ChannelOneAllowedFields.Contains(name)) return false;
+            if (!ChannelOneAllowedFields.Contains(name)) return false;
         } while (properties.MoveNext());
         return true;
     }

@@ -3,6 +3,7 @@ using System.IO.Packaging;
 using System.Text.Json;
 using System.Xml.Linq;
 using CellBridge.AspNetCore;
+using CellBridge.Client;
 using CellBridge.Storage.Abstractions;
 using CellBridge.Storage.InMemory;
 
@@ -149,6 +150,46 @@ public sealed partial class OcsEndpointTests
         }
 
         [Fact]
+        public async Task PowerPoint_incremental_edit_defers_alias_discovery_for_an_unsupported_deck()
+        {
+            var original = EditPresentation(CreatePresentationWithLargeSecondSlide(), package =>
+                EditSlide(package, SecondPresentationSlide,
+                    slide => Assert.Single(slide.Descendants(Presentation2010Xml + "creationId")).Remove()));
+            var edited = EditPresentation(original, package => EditSlide(package, PresentationSlide,
+                slide => Assert.Single(slide.Descendants(DrawingXml + "t")).Value = UpdatedTitle));
+            var content = new BatchContent(new InMemoryContentStore());
+            var provider = new StorageProvider(new InMemoryDocumentRepository(content), content);
+            await using var fixture = await Fixture.StartAsync(enabled: true, originalWorkbook: original,
+                documentPath: PresentationPath, provider: provider);
+            var head = fixture.Head;
+            Assert.Equal(false, head.Package.OcsPresentationSupported);
+            await using (var selection = Assert.IsType<ChunkMapStream>(
+                await provider.OpenSelectedPackageAsync(head, head.Package, default)))
+                TrackSecondSlide(content, selection, Assert.IsType<ValidatedZipIndex>(selection.ZipIndex));
+
+            using var owner = fixture.Client("writer");
+            await using var writer = await OpenPresentationWriterAsync(owner);
+            var start = content.Snapshot();
+            var commit = await writer.TryCommitAsync(writer.GetSnapshot().Revision, edited);
+            Assert.Equal(CellBridgeCommitStatus.Committed, commit.Status);
+            Assert.Equal(0, (content.Snapshot() - start).MediaBytesRead);
+
+            var saved = Assert.IsType<DocumentControlRead>(await provider.Documents.ReadControlAsync(head.ResourceId)).Head;
+            Assert.Null(saved.Package.OcsPresentationSupported);
+            var index = Assert.IsType<ValidatedZipIndex>(await provider.Documents.ReadPackageIndexAsync(
+                saved.ResourceId, saved.LifecycleGeneration, saved.Package.PackageDigest));
+            Assert.Null(index.PresentationAliases);
+
+            using var ocs = new OcsPackage(provider, new());
+            start = content.Snapshot();
+            Assert.False(await ocs.CanOpenAsync(saved, default));
+            Assert.True((content.Snapshot() - start).MediaBytesRead > 0);
+            start = content.Snapshot();
+            Assert.False(await ocs.CanOpenAsync(saved, default));
+            Assert.Equal(0, (content.Snapshot() - start).Reads);
+        }
+
+        [Fact]
         public async Task PowerPoint_incremental_slide_addition_reuses_the_existing_slides_creation_ids()
         {
             const string thirdSlide = "ppt/slides/slide3.xml";
@@ -251,16 +292,7 @@ public sealed partial class OcsEndpointTests
             Assert.True(parentIndex.HasVerifiedPresentationAliases(head.Package));
 
             if (trackSecondSlide)
-            {
-                var second = Assert.Single(freshIndex.Entries, entry => entry.FullName == SecondPresentationSlide);
-                long payloadStart = second.LocalHeaderOffset + second.LocalHeaderLength;
-                long payloadEnd = payloadStart + second.CompressedSize;
-                Assert.True(second.CompressedSize >= 768 * 1024);
-                content.MediaKeys = candidate.ChunkMap.Slices.Where(slice =>
-                    slice.StartOffset < payloadEnd && slice.StartOffset + slice.Length > payloadStart)
-                    .Select(slice => slice.ElementHandle.Key).ToHashSet(StringComparer.Ordinal);
-                Assert.NotEmpty(content.MediaKeys);
-            }
+                TrackSecondSlide(content, candidate, freshIndex);
 
             var start = content.Snapshot();
             var index = await OfficePackageValidation.ValidateChunkedDocumentAsync(candidate, PresentationPath,
@@ -270,6 +302,18 @@ public sealed partial class OcsEndpointTests
             Assert.Equal(supported, index.PresentationAliases.HasValue);
             Assert.Equal(freshIndex.PresentationAliases?.ToArray(), index.PresentationAliases?.ToArray());
             return index.ToPresentationAliasDictionary();
+        }
+
+        private static void TrackSecondSlide(BatchContent content, ChunkMapStream source, ValidatedZipIndex index)
+        {
+            var second = Assert.Single(index.Entries, entry => entry.FullName == SecondPresentationSlide);
+            long payloadStart = second.LocalHeaderOffset + second.LocalHeaderLength;
+            long payloadEnd = payloadStart + second.CompressedSize;
+            Assert.True(second.CompressedSize >= 768 * 1024);
+            content.MediaKeys = source.ChunkMap.Slices.Where(slice =>
+                slice.StartOffset < payloadEnd && slice.StartOffset + slice.Length > payloadStart)
+                .Select(slice => slice.ElementHandle.Key).ToHashSet(StringComparer.Ordinal);
+            Assert.NotEmpty(content.MediaKeys);
         }
 
         private static byte[] CreatePresentationWithLargeSecondSlide()

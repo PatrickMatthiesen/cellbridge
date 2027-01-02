@@ -58,10 +58,16 @@ internal static class OfficePackageValidation
         bool collectCollaborationIds = false,
         DocumentPackage? parentPackage = null)
     {
-        var result = await ValidateCoreAsync(content, content.ChunkMap, DocumentExtension(documentUrl), maxExpandedBytes,
-            parentIndex, cancellationToken, collectCollaborationIds, parentPackage);
+        var result = await InspectChunkedDocumentAsync(content, documentUrl, maxExpandedBytes, parentIndex,
+            cancellationToken, collectCollaborationIds, parentPackage);
         return result.ToIndex(content.ChunkMap);
     }
+
+    internal static ValueTask<ValidatedDocumentResult> InspectChunkedDocumentAsync(
+        ChunkMapStream content, string documentUrl, long maxExpandedBytes, ValidatedZipIndex? parentIndex,
+        CancellationToken cancellationToken, bool collectCollaborationIds, DocumentPackage? parentPackage) =>
+        ValidateCoreAsync(content, content.ChunkMap, DocumentExtension(documentUrl), maxExpandedBytes,
+            parentIndex, cancellationToken, collectCollaborationIds, parentPackage);
 
     internal static async ValueTask<ValidatedZipIndex> ValidateRecoveryPackageAsync(
         ChunkMapStream content, long maxExpandedBytes, CancellationToken cancellationToken)
@@ -307,30 +313,33 @@ internal static class OfficePackageValidation
 
         var (macroPackage, macroScope) = await ValidateOfficeMetadataAsync(content, validated, requiredFormat,
             parent, parentIndex?.MacroRelationshipScopeSha256, maxExpandedBytes, cancellationToken);
-        var presentationAliases = collectPresentationAliases && collectCollaborationIds
-            ? await ValidatePresentationAliasesAsync(content, validated, parent, parentIndex, parentPackage, cancellationToken)
-            : null;
+        bool? presentationSupported = collectPresentationAliases ? false : null;
+        ImmutableArray<ValidatedPresentationAlias>? presentationAliases = null;
+        if (collectPresentationAliases && collectCollaborationIds)
+            (presentationSupported, presentationAliases) = await ValidatePresentationAliasesAsync(
+                content, validated, parent, parentIndex, parentPackage, cancellationToken);
         return new ValidatedDocumentResult(totalExpanded, validated,
             boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage, macroScope, collectCollaborationIds)
         {
-            OcsPresentationSupported = collectPresentationAliases ? presentationAliases.HasValue : null,
+            OcsPresentationSupported = presentationSupported,
             PresentationAliases = presentationAliases,
         };
     }
 
-    private static async ValueTask<ImmutableArray<ValidatedPresentationAlias>?> ValidatePresentationAliasesAsync(
-        Stream content, List<ValidatedZipEntry> entries, Dictionary<string, ValidatedZipEntry>? parent,
-        ValidatedZipIndex? parentIndex, DocumentPackage? parentPackage, CancellationToken ct)
+    private static async ValueTask<(bool? Supported, ImmutableArray<ValidatedPresentationAlias>? Aliases)>
+        ValidatePresentationAliasesAsync(
+            Stream content, List<ValidatedZipEntry> entries, Dictionary<string, ValidatedZipEntry>? parent,
+            ValidatedZipIndex? parentIndex, DocumentPackage? parentPackage, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (entries.Any(entry => OcsPresentationNames.IsPresentationMetadata(entry.FullName) &&
             entry.UncompressedBytes > OcsPresentationNames.PartUncompressedLimit))
-            return null;
+            return (false, null);
 
         var mappingParts = entries.Where(entry => OcsPresentationNames.IsMappingPart(entry.FullName)).ToArray();
         if (mappingParts.Sum(entry => entry.CompressedSize) > OcsPresentationNames.MappingCompressedLimit ||
             mappingParts.Sum(entry => entry.UncompressedBytes) > OcsPresentationNames.MappingExpandedLimit)
-            return null;
+            return (false, null);
 
         bool unchanged = parent is not null && parent.Count == entries.Count &&
             entries.All(entry => parent.ContainsKey(entry.FullName)) &&
@@ -340,12 +349,14 @@ internal static class OfficePackageValidation
                 entry.UncompressedBytes <= OcsPresentationNames.PartUncompressedLimit) &&
             parent.Values.Where(entry => OcsPresentationNames.IsMappingPart(entry.FullName))
                 .Sum(entry => entry.CompressedSize) <= OcsPresentationNames.MappingCompressedLimit)
-            return null;
+            return (false, null);
 
         var verifiedParent = parentIndex is not null && parentPackage is not null &&
             parentIndex.HasVerifiedPresentationAliases(parentPackage) ? parentIndex : null;
         if (unchanged && verifiedParent is not null)
-            return verifiedParent.PresentationAliases;
+            return (true, verifiedParent.PresentationAliases);
+        if (parent is not null && verifiedParent is null)
+            return (null, null);
 
         var names = entries.Select(entry => entry.FullName).ToHashSet(StringComparer.Ordinal);
         var partsToRead = mappingParts;
@@ -395,14 +406,14 @@ internal static class OfficePackageValidation
             var aliases = build(Open);
             if (aliases.Any(alias => alias.Key.Length > MaxCollaborationPartName ||
                 alias.Value.Length > MaxCollaborationPartName))
-                return null;
-            return aliases.OrderBy(alias => alias.Key, StringComparer.Ordinal)
-                .Select(alias => new ValidatedPresentationAlias(alias.Key, alias.Value)).ToImmutableArray();
+                return (false, null);
+            return (true, aliases.OrderBy(alias => alias.Key, StringComparer.Ordinal)
+                .Select(alias => new ValidatedPresentationAlias(alias.Key, alias.Value)).ToImmutableArray());
         }
         catch (InvalidDataException)
         {
             // A valid Office file can lack the creation IDs needed for OCS.
-            return null;
+            return (false, null);
         }
 
         bool HasMatchingDigest(ValidatedZipEntry entry) =>

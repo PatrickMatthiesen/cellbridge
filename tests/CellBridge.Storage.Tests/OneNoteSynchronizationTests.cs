@@ -277,6 +277,69 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
         Assert.Equal(OneNoteStandaloneWriter.Write(OneNoteOnlineStore.Read(section), seed), standalone.ToArray());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task V3DownloadsRejectAnAttachmentOffsetThatDisagreesWithItsEnvelope(bool appearsEmpty)
+    {
+        var (graph, _, _, _, _, _) = CreateHeavyAttachmentSection(1, 64 * 1024);
+        var seed = Guid.NewGuid();
+        var expected = OneNoteStandaloneWriter.Write(OneNoteOnlineStore.Read(graph), seed);
+        var fileDataHeader = new Guid("BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC").ToByteArray();
+        int attachmentHeader = expected.AsSpan().IndexOf(fileDataHeader);
+        Assert.True(attachmentHeader >= 1024);
+        int rangeStart = attachmentHeader + 36;
+        const int rangeLength = 64;
+
+        var bytes = OneNoteOnlinePackage.Encode(graph);
+        int blobStart = 28 + BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(20));
+        var fileDataOffset = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(blobStart - sizeof(int)));
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(blobStart - sizeof(int)),
+            appearsEmpty ? bytes.Length - blobStart : fileDataOffset + 16);
+
+        var provider = StorageTestDocuments.Memory();
+        using var source = new MemoryStream(bytes, writable: false);
+        var store = await OneNoteOnlinePackage.ReadMetadataAsync(source, ".one", provider.Limits, default);
+        var export = await OneNoteStandaloneWriter.BuildAsync(store, source, seed);
+        Assert.Throws<InvalidDataException>(() => export.ToArray());
+        using var directBody = new MemoryStream();
+        await Assert.ThrowsAsync<InvalidDataException>(() => export.WriteRangeAsync(rangeStart, rangeLength, directBody).AsTask());
+        Assert.Equal(0, directBody.Length);
+
+        // Store the package as opaque bytes to retain matching chunk digests after altering its directory.
+        var prepared = await IndexedDocumentPublicationBuilder.CreateAsync(Guid.NewGuid(), "/tampered.bin", bytes,
+            DocumentSecurity.Create(TestActor.Value.Identity), provider.Content, provider.Limits);
+        var package = prepared.Head.Package with { IsOpaqueHostContent = false, IsOneNoteOnline = true, HostFileExtension = ".one" };
+        const string path = "/tampered.one";
+        var head = prepared.Head with { Path = path, PathKey = StorageIds.PathKey(path), Package = package };
+        Assert.True((await provider.Documents.CreateAsync(prepared with
+        {
+            Head = head,
+            InitialRevision = prepared.InitialRevision with { Package = package },
+        })).Created);
+
+        await using var services = new ServiceCollection().AddLogging().BuildServiceProvider();
+        var service = new CellBridgeDocumentService(provider);
+        var identity = new DocumentIdentity.Resource(head.ResourceId);
+        await CheckDownloadAsync(null);
+        await CheckDownloadAsync($"bytes={rangeStart}-{rangeStart + rangeLength - 1}");
+
+        async Task CheckDownloadAsync(string? range)
+        {
+            using var body = new MemoryStream();
+            var request = new DefaultHttpContext { RequestServices = services };
+            request.Request.Method = HttpMethods.Get;
+            if (range is not null) request.Request.Headers.Range = range;
+            request.Response.Body = body;
+
+            var result = await CellBridge.AspNetCore.DocumentDelivery.SendAsync(request, service, TestActor.Value, identity);
+            await result.ExecuteAsync(request);
+            Assert.Equal(StatusCodes.Status422UnprocessableEntity, request.Response.StatusCode);
+            Assert.Null(request.Response.ContentLength);
+            Assert.Equal(0, body.Length);
+        }
+    }
+
     [Fact]
     public async Task LegacyAttachmentOffsetsAreReusedAcrossHeadAndRangeRequests()
     {

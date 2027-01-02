@@ -70,29 +70,188 @@ public sealed partial class OcsEndpointTests
         }
 
         [Fact]
+        public async Task Oversized_room_index_is_not_retained_and_the_reply_still_opens()
+        {
+            var backing = TestStorage.Memory();
+            var head = Assert.IsType<DocumentHead>(await CreateService(backing).CreateAsync(
+                WorkbookPath, MinimalXlsx.Create(), TestActor.Value));
+            using var registry = new OcsRoomRegistry(TimeProvider.System, maxRetainedPackageIndexWeight: 1);
+            var budget = new OcsBlobBudget(registry);
+            var (storage, reads) = TrackPackageReads(backing);
+            using var package = new OcsPackage(storage, budget);
+            using var writer = await registry.EnterAsync(head.ResourceId, default);
+            JoinRoom(writer.Room, head, OcsFormats.Excel);
+            var read = CommitRoom(writer.Room);
+            using var reader = registry.OpenReader(head.ResourceId, default);
+            var load = package.AcquireManifest(head);
+            OcsRoom room;
+            OcsReply reply;
+            OcsValue value;
+            try
+            {
+                await load.WaitAsync(default);
+                Assert.True(reader.TryRead(null, read, budget, default, out var selection, load));
+                using (selection)
+                {
+                    room = selection.Room;
+                    Assert.True(room.HasManifest);
+                    Assert.Null(room.PackageIndex);
+                    Assert.Equal(0L, registry.RetainedPackageIndexWeight);
+                    const string key = "main/" + WorkbookPart;
+                    value = room.Main[key];
+                    reply = OcsPackage.Select(room, [new(key, [value])], new(), new { }, default);
+                }
+            }
+            finally { await load.ReleaseAsync(); }
+
+            await using (reply)
+            {
+                int indexReads = reads.IndexReads;
+                await AssertBlobAsync(await package.OpenAsync(reply, head, default,
+                    index => reader.RememberPackageIndex(head, index)), value);
+                Assert.Equal(indexReads + 1, reads.IndexReads);
+            }
+            Assert.Null(room.PackageIndex);
+            Assert.Equal(0L, registry.RetainedPackageIndexWeight);
+        }
+
+        [Fact]
+        public async Task Room_indexes_share_a_weight_budget_and_warm_reads_promote_the_room()
+        {
+            var backing = TestStorage.Memory();
+            var documents = CreateService(backing);
+            var workbook = MinimalXlsx.Create();
+            var first = Assert.IsType<DocumentHead>(await documents.CreateAsync("/shared/first.xlsx", workbook, TestActor.Value));
+            var second = Assert.IsType<DocumentHead>(await documents.CreateAsync("/shared/second.xlsx", workbook, TestActor.Value));
+            var third = Assert.IsType<DocumentHead>(await documents.CreateAsync("/shared/third.xlsx", workbook, TestActor.Value));
+            var budget = new OcsBlobBudget();
+            var (storage, reads) = TrackPackageReads(backing);
+            using var package = new OcsPackage(storage, budget);
+            var firstManifest = await package.ReadManifestAsync(first, default);
+            var secondManifest = await package.ReadManifestAsync(second, default);
+            var thirdManifest = await package.ReadManifestAsync(third, default);
+            var firstIndex = Assert.IsType<OcsPackageIndex>(firstManifest.PackageIndex);
+            var secondIndex = Assert.IsType<OcsPackageIndex>(secondManifest.PackageIndex);
+            var thirdIndex = Assert.IsType<OcsPackageIndex>(thirdManifest.PackageIndex);
+            int limit = firstIndex.Weight + secondIndex.Weight;
+            Assert.Equal(secondIndex.Weight, thirdIndex.Weight);
+
+            using var registry = new OcsRoomRegistry(TimeProvider.System, maxRetainedPackageIndexWeight: limit);
+            using var firstWriter = await registry.EnterAsync(first.ResourceId, default);
+            using var secondWriter = await registry.EnterAsync(second.ResourceId, default);
+            using var thirdWriter = await registry.EnterAsync(third.ResourceId, default);
+            JoinRoom(firstWriter.Room, first, OcsFormats.Excel);
+            JoinRoom(secondWriter.Room, second, OcsFormats.Excel);
+            JoinRoom(thirdWriter.Room, third, OcsFormats.Excel);
+            var firstRead = CommitRoom(firstWriter.Room);
+            var secondRead = CommitRoom(secondWriter.Room);
+            CommitRoom(thirdWriter.Room);
+            firstWriter.InstallManifest(firstManifest);
+            secondWriter.InstallManifest(secondManifest);
+            Assert.Equal((long)limit, registry.RetainedPackageIndexWeight);
+
+            using var firstReader = registry.OpenReader(first.ResourceId, default);
+            using var secondReader = registry.OpenReader(second.ResourceId, default);
+            Assert.True(secondReader.TryRead(null, secondRead, budget, default, out var secondSelection));
+            OcsReply reply;
+            OcsValue value;
+            using (secondSelection)
+            {
+                var room = secondSelection.Room;
+                Assert.Same(secondIndex, room.PackageIndex);
+                Assert.Same(secondIndex, secondWriter.Room.PackageIndex);
+                const string key = "main/" + WorkbookPart;
+                value = room.Main[key];
+                reply = OcsPackage.Select(room, [new(key, [value])], new(), new { }, default);
+                Assert.Same(secondIndex, reply.Lease?.PackageIndex);
+
+                Assert.True(firstReader.TryRead(null, firstRead, budget, default, out var firstSelection));
+                using (firstSelection) Assert.Same(firstIndex, firstSelection.Room.PackageIndex);
+
+                // Eviction clears both views even while a reader holds the room lock.
+                thirdWriter.InstallManifest(thirdManifest);
+                Assert.Equal((long)limit, registry.RetainedPackageIndexWeight);
+                Assert.Same(firstIndex, firstWriter.Room.PackageIndex);
+                Assert.Same(thirdIndex, thirdWriter.Room.PackageIndex);
+                Assert.Null(secondWriter.Room.PackageIndex);
+                Assert.Null(room.PackageIndex);
+                Assert.True(room.HasManifest);
+                Assert.Equal(secondRead.State!.Cursor, room.Cursor);
+            }
+            await using (reply)
+            {
+                int indexReads = reads.IndexReads;
+                await AssertBlobAsync(await package.OpenAsync(reply, second, default), value);
+                Assert.Equal(indexReads, reads.IndexReads);
+            }
+        }
+
+        [Fact]
+        public async Task Evicting_a_room_releases_its_index_weight_for_the_next_room()
+        {
+            var backing = TestStorage.Memory();
+            var documents = CreateService(backing);
+            var first = Assert.IsType<DocumentHead>(await documents.CreateAsync(WorkbookPath, MinimalXlsx.Create(), TestActor.Value));
+            var second = Assert.IsType<DocumentHead>(await documents.CreateAsync(PresentationPath, CreateOcsPresentation(), TestActor.Value));
+            using var registry = new OcsRoomRegistry(TimeProvider.System, maxRooms: 1);
+            var budget = new OcsBlobBudget(registry);
+            using var package = new OcsPackage(backing, budget);
+            OcsRoom firstRoom;
+            using (var firstWriter = await registry.EnterAsync(first.ResourceId, default))
+            {
+                firstRoom = firstWriter.Room;
+                JoinRoom(firstRoom, first, OcsFormats.Excel);
+                CommitRoom(firstRoom);
+                firstWriter.InstallManifest(await package.ReadManifestAsync(first, default));
+                Assert.Equal((long)Assert.IsType<OcsPackageIndex>(firstRoom.PackageIndex).Weight,
+                    registry.RetainedPackageIndexWeight);
+            }
+
+            using var secondWriter = await registry.EnterAsync(second.ResourceId, default);
+            Assert.Null(firstRoom.PackageIndex);
+            Assert.Equal(0L, registry.RetainedPackageIndexWeight);
+
+            JoinRoom(secondWriter.Room, second, OcsFormats.SlidesV2);
+            CommitRoom(secondWriter.Room);
+            secondWriter.InstallManifest(await package.ReadManifestAsync(second, default));
+            Assert.Equal((long)Assert.IsType<OcsPackageIndex>(secondWriter.Room.PackageIndex).Weight,
+                registry.RetainedPackageIndexWeight);
+        }
+
+        [Fact]
         public async Task Checkpoint_invalidates_room_indexes_and_a_stale_lease_opens_the_new_package()
         {
             var backing = TestStorage.Memory();
             var documents = CreateService(backing);
             var original = MinimalXlsx.Create();
             var before = Assert.IsType<DocumentHead>(await documents.CreateAsync(WorkbookPath, original, TestActor.Value));
-            var budget = new OcsBlobBudget();
+            using var registry = new OcsRoomRegistry(TimeProvider.System);
+            var budget = new OcsBlobBudget(registry);
             var (storage, reads) = TrackPackageReads(backing);
             using var package = new OcsPackage(storage, budget);
-            var room = new OcsRoom();
-            var peer = new OcsRoom();
+            using var roomWriter = await registry.EnterAsync(before.ResourceId, default);
+            using var reader = registry.OpenReader(before.ResourceId, default);
+            var room = roomWriter.Room;
             try
             {
                 string participant = JoinRoom(room, before, OcsFormats.Excel);
-                CopyRoomState(room, peer, budget);
-                room.InstallManifest(await package.ReadManifestAsync(before, default));
-                peer.ReuseManifest(room);
+                var read = CommitRoom(room);
+                roomWriter.InstallManifest(await package.ReadManifestAsync(before, default));
                 var oldIndex = Assert.IsType<OcsPackageIndex>(room.PackageIndex);
-                Assert.Same(oldIndex, peer.PackageIndex);
+                Assert.Equal((long)oldIndex.Weight, registry.RetainedPackageIndexWeight);
 
                 const string key = "main/xl/styles.xml";
-                var value = peer.Main[key];
-                await using var selected = OcsPackage.Select(peer, [new(key, [value])], new(), new { }, default);
+                OcsValue value;
+                OcsReply selected;
+                Assert.True(reader.TryRead(null, read, budget, default, out var selection));
+                using (selection)
+                {
+                    var peer = selection.Room;
+                    Assert.Same(oldIndex, peer.PackageIndex);
+                    value = peer.Main[key];
+                    selected = OcsPackage.Select(peer, [new(key, [value])], new(), new { }, default);
+                }
+                await using var replyLease = selected;
                 Assert.Same(oldIndex, selected.Lease?.PackageIndex);
 
                 const string token = "room-index-save";
@@ -129,24 +288,33 @@ public sealed partial class OcsEndpointTests
                 var update = new OcsUpdate("checkpoint", room.Revision, [new(changedKey, updated, attributes)],
                     null, false, "checkpoint");
                 room.Apply(participant, update, [], null, null, after.ContentVersion, [changedKey]);
-                var change = room.PrepareChange();
-                room.Committed(change);
-                peer.ApplyCommitted(new(change.Next, false, change.Records, change.Removed), room);
-                Assert.Equal(updated, peer.Main[changedKey]);
+                var checkpoint = CommitRoom(room);
                 Assert.Null(room.PackageIndex);
-                Assert.Null(peer.PackageIndex);
+                Assert.Equal(0L, registry.RetainedPackageIndexWeight);
+                Assert.True(reader.TryRead(read.State!.Cursor, checkpoint, budget, default, out var updatedSelection));
+                using (updatedSelection)
+                {
+                    Assert.Equal(updated, updatedSelection.Room.Main[changedKey]);
+                    Assert.Null(updatedSelection.Room.PackageIndex);
+                }
 
                 int opens = reads.Count;
                 int indexReads = reads.IndexReads;
-                await AssertBlobAsync(await package.OpenAsync(selected, after, default), value);
+                await AssertBlobAsync(await package.OpenAsync(selected, after, default,
+                    index => reader.RememberPackageIndex(after, index)), value);
                 Assert.Equal(opens + 1, reads.Count);
                 Assert.Equal(indexReads + 1, reads.IndexReads);
+
+                Assert.True(reader.TryRead(checkpoint.State!.Cursor, checkpoint, budget, default, out var warmSelection));
+                using (warmSelection)
+                {
+                    var index = Assert.IsType<OcsPackageIndex>(warmSelection.Room.PackageIndex);
+                    Assert.Equal(after.Package, index.Package);
+                    Assert.Equal((long)index.Weight, registry.RetainedPackageIndexWeight);
+                }
             }
-            finally
-            {
-                peer.Clear();
-                room.Clear();
-            }
+            finally { room.Clear(); }
+            Assert.Equal(0L, registry.RetainedPackageIndexWeight);
         }
 
         [Fact]
@@ -186,6 +354,13 @@ public sealed partial class OcsEndpointTests
             var change = source.PrepareChange();
             source.Committed(change);
             peer.Refresh(new(change.Next, true, change.Records, change.Removed), budget, default);
+        }
+
+        private static CollaborationRead CommitRoom(OcsRoom room)
+        {
+            var change = room.PrepareChange();
+            room.Committed(change);
+            return new(change.Next, false, change.Records, change.Removed);
         }
 
         private static async Task AssertBlobAsync(OcsReply reply, OcsValue value)

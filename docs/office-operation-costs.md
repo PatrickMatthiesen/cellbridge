@@ -265,26 +265,29 @@ participants. Concurrent cold requests share one load per package
 version. Each caller checks its grant and cursor again after the load.
 Canceling one request leaves the load available to other callers.
 
-Each active collaboration room retains the immutable verified package index
-(`OcsPackageIndex`) for its current package version and clears it on a
-checkpoint. Blob replies share that index. A reply opens the package to load
-an index when the room has no index for its selected version. Each reply
-opens its own stream and verifies the requested content. Both SQL providers
-read object metadata and chunks together for up to 64 content handles per
-command. The metadata side of the join filters the keys once. The reader
-checks length, ordinal order and the content digest. An empty object still
-needs a matching metadata row.
+Collaboration rooms share a host-wide budget of 16,384 units for retained
+verified package indexes (`OcsPackageIndex`). Each index uses one unit per
+package, chunk slice and ZIP entry. When a new index needs space, the host
+evicts the least recently used indexes and leaves their rooms in place.
+Indexes larger than the budget serve the current reply without staying in the
+room. A checkpoint clears the room's index. Blob replies can keep using an
+index they already selected or load one for the requested package version.
+Each reply opens its own stream and verifies the requested content. Both SQL
+providers read object metadata and chunks together for up to 64 content handles
+per command. The metadata side of the join filters the keys once. The reader
+checks length, ordinal order and the content digest. An empty object still needs
+a matching metadata row.
 
 When `EnableOfficeCollaboration` is true, PowerPoint saves record OCS
 eligibility and verified wire aliases in the validated ZIP index. Discovery
-answers from package metadata without reading content. Incremental saves
-validate changed ZIP parts, read only changed mapping parts when the
-presentation reference graph is unchanged, and reuse verified creation IDs
-for unchanged slides and layouts. Legacy `.pptx`
-packages without recorded eligibility use a bounded per-host cache keyed
-by validated ZIP index digest. The cache retains verified aliases and
-deterministic rejections. A later request tries again after a transient
-failure.
+answers from package metadata without reading content when eligibility is recorded.
+Incremental saves validate changed ZIP parts. With verified parent aliases, they
+reuse verified creation IDs for unchanged slides and layouts. When the
+presentation reference graph is unchanged, they read only changed mapping parts.
+Without verified parent aliases, incremental saves skip alias parsing and defer
+discovery to the bounded per-host cache keyed by validated ZIP index digest. The
+cache retains verified aliases and deterministic rejections. A later request
+tries again after a transient failure.
 
 Word discovery parses the XML and validates the binary layout. The first
 opener of that version uses the saved layout to write the streams once.

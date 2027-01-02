@@ -54,7 +54,7 @@ public sealed class PowerPointPackagePerformanceTests
     [Fact]
     public void DuplicatePresentationRelationshipIdIsRejected()
     {
-        var snapshot = new RawOfficeZip.Snapshot(CreateDeck(duplicateRelationshipId: true));
+        var snapshot = new RawOfficeZip.Snapshot(CreateDeck(slideCount: 4, duplicateRelationshipId: true));
 
         var error = Assert.Throws<InvalidDataException>(() => new PowerPointPackage(snapshot));
         Assert.Equal($"'{PresentationRelationships}' contains duplicate relationship IDs.", error.Message);
