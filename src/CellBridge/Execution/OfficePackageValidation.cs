@@ -431,8 +431,9 @@ internal static class OfficePackageValidation
 
         Stream Open(string name)
         {
-            var (bytes, method) = parts[name];
-            return ExpandZipPayload(new MemoryStream(bytes, writable: false), method);
+            if (!parts.TryGetValue(name, out var part))
+                throw new InvalidDataException($"Missing or unsupported PowerPoint metadata '{name}'.");
+            return ExpandZipPayload(new MemoryStream(part.Bytes, writable: false), part.Method);
         }
 
         static long PayloadOffset(ValidatedZipEntry entry) => entry.LocalHeaderOffset + entry.LocalHeaderLength;

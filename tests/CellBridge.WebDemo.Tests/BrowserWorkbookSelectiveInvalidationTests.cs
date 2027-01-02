@@ -121,6 +121,52 @@ public sealed class BrowserWorkbookSelectiveInvalidationTests
         AssertInvalidated(FindCell(document, "Downstream", "A1"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SpillGrowthInvalidatesDependentsOutsideTheSavedRange(bool hasSavedRange)
+    {
+        using var input = CreateWorkbook(book =>
+        {
+            AddSheet(book, "Sheet1", [Row(1, Number("A1", "1"))]);
+            AddSheet(book, "Summary", [Row(1, Formula("C1", "Calc!B2", "0"),
+                Formula("D1", "SUM(Calc!B2:B3)", "0")), Row(2, Formula("C2", "C1+1", "1"))]);
+            var anchor = Formula("B1", "_xlfn.SEQUENCE(Sheet1!A1)", "1");
+            if (hasSavedRange)
+            {
+                anchor.CellFormula!.FormulaType = CellFormulaValues.Array;
+                anchor.CellFormula.Reference = "B1:B1";
+            }
+            AddSheet(book, "Calc", [Row(1, anchor)]);
+            AddSheet(book, "Independent", [Row(1, Number("A1", "11"), Formula("D1", "Independent!A1+1", "12"))]);
+        });
+        var original = input.ToArray();
+        using var package = new ExcelPackage(original, BrowserWorkbook.Limits, new(BrowserWorkbook.Limits.MaxSessionBytes),
+            requireStandardWorkbook: true);
+
+        using var saved = BrowserWorkbook.Apply(input, [new("Sheet1", "A1", "2")]);
+        AssertRetainedRecord(original, saved.ToArray(), package.SheetPath(4));
+        using var document = OpenSaved(saved);
+        AssertInvalidated(FindCell(document, "Calc", "B1"));
+        AssertInvalidated(FindCell(document, "Summary", "C1"));
+        AssertInvalidated(FindCell(document, "Summary", "D1"));
+        AssertInvalidated(FindCell(document, "Summary", "C2"));
+        Assert.Equal("12", FindCell(document, "Independent", "D1").CellValue!.Text);
+    }
+
+    [Fact]
+    public void ValueEditRejectsDuplicateRowsOnAnUnloadedHiddenSheet()
+    {
+        using var input = CreateWorkbook(book =>
+        {
+            AddSheet(book, "Sheet1", [Row(1, Number("A1", "1"))]);
+            AddSheet(book, "HiddenData", [Row(2), Row(2)], hidden: true);
+        });
+
+        var exception = Assert.Throws<InvalidDataException>(() => BrowserWorkbook.Apply(input, [new("Sheet1", "A1", "2")]));
+        Assert.Equal("Worksheet rows are out of order or out of range.", exception.Message);
+    }
+
     [Fact]
     public void ConditionalAggregateInvalidatesWhenAnImplicitResultCellChanges()
     {

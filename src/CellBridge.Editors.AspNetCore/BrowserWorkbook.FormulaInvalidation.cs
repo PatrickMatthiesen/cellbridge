@@ -60,11 +60,6 @@ internal static partial class BrowserWorkbook
 
                 foreach (var dependency in dependencies)
                 {
-                    // A calculated range can produce values beyond its anchor formula cell.
-                    if (formulaSheets.TryGetValue(dependency.Sheet, out var source) && source.HasCalculatedFormulaRanges &&
-                        source.IntersectsCalculatedRange(dependency.Cells))
-                        Enqueue(formula);
-
                     if (dependency.Cells.Start == dependency.Cells.End)
                     {
                         var target = new FormulaCell(dependency.Sheet, dependency.Cells.Start);
@@ -87,6 +82,19 @@ internal static partial class BrowserWorkbook
                 foreach (var formula in sheetFormulas)
                     Enqueue(formula);
             }
+        }
+
+        // A spill can grow beyond its saved range or have no recorded range at all.
+        if (fullSheets.Count > 0)
+        {
+            foreach (var (target, dependents) in cells)
+                if (fullSheets.Contains(target.Sheet))
+                    foreach (var dependent in dependents)
+                        Enqueue(dependent);
+            foreach (var sheetId in fullSheets)
+                if (ranges.TryGetValue(sheetId, out var dependents))
+                    foreach (var (_, dependent) in dependents)
+                        Enqueue(dependent);
         }
 
         var remainingRangeChecks = MaxFormulaRangeChecks;

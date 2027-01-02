@@ -542,13 +542,66 @@ internal sealed partial class ExcelPackage : IDisposable
             reader.NamespaceURI != S.NamespaceName)
             throw new InvalidDataException($"'{path}' is not an OOXML worksheet part.");
 
+        const int sheetDataDepth = 1;
+        const int rowDepth = sheetDataDepth + 1;
+        const int cellDepth = rowDepth + 1;
+        var hasSheetData = false;
+        var inSheetData = false;
+        var inRow = false;
+        var rowIndex = 0;
+        var column = 0;
         while (reader.Read())
         {
             if (reader.Depth > _limits.MaxXmlDepth)
                 throw new InvalidDataException("The package XML exceeds the nesting limit.");
-            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "f" && reader.NamespaceURI == S.NamespaceName)
-                return true;
+            if (reader.NodeType == XmlNodeType.EndElement)
+            {
+                if (reader.Depth == rowDepth)
+                    inRow = false;
+                else if (reader.Depth == sheetDataDepth)
+                    inSheetData = false;
+            }
+            if (reader.NodeType != XmlNodeType.Element || reader.NamespaceURI != S.NamespaceName)
+                continue;
+
+            switch (reader.LocalName)
+            {
+                case "f":
+                    return true;
+                case "sheetData" when reader.Depth == sheetDataDepth && !hasSheetData:
+                    hasSheetData = true;
+                    inSheetData = !reader.IsEmptyElement;
+                    break;
+                case "row" when reader.Depth == rowDepth && inSheetData:
+                    var index = rowIndex + 1;
+                    if (reader.GetAttribute("r") is { } rowReference &&
+                        !int.TryParse(rowReference, NumberStyles.Integer, CultureInfo.InvariantCulture, out index))
+                        throw new InvalidDataException($"'{rowReference}' is not a valid worksheet row index.");
+                    if (index <= rowIndex || index > CellAddress.LastRow)
+                        throw new InvalidDataException("Worksheet rows are out of order or out of range.");
+                    rowIndex = index;
+                    column = 0;
+                    inRow = !reader.IsEmptyElement;
+                    break;
+                case "c" when reader.Depth == cellDepth && inRow:
+                    CellAddress address;
+                    try
+                    {
+                        address = reader.GetAttribute("r") is { } reference
+                            ? CellAddress.Parse(reference) : new CellAddress(rowIndex, column + 1);
+                    }
+                    catch (ArgumentException exception)
+                    {
+                        throw new InvalidDataException("The worksheet has an invalid cell reference.", exception);
+                    }
+                    if (address.Row != rowIndex || address.Column <= column || address.Column > CellAddress.LastColumn)
+                        throw new InvalidDataException("Worksheet cells are out of order or out of range.");
+                    column = address.Column;
+                    break;
+            }
         }
+        if (!hasSheetData)
+            throw new InvalidDataException("The worksheet has no sheetData.");
         return false;
     }
 
