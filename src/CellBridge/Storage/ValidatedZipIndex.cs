@@ -1,8 +1,11 @@
+using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
+using CellBridge.AspNetCore;
 
 namespace CellBridge.Storage.Abstractions;
 
@@ -30,6 +33,10 @@ public sealed record ValidatedMacroRelationships(bool ReadOnly, bool CanonicalVb
 }
 
 public sealed record ValidatedMacroMain(string Extension, ImmutableArray<string>? NumericRelationshipIds);
+
+public sealed record ValidatedPresentationAlias(
+    [property: JsonPropertyName("part")] string PartName,
+    [property: JsonPropertyName("alias")] string WireAlias);
 
 /// <summary>Per-entry validation record bound to exact covering chunk slices.</summary>
 public sealed record ValidatedZipEntry(
@@ -91,13 +98,16 @@ public sealed record ValidatedZipIndex(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? MacroRelationshipScopeSha256 { get; init; }
 
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonPropertyName("ocsPpt")]
+    internal ImmutableArray<ValidatedPresentationAlias>? PresentationAliases { get; init; }
+
     internal const int MacroContentTypeBudget = 16 * 1024;
     internal const int MacroRelationshipBudget = 64 * 1024;
     internal const int MacroRelationshipPartBudget = 8 * 1024;
     internal const int MacroMainIdBudget = 4 * 1024;
     internal const int MacroOfficeDocumentTargetLimit = 1024;
 
-    // The optional IDs have their own digest. Preserve the canonical ZIP index
+    // The optional OCS metadata has its own digests. Preserve the canonical ZIP index
     // digest for legacy indexes and for recovery from an immutable graph.
     private static readonly JsonSerializerOptions DigestJson = new()
     {
@@ -109,6 +119,8 @@ public sealed record ValidatedZipIndex(
                 {
                     if (type.Type == typeof(ValidatedZipEntry))
                         type.Properties.Remove(type.Properties.Single(property => property.Name == "ocsId"));
+                    else if (type.Type == typeof(ValidatedZipIndex))
+                        type.Properties.Remove(type.Properties.Single(property => property.Name == "ocsPpt"));
                 },
             },
         },
@@ -177,6 +189,42 @@ public sealed record ValidatedZipIndex(
         package.ZipCollaborationIdsSha256 is { } digest && package.ZipIndexSha256 is { } zipIndexDigest &&
         ComputeCollaborationIdsDigest(zipIndexDigest) == digest;
 
+    internal string? ComputePresentationAliasesDigest(string zipIndexDigest)
+    {
+        if (PresentationAliases is not { IsDefault: false } aliases) return null;
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData("CellBridge.OCS.PptAliases.V1"u8);
+        hash.AppendData(Convert.FromHexString(zipIndexDigest));
+        // The builder sorts aliases by part name, and persisted indexes
+        // validate that order before verification.
+        Span<byte> bytes = stackalloc byte[sizeof(int) + 3 * OfficePackageValidation.MaxCollaborationPartName];
+        foreach (var alias in aliases)
+        {
+            AppendName(alias.PartName, hash, bytes);
+            AppendName(alias.WireAlias, hash, bytes);
+        }
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+
+        static void AppendName(string name, IncrementalHash hash, Span<byte> bytes)
+        {
+            int length = Encoding.UTF8.GetBytes(name, bytes[sizeof(int)..]);
+            BinaryPrimitives.WriteInt32LittleEndian(bytes, length);
+            hash.AppendData(bytes[..(sizeof(int) + length)]);
+        }
+    }
+
+    internal bool HasVerifiedPresentationAliases(DocumentPackage package) =>
+        PackageDigest == package.PackageDigest && PackageLength == package.Length &&
+        package.OcsPresentationSupported == true &&
+        package.ZipPresentationAliasesSha256 is { } digest && package.ZipIndexSha256 is { } zipIndexDigest &&
+        ComputePresentationAliasesDigest(zipIndexDigest) == digest;
+
+    internal Dictionary<string, string> ToPresentationAliasDictionary() =>
+        PresentationAliases is { IsDefault: false } aliases
+            ? aliases.ToDictionary(alias => alias.PartName, alias => alias.WireAlias, StringComparer.Ordinal)
+            : new(StringComparer.Ordinal);
+
     public void ValidateFor(DocumentPackage package, long maxDocumentBytes)
     {
         Validate(maxDocumentBytes);
@@ -228,6 +276,21 @@ public sealed record ValidatedZipIndex(
             throw new StorageCorruptionException("Persisted ZIP validation index expanded byte total disagrees with its entries.");
         if (MacroRelationshipScopeSha256 is not null && !hasMain)
             throw new StorageCorruptionException("Missing main part validation in persisted macro metadata.");
+        if (PresentationAliases is { } aliases)
+        {
+            if (aliases.IsDefault)
+                throw new StorageCorruptionException("Invalid persisted PowerPoint alias metadata.");
+            string? previous = null;
+            foreach (var alias in aliases)
+            {
+                if (alias is null ||
+                    alias.PartName is not { Length: > 0 and <= OfficePackageValidation.MaxCollaborationPartName } ||
+                    alias.WireAlias is not { Length: > 0 and <= OfficePackageValidation.MaxCollaborationPartName } ||
+                    StringComparer.Ordinal.Compare(previous, alias.PartName) >= 0)
+                    throw new StorageCorruptionException("Invalid persisted PowerPoint alias metadata.");
+                previous = alias.PartName;
+            }
+        }
     }
 
     private void ValidateMacroEntry(ValidatedZipEntry entry, ref long relationshipBudget, ref bool hasMain)

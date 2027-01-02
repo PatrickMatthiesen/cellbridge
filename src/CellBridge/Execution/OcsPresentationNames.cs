@@ -7,6 +7,10 @@ namespace CellBridge.AspNetCore;
 
 internal static class OcsPresentationNames
 {
+    internal const int PartUncompressedLimit = 1024 * 1024;
+    internal const int MappingCompressedLimit = 16 * 1024 * 1024;
+    internal const int MappingExpandedLimit = 64 * 1024 * 1024;
+
     private const string Presentation = "ppt/presentation.xml";
     private const string PresentationRelationships = "ppt/_rels/presentation.xml.rels";
     private const string ContentTypes = "[Content_Types].xml";
@@ -22,6 +26,9 @@ internal static class OcsPresentationNames
     private static readonly PartKind Layout = new("ppt/slideLayouts/slideLayout", "sldLayout", R + "/slideLayout");
     private const string ThemePrefix = "ppt/theme/theme";
     private const string ThemeRelationship = R + "/theme";
+
+    internal static bool IsPresentationMetadata(string name) =>
+        name == ContentTypes || name.EndsWith(".rels", StringComparison.Ordinal);
 
     internal static bool IsMappingPart(string name) =>
         name is Presentation or PresentationRelationships ||

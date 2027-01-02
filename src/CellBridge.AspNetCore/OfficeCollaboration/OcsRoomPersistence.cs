@@ -27,6 +27,8 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
 
     private bool restoresPublishedContent;
     internal CollaborationCursor? Cursor { get; private set; }
+    internal OcsPackageIndex? PackageIndex { get; private set; }
+    internal void RememberPackageIndex(OcsPackageIndex index) => PackageIndex = index;
     internal bool Modified => writes.Count != 0 || removals.Count != 0;
 
     private static string UploadKey(string participant, string id) =>
@@ -148,6 +150,7 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
         foreach (var part in wireChanges.Values) part.Override?.Blob.Dispose();
         wireChanges.Clear();
         ReleaseManifest();
+        PackageIndex = null;
         pendingSince = lastWordEdit = null;
         excelBase = null;
         lastRevision = indexSavedRevision = null;
@@ -220,7 +223,8 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
         // A PowerPoint wire name can change without republishing the ZIP.
         if (source.Presentation is not null && Cursor != source.Cursor) return;
         InstallManifest(source.Word?.CopyManifest() ??
-            new(new(source.Main, StringComparer.Ordinal), source.Presentation?.Copy()));
+            new(new(source.Main, StringComparer.Ordinal), source.Presentation?.Copy(),
+                PackageIndex: source.PackageIndex));
     }
 
     internal void InstallManifest(OcsManifest manifest)
@@ -228,6 +232,7 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
         Main = manifest.Entries;
         Presentation = manifest.Presentation;
         Word = manifest.Word;
+        PackageIndex = manifest.PackageIndex;
         if (Word is not null)
             foreach (var name in Alternate.Keys) Main.Remove(name);
         // A remote deletion carries only the record key, even when the
@@ -311,6 +316,7 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
                     {
                         if (Presentation is not null) partNames.Clear();
                         ReleaseManifest();
+                        PackageIndex = null;
                     }
                     Id = session.Id;
                     Format = session.Format;

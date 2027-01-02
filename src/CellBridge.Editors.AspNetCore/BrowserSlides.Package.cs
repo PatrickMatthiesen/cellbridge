@@ -122,6 +122,17 @@ internal static partial class BrowserSlides
             (string?)reference.Attribute(R + "id") is { } id && source.TryGetPartById(id, out var part) && part is T typed
                 ? typed : throw new InvalidDataException("The presentation contains an invalid part relationship.");
 
+        private XDocument PresentationDocumentForNotes(bool forEdit)
+        {
+            var document = _documents[_presentationPath];
+            if (!forEdit)
+                return document;
+
+            _budget.Charge(96L + document.DescendantNodes().Sum(node =>
+                node is XElement element ? 96L + element.Attributes().LongCount() * 96L : 96L));
+            return new XDocument(document);
+        }
+
         private static string PartPath(OpenXmlPart part) => part.Uri.OriginalString.TrimStart('/');
 
         private static LayoutReference Layout(SlideLayoutPart part) =>

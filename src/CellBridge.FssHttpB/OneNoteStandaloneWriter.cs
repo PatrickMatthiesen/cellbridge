@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 
 namespace CellBridge.FssHttpB;
@@ -5,6 +6,7 @@ namespace CellBridge.FssHttpB;
 /// <summary>Exports the current rooted content of a OneNote cell graph as a standalone revision store.</summary>
 public static partial class OneNoteStandaloneWriter
 {
+    internal const int DeferredBlobProbeSize = 32;
     private static readonly ExGuid DefaultContext = new(1, new("84DEFAB9-AAA3-4A0D-A3A8-520C77AC7073"));
     private static readonly ExGuid HistoryContext = new(1, new("7111497F-1B6B-4209-9491-C98B04CF4C5A"));
 
@@ -22,26 +24,65 @@ public static partial class OneNoteStandaloneWriter
 
     /// <summary>Writes a standalone revision store with repeatable bytes for a fixed snapshot and seed.</summary>
     /// <remarks>Use a different seed for each snapshot to give it a distinct file version.</remarks>
-    public static byte[] Write(OneNoteOnlineStore store, Guid versionSeed)
+    public static byte[] Write(OneNoteOnlineStore store, Guid versionSeed) => Build(store, versionSeed).ToArray();
+
+    /// <summary>Builds a standalone revision store that supports byte-range streaming.</summary>
+    public static OneNoteStandaloneDocument Build(OneNoteOnlineStore store) => Build(store, Guid.NewGuid());
+
+    /// <summary>Builds a standalone revision store with repeatable bytes for a fixed snapshot and seed.</summary>
+    /// <remarks>Use a different seed for each snapshot to give it a distinct file version.</remarks>
+    public static OneNoteStandaloneDocument Build(OneNoteOnlineStore store, Guid versionSeed)
+    {
+        ValidateStore(store);
+        using var output = new RevisionStoreOutput(store.Kind == OneNoteOnlineKind.TableOfContents, versionSeed);
+        return BuildCore(store, output, null, default);
+    }
+
+    /// <summary>Builds a standalone revision store with byte ranges backed by the supplied BLOB source.</summary>
+    /// <remarks>Keep the seekable source open and reserve its cursor for this build and each subsequent document read.</remarks>
+    public static async ValueTask<OneNoteStandaloneDocument> BuildAsync(OneNoteOnlineStore store, Stream? deferredBlobSource,
+        Guid versionSeed, CancellationToken cancellationToken = default)
+    {
+        ValidateStore(store);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var output = new RevisionStoreOutput(store.Kind == OneNoteOnlineKind.TableOfContents, versionSeed, deferredBlobSource);
+        var deferred = store.Graph.DeferredBlobs;
+        if (deferred.Count == 0) return BuildCore(store, output, null, cancellationToken);
+        if (deferredBlobSource is null)
+            throw new InvalidOperationException("Standalone OneNote export requires a source for deferred BLOBs.");
+
+        var payloads = await ReadDeferredPayloadsAsync(deferred, deferredBlobSource, cancellationToken).ConfigureAwait(false);
+        var document = BuildCore(store, output, payloads, cancellationToken);
+        await output.VerifyFileDataAsync(cancellationToken).ConfigureAwait(false);
+        return document;
+    }
+
+    private static void ValidateStore(OneNoteOnlineStore store)
     {
         ArgumentNullException.ThrowIfNull(store);
         if (store.PendingCells.Count != 0)
             throw new InvalidDataException("The OneNote section is waiting for referenced child cells.");
+    }
+
+    private static OneNoteStandaloneDocument BuildCore(OneNoteOnlineStore store, RevisionStoreOutput output,
+        Dictionary<ExGuid, FileContent?>? deferredPayloads, CancellationToken cancellationToken)
+    {
         var root = store.DataCell;
         bool isToc = store.Kind == OneNoteOnlineKind.TableOfContents;
         CheckHeaderProperties(store, root);
 
-        using var output = new RevisionStoreOutput(isToc, versionSeed);
         int remainingProperties = store.Graph.Limits.MaxObjectVisits;
         var pending = new Queue<CellId>();
         var queued = new HashSet<CellId>();
         Enqueue(root);
         while (pending.TryDequeue(out var cell))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // This pass walks the rooted closure to select contexts, including
             // the history container. Old revisions and unreferenced objects do
             // not participate in the MS-ONESTORE 2.1.7 snapshot.
-            var revision = ReadRevision(store.Graph, cell, cell.ShortId.Equals(root.ShortId), isToc, ref remainingProperties);
+            var revision = ReadRevision(store.Graph, cell, cell.ShortId.Equals(root.ShortId), isToc, deferredPayloads,
+                ref remainingProperties);
             foreach (var obj in revision.Objects)
                 foreach (var reference in obj.Data.CellReferences)
                     if (!reference.LongId.IsNull) Enqueue(reference);
@@ -57,6 +98,54 @@ public static partial class OneNoteStandaloneWriter
                 throw new NotSupportedException("Standalone OneNote TOC objects cannot reference cells.");
             if (queued.Add(cell)) pending.Enqueue(cell);
         }
+    }
+
+    // Follow the directory order so a storage stream can batch the probes.
+    private static async ValueTask<Dictionary<ExGuid, FileContent?>> ReadDeferredPayloadsAsync(
+        IReadOnlyDictionary<ExGuid, GenericPartitionGraphSnapshot.DeferredBlobInfo> deferred, Stream source,
+        CancellationToken cancellationToken)
+    {
+        var payloads = new Dictionary<ExGuid, FileContent?>(deferred.Count);
+        byte[]? buffer = null;
+        try
+        {
+            foreach (var info in deferred.Values)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (info.FileDataOffset >= 0)
+                {
+                    payloads.Add(info.Id, new(default, info.PayloadLength - info.FileDataOffset,
+                        info.PayloadOffset + info.FileDataOffset, info));
+                    continue;
+                }
+
+                buffer ??= ArrayPool<byte>.Shared.Rent(DeferredBlobProbeSize);
+                var prefix = buffer.AsMemory(0, Math.Min(DeferredBlobProbeSize, info.PayloadLength));
+                source.Position = info.PayloadOffset;
+                await source.ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false);
+                var reader = new BinaryReaderEx(prefix);
+                var header = StreamObjectHeaderStart.Parse(reader);
+                if (header.Type != StreamObjectTypeHeaderStart.ObjectDataBLOB || header.Compound != 0 ||
+                    reader.Position + (long)header.Length != info.PayloadLength)
+                    throw new InvalidDataException("Invalid OneNote BLOB envelope.");
+
+                // Only rooted file data requires the BLOB body to be a Binary Item.
+                var valid = Compact64bitInt.TryDecode(reader.RemainingSpan, out ulong length, out int compactLength) &&
+                    length == (ulong)(header.Length - compactLength);
+                payloads.Add(info.Id, valid
+                    ? new(default, checked((int)length), info.PayloadOffset + reader.Position + compactLength, info)
+                    : null);
+            }
+        }
+        catch (EndOfStreamException ex)
+        {
+            throw new InvalidDataException("Incomplete OneNote BLOB envelope.", ex);
+        }
+        finally
+        {
+            if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+        return payloads;
     }
 
     private static void CheckHeaderProperties(OneNoteOnlineStore store, CellId root)
@@ -75,7 +164,7 @@ public static partial class OneNoteStandaloneWriter
     }
 
     private static Revision ReadRevision(GenericPartitionGraphSnapshot graph, CellId cell, bool isRoot, bool isToc,
-        ref int remainingProperties)
+        Dictionary<ExGuid, FileContent?>? deferredPayloads, ref int remainingProperties)
     {
         var head = graph.GetCurrentRevision(cell);
         var roots = new SortedDictionary<uint, ExGuid>();
@@ -118,7 +207,7 @@ public static partial class OneNoteStandaloneWriter
 
             var obj = data[id];
             var file = (jcid & IsFileData) == 0 ? null :
-                ReadFileData(obj, cell, graph.ReadBlobContent(files[id]), ref remainingProperties);
+                ReadFileData(obj, cell, graph, files[id], deferredPayloads, ref remainingProperties);
             objects.Add(new(jcid, obj, file));
             // The reference count counts citing objects, even when an object uses
             // the same target in multiple property slots (MS-ONESTORE 2.1.5).
@@ -138,7 +227,8 @@ public static partial class OneNoteStandaloneWriter
         }
     }
 
-    private static FileData ReadFileData(ObjectGroupObject obj, CellId cell, ReadOnlyMemory<byte> blob,
+    private static FileData ReadFileData(ObjectGroupObject obj, CellId cell, GenericPartitionGraphSnapshot graph,
+        ExGuid blobId, Dictionary<ExGuid, FileContent?>? deferredPayloads,
         ref int remainingProperties)
     {
         const uint fileGuid = 0x1C00343E, extension = 0x1C003424, validData = 0x0800343D, invalidData = 0x8800343D;
@@ -149,11 +239,23 @@ public static partial class OneNoteStandaloneWriter
         if (properties.Keys.Any(id => id is not (fileGuid or extension or validData)))
             throw new NotSupportedException("OneNote file data has properties without a standalone declaration field.");
 
-        // The OneNote file-data BLOB body is a Binary Item. Decode its compact
-        // length only here because other graph schemas have different BLOB bodies.
-        if (!Compact64bitInt.TryDecode(blob.Span, out ulong length, out int prefix) || length != (ulong)(blob.Length - prefix))
-            throw new InvalidDataException("The OneNote file data BLOB length does not match its payload.");
-        return new(new Guid(properties[fileGuid].Span), properties[extension], blob[prefix..]);
+        FileContent content;
+        if (graph.DeferredBlobs.ContainsKey(blobId))
+        {
+            if (deferredPayloads is null)
+                throw new InvalidOperationException("Standalone OneNote export requires a source for deferred BLOBs.");
+            content = deferredPayloads[blobId] ??
+                throw new InvalidDataException("The OneNote file data BLOB length does not match its payload.");
+        }
+        else
+        {
+            // The OneNote file-data BLOB body is a Binary Item.
+            var blob = graph.ReadBlobContent(blobId);
+            if (!Compact64bitInt.TryDecode(blob.Span, out ulong length, out int prefix) || length != (ulong)(blob.Length - prefix))
+                throw new InvalidDataException("The OneNote file data BLOB length does not match its payload.");
+            content = new(blob[prefix..], checked((int)length));
+        }
+        return new(new Guid(properties[fileGuid].Span), properties[extension], content);
     }
 
     private static void CheckRootTypes(SortedDictionary<uint, ExGuid> roots, Dictionary<ExGuid, uint> objects,
@@ -175,8 +277,103 @@ public static partial class OneNoteStandaloneWriter
             throw new NotSupportedException("Standalone OneNote export does not support these object-space root classes.");
     }
 
-    private sealed record FileData(Guid Id, ReadOnlyMemory<byte> Extension, ReadOnlyMemory<byte> Content);
+    private readonly record struct FileContent(ReadOnlyMemory<byte> Memory, int Length, long StreamOffset = -1,
+        GenericPartitionGraphSnapshot.DeferredBlobInfo? Envelope = null);
+    private sealed record FileData(Guid Id, ReadOnlyMemory<byte> Extension, FileContent Content);
     private sealed record SnapshotObject(uint Jcid, ObjectGroupObject Data, FileData? File);
     private sealed record Revision(ExGuid Id, SortedDictionary<uint, ExGuid> Roots, List<SnapshotObject> Objects,
         Dictionary<ExGuid, uint> ReferenceCounts);
+}
+
+/// <summary>A standalone OneNote revision store backed by ordered metadata and attachment segments.</summary>
+public sealed class OneNoteStandaloneDocument
+{
+    private readonly Segment[] _segments;
+    private readonly Stream? _deferredSource;
+
+    internal OneNoteStandaloneDocument(Segment[] segments, long length, Stream? deferredSource)
+    {
+        _segments = segments;
+        Length = length;
+        _deferredSource = deferredSource;
+    }
+
+    /// <summary>Gets the exact length of the standalone revision store in bytes.</summary>
+    public long Length { get; }
+
+    /// <summary>Copies the standalone revision store into a new array.</summary>
+    public byte[] ToArray()
+    {
+        var result = GC.AllocateUninitializedArray<byte>(checked((int)Length));
+        foreach (var segment in _segments)
+        {
+            var slice = result.AsSpan((int)segment.Offset, (int)segment.Length);
+            if (segment.StreamOffset < 0)
+                segment.Memory.Span.CopyTo(slice);
+            else
+            {
+                _deferredSource!.Position = segment.StreamOffset;
+                _deferredSource.ReadExactly(slice);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Writes the specified byte range directly to the destination stream.</summary>
+    public async ValueTask WriteRangeAsync(long offset, long length, Stream destination,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(offset, Length);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(length, Length - offset);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (length == 0) return;
+
+        int first = 0, last = _segments.Length - 1;
+        while (first < last)
+        {
+            int middle = first + (last - first) / 2;
+            if (_segments[middle].End <= offset) first = middle + 1;
+            else last = middle;
+        }
+
+        byte[]? buffer = null;
+        try
+        {
+            long end = offset + length;
+            for (int i = first; offset < end; i++)
+            {
+                var segment = _segments[i];
+                int start = (int)(offset - segment.Offset);
+                int count = (int)(Math.Min(end, segment.End) - offset);
+                if (segment.StreamOffset < 0)
+                    await destination.WriteAsync(segment.Memory.Slice(start, count), cancellationToken).ConfigureAwait(false);
+                else
+                {
+                    buffer ??= ArrayPool<byte>.Shared.Rent(64 * 1024);
+                    _deferredSource!.Position = segment.StreamOffset + start;
+                    for (int copied = 0; copied < count;)
+                    {
+                        var slice = buffer.AsMemory(0, Math.Min(count - copied, 64 * 1024));
+                        await _deferredSource.ReadExactlyAsync(slice, cancellationToken).ConfigureAwait(false);
+                        await destination.WriteAsync(slice, cancellationToken).ConfigureAwait(false);
+                        copied += slice.Length;
+                    }
+                }
+                offset += count;
+            }
+        }
+        finally
+        {
+            if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    internal readonly record struct Segment(long Offset, long Length, ReadOnlyMemory<byte> Memory, long StreamOffset)
+    {
+        internal Segment(long offset, ReadOnlyMemory<byte> memory) : this(offset, memory.Length, memory, -1) { }
+        internal long End => Offset + Length;
+    }
 }

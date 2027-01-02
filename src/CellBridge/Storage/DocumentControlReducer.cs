@@ -112,40 +112,39 @@ public static class DocumentControlReducer
         IReadOnlyDictionary<string, string> lockAttributes)
     {
         if (!Access(current, admission).HasFlag(DocumentAccess.Write)) return "FileUnauthorizedAccess";
-        if (TryGetSoleOwnerRenameSchemaLock(current, admission, lockAttributes, out var schemaLockId))
-        {
-            var normalized = lockAttributes.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
-            normalized["SchemaLockID"] = schemaLockId;
-            lockAttributes = normalized;
-        }
-        var document = StoredDocument.RestoreControl(current);
-        var coordinator = FssHttpLockCoordinator.Restore(document, current.Coordination, current.UtcNow, admission.Actor);
-        return coordinator.ExecuteCellWrite(lockAttributes, static () => true, out _, out var error, current.UtcNow)
-            ? null : error;
+        var schemaLockId = GetSoleOwnerRenameSchemaLock(current, admission, lockAttributes);
+        return FssHttpLockCoordinator.ValidateCellWrite(current.Coordination, current.UtcNow, admission.Actor,
+            lockAttributes, schemaLockId);
     }
 
-    private static bool TryGetSoleOwnerRenameSchemaLock(DocumentControlRead current,
-        DocumentActorAdmission admission, IReadOnlyDictionary<string, string> attributes, out string schemaLockId)
+    private static string? GetSoleOwnerRenameSchemaLock(DocumentControlRead current,
+        DocumentActorAdmission admission, IReadOnlyDictionary<string, string> attributes)
     {
-        schemaLockId = "";
         if (attributes.GetValueOrDefault("FileOperation") != "Rename" ||
             !attributes.TryGetValue("LockID", out var lockId) || string.IsNullOrWhiteSpace(lockId) ||
-            attributes.ContainsKey("SchemaLockID") || attributes.ContainsKey("ExclusiveLockID"))
-            return false;
+            attributes.ContainsKey("SchemaLockID") || attributes.ContainsKey("ExclusiveLockID") || current.Editors.IsDefaultOrEmpty)
+            return null;
 
-        var owners = current.Coordination.SchemaOwners.Where(owner => owner.ExpiresUtc > current.UtcNow).ToArray();
-        var editors = current.Editors.IsDefault
-            ? []
-            : current.Editors.Where(editor => editor.ExpiresUtc > current.UtcNow).ToArray();
-        if (owners.Length != 1 || editors.Length != 1 ||
-            !string.Equals(owners[0].Id, lockId, StringComparison.OrdinalIgnoreCase) ||
-            !Guid.TryParse(owners[0].Client, out var ownerClient) || editors[0].ClientId != ownerClient ||
-            !string.Equals(owners[0].OwnerSubject, admission.Actor.Subject, StringComparison.Ordinal) ||
-            !string.Equals(editors[0].Owner?.Subject, admission.Actor.Subject, StringComparison.Ordinal))
-            return false;
+        LeaseState? soleOwner = null;
+        foreach (var owner in current.Coordination.SchemaOwners)
+        {
+            if (owner.ExpiresUtc <= current.UtcNow) continue;
+            if (soleOwner is not null) return null;
+            soleOwner = owner;
+        }
+        if (soleOwner is null || !string.Equals(soleOwner.Id, lockId, StringComparison.OrdinalIgnoreCase) ||
+            !Guid.TryParse(soleOwner.Client, out var ownerClient) || soleOwner.OwnerSubject != admission.Actor.Subject)
+            return null;
 
-        schemaLockId = lockId;
-        return true;
+        EditorState? soleEditor = null;
+        foreach (var editor in current.Editors)
+        {
+            if (editor.ExpiresUtc <= current.UtcNow) continue;
+            if (soleEditor is not null) return null;
+            soleEditor = editor;
+        }
+        return soleEditor is not null && soleEditor.ClientId == ownerClient && soleEditor.Owner?.Subject == admission.Actor.Subject
+            ? lockId : null;
     }
 
     public static string? ValidateWholeFile(DocumentControlRead current, DocumentActorAdmission admission, string? token,

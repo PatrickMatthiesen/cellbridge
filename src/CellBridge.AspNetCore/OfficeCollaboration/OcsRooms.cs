@@ -154,6 +154,18 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             finally { slot.Cache.ExitWriteLock(); }
         }
 
+        internal void RememberPackageIndex(DocumentHead head, OcsPackageIndex index)
+        {
+            slot.Cache.EnterWriteLock();
+            try
+            {
+                if (slot.Published is { HasManifest: true } room && room.Matches(head) &&
+                    room.PackageIndex?.Package != index.Package)
+                    room.RememberPackageIndex(index);
+            }
+            finally { slot.Cache.ExitWriteLock(); }
+        }
+
         internal bool TryRead(CollaborationCursor? after, CollaborationRead read, OcsBlobBudget budget,
             CancellationToken ct, out ReadLease lease, OcsPackage.ManifestLoad? loaded = null)
         {
@@ -369,7 +381,17 @@ internal sealed partial class OcsRoom
     internal string Id { get; private set; } = "";
     internal string Format { get; private set; } = OcsFormats.Excel;
     internal long Generation { get; private set; }
-    internal uint ContentVersion { get; private set; }
+    private uint contentVersion;
+    internal uint ContentVersion
+    {
+        get => contentVersion;
+        private set
+        {
+            // Checkpoints can patch the wire dictionary without reloading the ZIP ranges.
+            if (contentVersion != value) PackageIndex = null;
+            contentVersion = value;
+        }
+    }
     private DocumentAuthorizationBinding? policy;
     private string? path;
     internal long Sequence { get; private set; }
@@ -444,14 +466,20 @@ internal sealed partial class OcsRoom
         deadlines.Clear();
         stagedBytes = stagedCount = 0;
         ClearAlternates();
-        if (!keepManifest) ReleaseManifest();
+        // A retained manifest keeps its base version until Restore reads the next one.
+        if (!keepManifest)
+        {
+            ReleaseManifest();
+            PackageIndex = null;
+            ContentVersion = 0;
+        }
         pendingSince = lastWordEdit = null;
         history.Clear();
         excelBase = null;
         lastRevision = indexSavedRevision = null;
         Sequence = HostSequence = 0;
         Id = "";
-        Generation = ContentVersion = 0;
+        Generation = 0;
         path = null;
         policy = null;
         ClearJournal();

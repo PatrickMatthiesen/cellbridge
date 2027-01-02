@@ -11,10 +11,11 @@ internal static class OneNoteOnlinePackage
 {
     private static ReadOnlySpan<byte> SignatureV1 => "CellBridge\0ONESTORE\x01"u8;
     private static ReadOnlySpan<byte> SignatureV2 => "CellBridge\0ONESTORE\x02"u8;
-    private const int V2HeaderLength = 20 + 4 + 4; // signature + metadataLength + blobCount
+    private static ReadOnlySpan<byte> SignatureV3 => "CellBridge\0ONESTORE\x03"u8;
+    private const int DirectoryHeaderLength = 20 + 4 + 4; // signature + metadataLength + blobCount
 
     internal static bool Matches(ReadOnlySpan<byte> file) =>
-        file.StartsWith(SignatureV2) || file.StartsWith(SignatureV1);
+        file.StartsWith(SignatureV3) || file.StartsWith(SignatureV2) || file.StartsWith(SignatureV1);
 
     internal readonly record struct BlobSegment(bool FromPrevious, long PreviousOffset, int Length, ReadOnlyMemory<byte> Literal);
 
@@ -39,7 +40,8 @@ internal static class OneNoteOnlinePackage
     {
         var deferred = candidate.DeferredBlobs;
         var metaElements = new List<DataElement>();
-        var blobItems = new List<(ExGuid Id, SerialNumber Serial, bool FromPrevious, long PrevOffset, int Length, byte[] Sha256, byte[]? Literal)>();
+        var blobItems = new List<(ExGuid Id, SerialNumber Serial, bool FromPrevious, long PrevOffset, int Length,
+            byte[] Sha256, int FileDataOffset, byte[]? Literal)>();
 
         foreach (var element in candidate.OwnedElements)
         {
@@ -47,13 +49,14 @@ internal static class OneNoteOnlinePackage
             {
                 if (deferred.TryGetValue(element.DataElementExtendedGuid, out var info))
                 {
-                    blobItems.Add((info.Id, info.SerialNumber, true, info.PayloadOffset, info.PayloadLength, info.Sha256, null));
+                    blobItems.Add((info.Id, info.SerialNumber, true, info.PayloadOffset, info.PayloadLength,
+                        info.Sha256, info.FileDataOffset, null));
                 }
                 else
                 {
                     var data = element.Data ?? throw new InvalidDataException("Missing OneNote BLOB payload.");
                     blobItems.Add((element.DataElementExtendedGuid, element.SerialNumber, false, 0, data.Length,
-                        SHA256.HashData(data), data));
+                        SHA256.HashData(data), ReadFileDataOffset(element), data));
                 }
             }
             else
@@ -74,7 +77,7 @@ internal static class OneNoteOnlinePackage
         new DataElementPackage { DataElements = metaElements }.Serialize(metaPrefix);
         var metaPrefixBytes = metaPrefix.ToArray();
 
-        // Measure directory length: each entry has ExGuid + SerialNumber + int64 offset + int32 length + 32-byte sha256.
+        // Each entry records its identity, envelope bounds, envelope digest and relative file data offset.
         var dirSizer = new BinaryWriterEx();
         foreach (var item in blobItems)
         {
@@ -83,15 +86,16 @@ internal static class OneNoteOnlinePackage
             dirSizer.WriteInt64(0);
             dirSizer.WriteInt32(item.Length);
             dirSizer.WriteBytes(item.Sha256);
+            dirSizer.WriteInt32(item.FileDataOffset);
         }
         int metadataLength = checked(metaPrefixBytes.Length + dirSizer.Length);
-        long blobCursor = checked((long)V2HeaderLength + metadataLength);
+        long blobCursor = checked((long)DirectoryHeaderLength + metadataLength);
 
-        var headerAndMetadata = GC.AllocateUninitializedArray<byte>(checked(V2HeaderLength + metadataLength));
-        SignatureV2.CopyTo(headerAndMetadata);
+        var headerAndMetadata = GC.AllocateUninitializedArray<byte>(checked(DirectoryHeaderLength + metadataLength));
+        SignatureV3.CopyTo(headerAndMetadata);
         BinaryPrimitives.WriteInt32LittleEndian(headerAndMetadata.AsSpan(20), metadataLength);
         BinaryPrimitives.WriteInt32LittleEndian(headerAndMetadata.AsSpan(24), blobItems.Count);
-        metaPrefixBytes.CopyTo(headerAndMetadata, V2HeaderLength);
+        metaPrefixBytes.CopyTo(headerAndMetadata, DirectoryHeaderLength);
 
         var dirWriter = new BinaryWriterEx();
         var segments = new BlobSegment[blobItems.Count];
@@ -103,6 +107,7 @@ internal static class OneNoteOnlinePackage
             dirWriter.WriteInt64(blobCursor);
             dirWriter.WriteInt32(item.Length);
             dirWriter.WriteBytes(item.Sha256);
+            dirWriter.WriteInt32(item.FileDataOffset);
             segments[i] = item.FromPrevious
                 ? new(true, item.PrevOffset, item.Length, default)
                 : new(false, 0, item.Length, item.Literal!);
@@ -111,8 +116,23 @@ internal static class OneNoteOnlinePackage
         var dirBytes = dirWriter.ToArray();
         if (dirBytes.Length != dirSizer.Length)
             throw new InvalidOperationException("OneNote BLOB directory length mismatch.");
-        dirBytes.CopyTo(headerAndMetadata, V2HeaderLength + metaPrefixBytes.Length);
+        dirBytes.CopyTo(headerAndMetadata, DirectoryHeaderLength + metaPrefixBytes.Length);
         return new DeltaPlan(headerAndMetadata, segments, blobCursor);
+    }
+
+    private static int ReadFileDataOffset(DataElement element)
+    {
+        try
+        {
+            var (bodyOffset, body) = IndexedGraphRecords.ReadBlobSlice(element);
+            return Compact64bitInt.TryDecode(body.Span, out ulong length, out int prefix) && length == (ulong)(body.Length - prefix)
+                ? checked(bodyOffset + prefix)
+                : -1;
+        }
+        catch (EndOfStreamException ex)
+        {
+            throw new InvalidDataException("Incomplete OneNote BLOB envelope.", ex);
+        }
     }
 
     internal static async ValueTask<(OneNoteOnlineStore Store, int[] ChunkBoundaries)> ReadWithBoundariesAsync(
@@ -129,7 +149,7 @@ internal static class OneNoteOnlinePackage
         return store;
     }
 
-    /// <summary>Reads only the metadata section and BLOB directory of a v2 OneNote package
+    /// <summary>Reads only the metadata section and BLOB directory of a OneNote package with a directory
     /// without fetching untouched attachment BLOBs from <see cref="ChunkMapStream"/>.</summary>
     internal static async ValueTask<OneNoteOnlineStore> ReadMetadataAsync(Stream input, string extension,
         StorageLimits limits, CancellationToken ct)
@@ -148,7 +168,9 @@ internal static class OneNoteOnlinePackage
         if (!SHA256.HashData(bytes).AsSpan().SequenceEqual(info.Sha256))
             throw new StorageCorruptionException("OneNote attachment BLOB content disagrees with its recorded digest.");
         var element = new DataElement(DataElementType.ObjectDataBLOBDataElementData, info.Id, info.SerialNumber) { Data = bytes };
-        _ = IndexedGraphRecords.ReadBlobView(element);
+        int fileDataOffset = ReadFileDataOffset(element);
+        if (info.FileDataOffset >= 0 && fileDataOffset != info.FileDataOffset)
+            throw new StorageCorruptionException("OneNote BLOB file data offset disagrees with its directory entry.");
         return element;
     }
 
@@ -160,11 +182,12 @@ internal static class OneNoteOnlinePackage
             throw new InvalidDataException("Expected an online OneNote section or table of contents.");
 
         input.Position = 0;
-        var probe = new byte[Math.Min((int)input.Length, V2HeaderLength)];
+        var probe = new byte[Math.Min((int)input.Length, DirectoryHeaderLength)];
         await input.ReadExactlyAsync(probe, ct);
 
-        if (probe.AsSpan().StartsWith(SignatureV2))
-            return await ReadV2Async(input, probe, extension, limits, loadBlobs, ct);
+        bool hasFileDataOffsets = probe.AsSpan().StartsWith(SignatureV3);
+        if (hasFileDataOffsets || probe.AsSpan().StartsWith(SignatureV2))
+            return await ReadWithDirectoryAsync(input, probe, extension, limits, loadBlobs, hasFileDataOffsets, ct);
         if (!probe.AsSpan().StartsWith(SignatureV1))
             throw new InvalidDataException("Invalid OneNote online package.");
 
@@ -188,16 +211,17 @@ internal static class OneNoteOnlinePackage
         catch (EndOfStreamException e) { throw new InvalidDataException("Incomplete OneNote package.", e); }
     }
 
-    private static async ValueTask<(OneNoteOnlineStore Store, int[] Boundaries)> ReadV2Async(
-        Stream input, byte[] header, string extension, StorageLimits limits, bool loadBlobs, CancellationToken ct)
+    private static async ValueTask<(OneNoteOnlineStore Store, int[] Boundaries)> ReadWithDirectoryAsync(
+        Stream input, byte[] header, string extension, StorageLimits limits, bool loadBlobs, bool hasFileDataOffsets,
+        CancellationToken ct)
     {
-        if (header.Length < V2HeaderLength)
-            throw new InvalidDataException("Incomplete OneNote v2 package header.");
+        if (header.Length < DirectoryHeaderLength)
+            throw new InvalidDataException("Incomplete OneNote package header.");
         int metadataLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(20));
         int blobCount = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(24));
         if (metadataLength <= 0 || blobCount < 0 || blobCount > limits.MaxGraphElements ||
-            (long)V2HeaderLength + metadataLength > input.Length)
-            throw new InvalidDataException("Invalid OneNote v2 package bounds.");
+            (long)DirectoryHeaderLength + metadataLength > input.Length)
+            throw new InvalidDataException("Invalid OneNote package bounds.");
 
         var metaBytes = GC.AllocateUninitializedArray<byte>(metadataLength);
         await input.ReadExactlyAsync(metaBytes, ct);
@@ -207,9 +231,9 @@ internal static class OneNoteOnlinePackage
             var index = ExGuid.Deserialize(reader);
             var package = DataElementPackage.Deserialize(reader);
             if (package.DataElements.Any(e => e.DataElementType == DataElementType.ObjectDataBLOBDataElementData))
-                throw new InvalidDataException("OneNote v2 metadata section cannot contain inline BLOB elements.");
+                throw new InvalidDataException("OneNote metadata section cannot contain inline BLOB elements.");
 
-            long expectedOffset = (long)V2HeaderLength + metadataLength;
+            long expectedOffset = (long)DirectoryHeaderLength + metadataLength;
             var deferred = new Dictionary<ExGuid, GenericPartitionGraphSnapshot.DeferredBlobInfo>(blobCount);
             var boundaries = new List<int>(blobCount + 1);
             if (blobCount > 0 && expectedOffset <= int.MaxValue)
@@ -222,17 +246,19 @@ internal static class OneNoteOnlinePackage
                 long offset = reader.ReadInt64();
                 int length = reader.ReadInt32();
                 var sha = reader.ReadBytes(SHA256.HashSizeInBytes);
-                if (id.IsNull || offset != expectedOffset || length < 0 || length > input.Length - offset)
-                    throw new InvalidDataException("Invalid OneNote v2 BLOB directory entry.");
-                var info = new GenericPartitionGraphSnapshot.DeferredBlobInfo(id, serial, offset, length, sha);
+                int fileDataOffset = hasFileDataOffsets ? reader.ReadInt32() : -1;
+                if (id.IsNull || offset != expectedOffset || length < 0 || length > input.Length - offset ||
+                    fileDataOffset < -1 || fileDataOffset > length)
+                    throw new InvalidDataException("Invalid OneNote BLOB directory entry.");
+                var info = new GenericPartitionGraphSnapshot.DeferredBlobInfo(id, serial, offset, length, sha, fileDataOffset);
                 if (!deferred.TryAdd(id, info))
-                    throw new InvalidDataException("Duplicate OneNote v2 BLOB directory entry.");
+                    throw new InvalidDataException("Duplicate OneNote BLOB directory entry.");
                 expectedOffset = checked(offset + length);
                 if (expectedOffset <= int.MaxValue && expectedOffset < input.Length)
                     boundaries.Add((int)expectedOffset);
             }
             if (reader.Remaining != 0 || expectedOffset != input.Length)
-                throw new InvalidDataException("Unexpected or missing data in OneNote v2 package.");
+                throw new InvalidDataException("Unexpected or missing data in OneNote package.");
 
             GenericPartitionGraphSnapshot graph;
             if (!loadBlobs || blobCount == 0)
@@ -252,9 +278,12 @@ internal static class OneNoteOnlinePackage
                     await input.ReadExactlyAsync(blobData, ct);
                     SHA256.HashData(blobData, actualHash);
                     if (!actualHash.AsSpan().SequenceEqual(info.Sha256))
-                        throw new InvalidDataException("OneNote v2 BLOB payload disagrees with its directory digest.");
-                    allElements.Add(new(DataElementType.ObjectDataBLOBDataElementData, info.Id, info.SerialNumber)
-                        { Data = blobData });
+                        throw new InvalidDataException("OneNote BLOB payload disagrees with its directory digest.");
+                    var element = new DataElement(DataElementType.ObjectDataBLOBDataElementData, info.Id, info.SerialNumber)
+                        { Data = blobData };
+                    if (info.FileDataOffset >= 0 && ReadFileDataOffset(element) != info.FileDataOffset)
+                        throw new InvalidDataException("OneNote BLOB file data offset disagrees with its directory entry.");
+                    allElements.Add(element);
                 }
                 graph = GenericPartitionGraphSnapshot.CreateOnlineOwned(allElements, index, limits.GraphTraversalLimits());
             }

@@ -13,7 +13,8 @@ public sealed record RevisionRootReference(ExGuid Root, ExGuid Object);
 /// </summary>
 public sealed class GenericPartitionGraphSnapshot
 {
-    internal sealed record DeferredBlobInfo(ExGuid Id, SerialNumber SerialNumber, long PayloadOffset, int PayloadLength, byte[] Sha256);
+    internal sealed record DeferredBlobInfo(ExGuid Id, SerialNumber SerialNumber, long PayloadOffset, int PayloadLength,
+        byte[] Sha256, int FileDataOffset = -1);
 
     private readonly Dictionary<ExGuid, DataElement> _elements = new();
     private readonly Dictionary<CellId, ExGuid> _cellMappings = new();

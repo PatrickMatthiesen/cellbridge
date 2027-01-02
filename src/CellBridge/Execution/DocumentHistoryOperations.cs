@@ -180,6 +180,12 @@ public sealed partial class CellBridgeDocumentService
                     mapping.Revision is null ? null : IndexedDocumentGraph.Capture(mapping.Revision))).ToImmutableArray();
                 var preparation = await provider.Documents.PrepareSaveAsync(resourceId,
                     new(before.Kind, operation, keys) { IncludeBindings = true, IncludeCatalog = true }, cancellationToken) ?? throw MissingDocument();
+                if (preparation.Receipt is not null)
+                {
+                    if (await RestoreReplayAsync(cancellationToken) is { } acceptedRestore) return acceptedRestore;
+                    plans.Clear();
+                    break;
+                }
                 if (preparation.Control.Head.StateVersion != current.Head.StateVersion) { plans.Clear(); break; }
                 var request = new FsshttpbCellSubRequest(RequestTypes.PutChanges)
                 { RequestId = 1, Data = new PutChangesSubRequestData { StorageIndex = proposedIndex, ExpectedStorageIndex = expectedIndex } };

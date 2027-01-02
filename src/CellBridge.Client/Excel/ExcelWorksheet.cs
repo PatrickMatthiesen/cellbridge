@@ -19,6 +19,7 @@ internal sealed partial class ExcelWorksheet
     private readonly (int Min, int Max, uint Style)[] _columns;
     private readonly CellRange[] _merged;
     private (CellRange Range, string Type)[] _formulaRanges;
+    private int _formulaCellCount;
     private readonly bool _protected;
     private bool _hasImplicitCoordinates;
     private (CellRange Range, uint HeaderRows)[]? _tableHeaders;
@@ -66,6 +67,8 @@ internal sealed partial class ExcelWorksheet
                 _package.Charge(40);
                 cells.Add(column, cell);
                 var formula = cell.Element(S + "f");
+                if (formula is not null)
+                    _formulaCellCount++;
                 if ((string?)formula?.Attribute("ref") is { } range && (string?)formula.Attribute("t") is { } type)
                 {
                     ranges.Add((CellRange.Parse(range), type));
@@ -803,6 +806,30 @@ internal sealed partial class ExcelWorksheet
         return false;
     }
 
+    internal bool HasFormulaCells => _formulaCellCount > 0 || _formulaRanges.Length > 0;
+
+    internal bool HasCalculatedFormulaRanges => _plainEditing is { } plain
+        ? plain.Calculated.Length > 0
+        : _formulaRanges.Any(formula => formula.Type is "array" or "dataTable");
+
+    internal IEnumerable<CellAddress> FormulaCells()
+    {
+        var remaining = _formulaCellCount;
+        if (remaining == 0)
+            yield break;
+        foreach (var (row, contents) in _rows)
+        {
+            foreach (var (column, cell) in contents.Cells)
+            {
+                if (cell.Element(S + "f") is null)
+                    continue;
+                yield return new CellAddress(row, column);
+                if (--remaining == 0)
+                    yield break;
+            }
+        }
+    }
+
     internal bool InvalidateFormulaCaches()
     {
         var changed = false;
@@ -810,20 +837,31 @@ internal sealed partial class ExcelWorksheet
         {
             foreach (var (column, cell) in contents.Cells)
             {
-                if (cell.Element(S + "f") is null && !IsCalculatedCell(new CellAddress(row, column)))
-                    continue;
-                var value = cell.Element(S + "v");
-                var inline = cell.Element(S + "is");
-                var type = cell.Attribute("t");
-                if (value is null && inline is null && type is null)
-                    continue;
-                value?.Remove();
-                inline?.Remove();
-                type?.Remove();
-                changed = true;
+                if (cell.Element(S + "f") is not null || IsCalculatedCell(new CellAddress(row, column)))
+                    changed |= ClearFormulaCache(cell);
             }
         }
         return changed;
+    }
+
+    internal bool InvalidateFormulaCaches(IReadOnlySet<CellAddress> targets)
+    {
+        var changed = false;
+        foreach (var address in targets)
+            if (Find(address) is { } cell && (cell.Element(S + "f") is not null || IsCalculatedCell(address)))
+                changed |= ClearFormulaCache(cell);
+        return changed;
+    }
+
+    private static bool ClearFormulaCache(XElement cell)
+    {
+        var value = cell.Element(S + "v");
+        var inline = cell.Element(S + "is");
+        var type = cell.Attribute("t");
+        value?.Remove();
+        inline?.Remove();
+        type?.Remove();
+        return value is not null || inline is not null || type is not null;
     }
 
     internal string EffectiveStyle(CellAddress address) => _package.Styles.Signature(Style(address, Find(address)));
@@ -1075,6 +1113,8 @@ internal sealed partial class ExcelWorksheet
     private void Write(CellAddress address, ExcelCellValue value)
     {
         var cell = GetOrCreateCell(address, out var row);
+        if (cell.Element(S + "f") is not null)
+            _formulaCellCount--;
         cell.Elements().Where(element => element.Name == S + "v" || element.Name == S + "f" || element.Name == S + "is").Remove();
         cell.SetAttributeValue("t", null);
         switch (value.Type)
@@ -1093,6 +1133,7 @@ internal sealed partial class ExcelWorksheet
                 break;
             case ExcelCellType.Formula:
                 cell.AddFirst(new XElement(S + "f", value.RawValue));
+                _formulaCellCount++;
                 break;
             case ExcelCellType.Boolean:
                 cell.SetAttributeValue("t", "b");

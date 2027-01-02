@@ -1,15 +1,18 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Http;
+using Xunit.Abstractions;
 using static CellBridge.Tests.GraphFixture;
 using static CellBridge.Tests.OneNoteEditFixture;
 
 namespace CellBridge.Storage.Tests;
 
 [Collection("PostgreSQL")]
-public sealed class OneNoteSynchronizationTests
+public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
 {
     [Theory]
     [InlineData(true)]
@@ -202,6 +205,42 @@ public sealed class OneNoteSynchronizationTests
     }
 
     [Fact]
+    public async Task OnlinePackageValidatesFileDataOffsetAndReadsV2Directory()
+    {
+        var limits = new StorageLimits();
+        var section = OneNoteOnlineFactory.CreateSection("Notes.one");
+        var body = new BinaryWriterEx();
+        new BinaryItem("attachment"u8.ToArray()).Serialize(body);
+        var blob = StorageManifestBuilder.BuildObjectDataBlobDataElement(NewId(), SerialNumber.Null, body.ToArray());
+        var graph = GenericPartitionGraphSnapshot.Create(section.Elements.Append(blob), section.StorageIndex);
+        var bytes = OneNoteOnlinePackage.Encode(graph);
+        int metadataLength = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(20));
+        int blobStart = 28 + metadataLength;
+        int offsetField = blobStart - sizeof(int);
+        int fileDataOffset = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offsetField));
+        Assert.Equal("attachment"u8.ToArray(), bytes[(blobStart + fileDataOffset)..]);
+        using var source = new MemoryStream(bytes, writable: false);
+
+        var legacy = bytes[..offsetField].Concat(bytes[blobStart..]).ToArray();
+        legacy[19] = 2;
+        BinaryPrimitives.WriteInt32LittleEndian(legacy.AsSpan(20), metadataLength - sizeof(int));
+        int payloadOffsetField = offsetField - SHA256.HashSizeInBytes - sizeof(int) - sizeof(long);
+        BinaryPrimitives.WriteInt64LittleEndian(legacy.AsSpan(payloadOffsetField), blobStart - sizeof(int));
+        using var legacySource = new MemoryStream(legacy, writable: false);
+        var v2 = await OneNoteOnlinePackage.ReadMetadataAsync(legacySource, ".one", limits, default);
+        Assert.Null(v2.Graph.Elements.Single(element => element.DataElementExtendedGuid.Equals(blob.DataElementExtendedGuid)).Data);
+        var full = await OneNoteOnlinePackage.ReadAsync(legacySource, ".one", limits, default);
+        Assert.Equal(blob.Data, full.Graph.Elements.Single(element => element.DataElementExtendedGuid.Equals(blob.DataElementExtendedGuid)).Data);
+
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(offsetField), blob.Data!.Length + 1);
+        await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            await OneNoteOnlinePackage.ReadMetadataAsync(source, ".one", limits, default));
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(offsetField), fileDataOffset + 1);
+        await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            await OneNoteOnlinePackage.ReadAsync(source, ".one", limits, default));
+    }
+
+    [Fact]
     public async Task HeavyAttachmentSectionKeepsHeaderQueryDeltaQueryAndPageEditBoundedToTouchedBytes()
     {
         const int blobCount = 10;
@@ -339,33 +378,49 @@ public sealed class OneNoteSynchronizationTests
         Assert.True(counting.BytesRead < 256 * 1024, $"Small OneNote page edit read {counting.BytesRead} bytes on a 10 MiB .one section.");
         Assert.True(counting.BytesWritten < 256 * 1024, $"Small OneNote page edit wrote {counting.BytesWritten} bytes on a 10 MiB .one section.");
 
-        // 4) Full read, standalone export, and recovery verification must succeed intact.
-        var fullStore = await service.ReadOneNoteFileAsync(new DocumentIdentity.Resource(head.ResourceId), null, TestActor.Value);
-        Assert.Equal(Properties([], [], (0x1C001C22, Atom("Edited text"))),
-            fullStore.Graph.GetObjectPartitions(page, text).Single(p => p.Declaration.PartitionId == 1).Content);
+        // 4) Measure cold HEAD and range requests before reading the full attachment bodies.
         var identity = new DocumentIdentity.Resource(head.ResourceId);
-        var get = new DefaultHttpContext();
-        get.Request.Method = HttpMethods.Get;
-        using var standalone = new MemoryStream();
-        get.Response.Body = standalone;
-        await CellBridge.AspNetCore.DocumentDelivery.SendAsync(get, service, TestActor.Value, identity);
-        Assert.True(standalone.Length > blobCount * blobSize);
-
         counting.Reset();
         var metadata = new DefaultHttpContext();
         metadata.Request.Method = HttpMethods.Head;
-        await CellBridge.AspNetCore.DocumentDelivery.SendAsync(metadata, service, TestActor.Value, identity);
-        Assert.Equal(standalone.Length, metadata.Response.ContentLength);
-        Assert.Equal(get.Response.Headers.ETag, metadata.Response.Headers.ETag);
+        using var headBody = new MemoryStream();
+        metadata.Response.Body = headBody;
+        await CellBridge.AspNetCore.DocumentDelivery.SendAsync(metadata, new CellBridgeDocumentService(provider), TestActor.Value, identity);
+        Assert.Equal(StatusCodes.Status200OK, metadata.Response.StatusCode);
+        Assert.Equal(0, headBody.Length);
+        long headBytesRead = counting.BytesRead;
+        output.WriteLine($"Cold HEAD read {headBytesRead} storage bytes.");
+
+        counting.Reset();
         var range = new DefaultHttpContext();
         range.Request.Method = HttpMethods.Get;
         range.Request.Headers.Range = "bytes=65536-131071";
         using var body = new MemoryStream();
         range.Response.Body = body;
-        await CellBridge.AspNetCore.DocumentDelivery.SendAsync(range, service, TestActor.Value, identity);
+        await CellBridge.AspNetCore.DocumentDelivery.SendAsync(range, new CellBridgeDocumentService(provider), TestActor.Value, identity);
         Assert.Equal(StatusCodes.Status206PartialContent, range.Response.StatusCode);
+        Assert.Equal(65536, range.Response.ContentLength);
+        long rangeBytesRead = counting.BytesRead;
+        output.WriteLine($"Cold 64 KiB GET range read {rangeBytesRead} storage bytes.");
+
+        var get = new DefaultHttpContext();
+        get.Request.Method = HttpMethods.Get;
+        using var standalone = new MemoryStream();
+        get.Response.Body = standalone;
+        await CellBridge.AspNetCore.DocumentDelivery.SendAsync(get, service, TestActor.Value, identity);
+        Assert.Equal(StatusCodes.Status200OK, get.Response.StatusCode);
+        Assert.True(standalone.Length > blobCount * blobSize);
+        Assert.Equal(standalone.Length, get.Response.ContentLength);
+        Assert.Equal(standalone.Length, metadata.Response.ContentLength);
+        Assert.Equal(get.Response.Headers.ETag, metadata.Response.Headers.ETag);
+        Assert.Equal(get.Response.Headers.ETag, range.Response.Headers.ETag);
         Assert.Equal(standalone.GetBuffer().AsSpan(65536, 65536).ToArray(), body.ToArray());
-        Assert.Equal(0, counting.BytesRead);
+        Assert.InRange(headBytesRead, 1, 128 * 1024 - 1);
+        Assert.InRange(rangeBytesRead, blobSize, 2 * blobSize - 1);
+
+        var fullStore = await service.ReadOneNoteFileAsync(identity, null, TestActor.Value);
+        Assert.Equal(Properties([], [], (0x1C001C22, Atom("Edited text"))),
+            fullStore.Graph.GetObjectPartitions(page, text).Single(p => p.Declaration.PartitionId == 1).Content);
 
         // Upload a new BLOB before the revision records. The on-disk directory orders
         // BLOBs separately, but the acknowledgment must be byte-identical on retry.

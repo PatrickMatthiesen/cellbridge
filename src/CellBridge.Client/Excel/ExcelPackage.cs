@@ -526,6 +526,32 @@ internal sealed partial class ExcelPackage : IDisposable
 
     internal void MarkSheetChanged(uint sheetId) => MarkChanged(_sheets[sheetId].Path);
 
+    internal bool SheetPartMayContainFormulas(uint sheetId)
+    {
+        if (_worksheets.TryGetValue(sheetId, out var loaded))
+            return loaded.HasFormulaCells;
+
+        var path = SheetPath(sheetId);
+        using var stream = _zip.OpenPart(path);
+        using var reader = XmlReader.Create(stream, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            MaxCharactersInDocument = _zip.PartLength(path),
+        });
+        if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != "worksheet" ||
+            reader.NamespaceURI != S.NamespaceName)
+            throw new InvalidDataException($"'{path}' is not an OOXML worksheet part.");
+
+        while (reader.Read())
+        {
+            if (reader.Depth > _limits.MaxXmlDepth)
+                throw new InvalidDataException("The package XML exceeds the nesting limit.");
+            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "f" && reader.NamespaceURI == S.NamespaceName)
+                return true;
+        }
+        return false;
+    }
+
     internal void RequestRecalculation()
     {
         var workbook = Root(_workbookPart, S + "workbook");

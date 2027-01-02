@@ -436,6 +436,7 @@ public static class IndexedPartitionSavePreparer
                 long length = chunkMap.TotalLength;
                 string packageDigest = chunkMap.PackageDigest;
                 string? flatSha256 = validatedFile?.Sha256;
+                bool? ocsPresentationSupported = validatedFile?.ValidatedZip?.OcsPresentationSupported;
                 if (validatedFile is null)
                 {
                     if (head.Package.ZipIndexSha256 is not null && preparation.CurrentZipIndex is null)
@@ -447,6 +448,8 @@ public static class IndexedPartitionSavePreparer
                         zipIndex = await OfficePackageValidation.ValidateChunkedDocumentAsync(
                             chunkStream, head.Path, limits.MaxDocumentBytes, preparation.CurrentZipIndex,
                             cancellationToken, collectCollaborationIds, head.Package);
+                        if (collectCollaborationIds && head.Path.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase))
+                            ocsPresentationSupported = zipIndex.PresentationAliases.HasValue;
                         if (collectCollaborationIds && preparation.CurrentZipIndex is not null &&
                             head.Path.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase))
                             openWorkbook = () => new ChunkMapStream(chunkMap, content, limits.MaxObjectBytes, inMemoryElements);
@@ -550,6 +553,16 @@ public static class IndexedPartitionSavePreparer
                         zipIndex = zipIndex.ForRecordedDigest(recordedDigest);
                 }
                 var zipIndexDigest = recordedDigest ?? zipIndex?.ComputeDigest();
+                var presentationAliasesDigest = zipIndex?.ComputePresentationAliasesDigest(zipIndexDigest!);
+                var priorPackage = historicalPackage ?? head.Package;
+                if (ocsPresentationSupported is null && zipIndexDigest is not null &&
+                    priorPackage.PackageDigest == packageDigest && priorPackage.Length == length &&
+                    priorPackage.ZipIndexSha256 == zipIndexDigest)
+                {
+                    // A restore or same-package publication can retain the recorded eligibility.
+                    ocsPresentationSupported = priorPackage.OcsPresentationSupported;
+                    presentationAliasesDigest = priorPackage.ZipPresentationAliasesSha256;
+                }
                 packageDescriptor = new(head.ResourceId, head.LifecycleGeneration,
                     checked(head.LatestRevisionNumber + 1), DocumentPackage.CurrentReconstructionVersion,
                     packageRoot, length, packageDigest)
@@ -559,6 +572,8 @@ public static class IndexedPartitionSavePreparer
                     ZipCollaborationIdsSha256 = zipIndex is not null &&
                         (validatedFile?.ValidatedZip?.CollectsCollaborationIds ?? collectCollaborationIds)
                         ? zipIndex.ComputeCollaborationIdsDigest(zipIndexDigest!) : null,
+                    OcsPresentationSupported = ocsPresentationSupported,
+                    ZipPresentationAliasesSha256 = presentationAliasesDigest,
                     HostFileExtension = hostExtension,
                     IsOneNoteOnline = head.Package.IsOneNoteOnline,
                 };

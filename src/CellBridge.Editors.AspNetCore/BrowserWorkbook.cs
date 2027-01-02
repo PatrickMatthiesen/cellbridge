@@ -454,6 +454,7 @@ internal static partial class BrowserWorkbook
                 throw InputError("Save changes to the dropdown source separately before choosing a value.");
 
         var changed = false;
+        List<BrowserFormula.FormulaCell>? changedValueCells = persist ? [] : null;
         foreach (var (sheetId, sheetEdits) in edits)
         {
             var worksheet = calculator.GetWorksheet(sheetId);
@@ -474,6 +475,10 @@ internal static partial class BrowserWorkbook
 
             var normalizedCells = worksheet.NormalizeEditedSharedFormulas(values);
             var changedCells = worksheet.Apply(values, persist, exactNumbers.GetValueOrDefault(sheetId));
+            valuesChanged |= changedCells.Count > 0;
+            if (changedValueCells is not null)
+                foreach (var address in changedCells)
+                    changedValueCells.Add(new(sheetId, address));
             changedCells.UnionWith(normalizedCells);
             // Formula and chart previews use cell values and the original format metadata.
             // Still patch the stylesheet in memory to validate the edits and enforce style limits.
@@ -493,7 +498,6 @@ internal static partial class BrowserWorkbook
             }
             foreach (var address in changedCells)
                 effectiveEdits.Add(new(sheetId, address));
-            valuesChanged |= changedCells.Count > 0;
             changed = true;
         }
         if (!changed || !persist)
@@ -501,9 +505,7 @@ internal static partial class BrowserWorkbook
 
         if (valuesChanged)
         {
-            foreach (var sheet in workbook.ListSheets())
-                if (workbook.IsWorksheet(sheet.SheetId) && PlainWorksheet(workbook, sheet.SheetId).InvalidateFormulaCaches())
-                    workbook.MarkSheetChanged(sheet.SheetId);
+            InvalidateAffectedFormulaCaches(workbook, calculator, changedValueCells!);
             workbook.RequestRecalculation();
         }
         formats.Save();

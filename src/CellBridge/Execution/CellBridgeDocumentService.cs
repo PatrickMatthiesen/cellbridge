@@ -254,7 +254,8 @@ public sealed partial class CellBridgeDocumentService(StorageProvider provider, 
                             selectedKind == DocumentPartitionKind.FileContents ? expectedPackage : null,
                             includeKnownIndex: request.ProtocolVersion == 14, cancellationToken, querySpool);
                         state = query.State;
-                        retainQueryPayloads = queries.Append(query.Response, operation.Data as QueryChangesSubRequestData, cancellationToken);
+                        retainQueryPayloads = await queries.AppendAsync(query.Response,
+                            operation.Data as QueryChangesSubRequestData, cancellationToken);
                     }
                     catch (StorageQuotaExceededException ex) when (querySpool is not null)
                     {
