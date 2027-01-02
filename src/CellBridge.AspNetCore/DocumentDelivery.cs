@@ -2,8 +2,10 @@ using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Extensions;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Net.Http.Headers;
+using static CellBridge.FssHttpB.GenericPartitionGraphSnapshot.DeferredBlobInfo;
 
 namespace CellBridge.AspNetCore;
 
@@ -17,6 +19,7 @@ internal static class DocumentDelivery
         ReadOnlyMemory<byte> prefix = default;
         DocumentPackage? notebook = null;
         OneNoteStandaloneDocument? notebookExport = null;
+        (OneNoteDeferredOffsetCache Cache, string Key, Dictionary<ExGuid, int> Offsets)? pendingOffsets = null;
         int? exportError = null;
         DocumentDownload? download;
         var copies = revision is null && HttpMethods.IsGet(context.Request.Method) &&
@@ -39,6 +42,7 @@ internal static class DocumentDelivery
                     prefix = default;
                     notebook = null;
                     notebookExport = null;
+                    pendingOffsets = null;
                     exportError = null;
                 }
             }
@@ -86,6 +90,11 @@ internal static class DocumentDelivery
                 }
             }
         }
+        if (pendingOffsets is { } entry)
+        {
+            context.RequestAborted.ThrowIfCancellationRequested();
+            entry.Cache.Set(entry.Key, entry.Offsets);
+        }
         return Results.Empty;
 
         async ValueTask<(Stream? Copy, bool OpenBase)> OpenCopyAsync(DocumentHead head, CancellationToken ct)
@@ -125,15 +134,29 @@ internal static class DocumentDelivery
                     // Use the same byte representation for all ranges of this immutable revision.
                     var seedHex = notebook.ContentSha256 ?? notebook.PackageDigest;
                     var seed = new Guid(Convert.FromHexString(seedHex.AsSpan(0, 32)));
-                    if (store.Graph.DeferredBlobs.Count > 0 && content is ChunkMapStream chunkStream)
+                    var deferred = store.Graph.DeferredBlobs;
+                    if (deferred.Values.Any(info => info.FileDataOffset == UnknownFileDataOffset))
                     {
-                        var probes = store.Graph.DeferredBlobs.Values
-                            .Where(info => info.FileDataOffset < 0)
-                            .Select(info => (info.PayloadOffset,
-                                (long)Math.Min(OneNoteStandaloneWriter.DeferredBlobProbeSize, info.PayloadLength))).ToArray();
-                        if (probes.Length > 0) chunkStream.PlanBatchReads(probes);
+                        var offsetCache = context.RequestServices?.GetService<OneNoteDeferredOffsetCache>();
+                        string cacheKey = $"{notebook.PackageDigest}:{notebook.ContentSha256 ?? ""}";
+                        IReadOnlyDictionary<ExGuid, int>? knownOffsets = null;
+                        offsetCache?.TryGet(cacheKey, out knownOffsets);
+                        if (content is ChunkMapStream chunkStream)
+                        {
+                            var probes = deferred.Values
+                                .Where(info => info.FileDataOffset == UnknownFileDataOffset &&
+                                    (knownOffsets is null || !knownOffsets.ContainsKey(info.Id)))
+                                .Select(info => (info.PayloadOffset,
+                                    (long)Math.Min(OneNoteStandaloneWriter.DeferredBlobProbeSize, info.PayloadLength))).ToArray();
+                            if (probes.Length > 0) chunkStream.PlanBatchReads(probes);
+                        }
+                        // A cache miss records every unknown offset in this package.
+                        var probedOffsets = offsetCache is not null && knownOffsets is null ? new Dictionary<ExGuid, int>() : null;
+                        notebookExport = await OneNoteStandaloneWriter.BuildAsync(store, content, seed, knownOffsets, probedOffsets, ct);
+                        if (offsetCache is not null && probedOffsets is { Count: > 0 })
+                            pendingOffsets = (offsetCache, cacheKey, probedOffsets);
                     }
-                    notebookExport = await OneNoteStandaloneWriter.BuildAsync(store, content, seed, ct);
+                    else notebookExport = await OneNoteStandaloneWriter.BuildAsync(store, content, seed, ct);
                 }
                 catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
                 {
@@ -249,4 +272,21 @@ internal static class DocumentDelivery
             context.Response.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("attachment")
             { FileNameStar = Path.GetFileName(path) }.ToString();
     }
+}
+
+internal sealed class OneNoteDeferredOffsetCache : IDisposable
+{
+    private const int SizeLimit = 16 * 1024;
+    private readonly MemoryCache cache = new(new MemoryCacheOptions { SizeLimit = SizeLimit });
+
+    internal bool TryGet(string key, out IReadOnlyDictionary<ExGuid, int>? offsets) => cache.TryGetValue(key, out offsets);
+
+    internal void Set(string key, Dictionary<ExGuid, int> offsets)
+    {
+        int size = offsets.Count + 1;
+        if (size <= SizeLimit)
+            cache.Set(key, offsets, new MemoryCacheEntryOptions { Size = size, SlidingExpiration = TimeSpan.FromMinutes(10) });
+    }
+
+    public void Dispose() => cache.Dispose();
 }

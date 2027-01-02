@@ -1,6 +1,10 @@
+using System.IO.Compression;
 using System.IO.Packaging;
 using System.Text.Json;
 using System.Xml.Linq;
+using CellBridge.AspNetCore;
+using CellBridge.Storage.Abstractions;
+using CellBridge.Storage.InMemory;
 
 namespace CellBridge.FssHttp.Tests;
 
@@ -104,11 +108,16 @@ public sealed partial class OcsEndpointTests
 
             UpdatePart[] changes = [CreatePart(WireSlide, slide.ToString(SaveOptions.DisableFormatting))];
             var revision = baseline.GetProperty("NewRevisionId");
-            await StageAsync(scenario.Client, scenario.Ticket, scenario.Session, changes);
-            var accepted = await AcceptUpdateAsync(scenario.Client, scenario.Ticket, scenario.Session,
-                PresentationUpdate(revision, changes));
-            var saved = AssertNextRevision(revision, accepted);
-            Assert.True(JsonElement.DeepEquals(saved, SavedRevision(accepted)));
+            var save = await MeasureAsync(scenario, "PowerPoint slide checkpoint", async () =>
+            {
+                await StageAsync(scenario.Client, scenario.Ticket, scenario.Session, changes);
+                return await AcceptUpdateAsync(scenario.Client, scenario.Ticket, scenario.Session,
+                    PresentationUpdate(revision, changes));
+            });
+            var saved = AssertNextRevision(revision, save.Result);
+            Assert.True(JsonElement.DeepEquals(saved, SavedRevision(save.Result)));
+            Assert.Equal(0, save.Cost.MediaReads);
+            Assert.InRange(save.Cost.BytesRead, 0, 128 * 1024);
 
             var poll = JsonSerializer.Serialize(new
             {
@@ -127,37 +136,198 @@ public sealed partial class OcsEndpointTests
             Assert.Equal(0, polled.Cost.BytesWritten);
         }
 
-        private static byte[] CreatePresentationWithLargeSecondSlide()
+        [Fact]
+        public async Task PowerPoint_incremental_title_edit_preserves_aliases_without_reading_the_second_slide()
         {
-            using var bytes = new MemoryStream();
-            bytes.Write(CreateOcsPresentation());
-            bytes.Position = 0;
-            using (var package = Package.Open(bytes, FileMode.Open, FileAccess.ReadWrite))
-            {
-                var first = package.GetPart(new Uri("/" + PresentationSlide, UriKind.Relative));
-                var second = package.CreatePart(new Uri("/" + SecondPresentationSlide, UriKind.Relative),
-                    first.ContentType, CompressionOption.NotCompressed);
-                var layout = Assert.Single(first.GetRelationshipsByType(OfficeRelationships + "/slideLayout"));
-                second.CreateRelationship(layout.TargetUri, TargetMode.Internal, layout.RelationshipType, layout.Id);
+            var original = CreatePresentationWithLargeSecondSlide();
+            var edited = EditPresentation(original, package => EditSlide(package, PresentationSlide,
+                slide => Assert.Single(slide.Descendants(DrawingXml + "t")).Value = UpdatedTitle));
 
-                XDocument slide;
-                using (var input = first.GetStream(FileMode.Open, FileAccess.Read)) slide = XDocument.Load(input);
-                Assert.Single(slide.Descendants(Presentation2010Xml + "creationId")).SetAttributeValue("val", 0x11223344);
-                var text = new byte[768 * 1024];
-                new Random(2).NextBytes(text);
-                Assert.Single(slide.Descendants(DrawingXml + "t")).Value = Convert.ToBase64String(text);
-                using (var output = second.GetStream(FileMode.Create, FileAccess.Write)) slide.Save(output);
+            var aliases = await ValidatePresentationEditAsync(original, edited, trackSecondSlide: true);
+            Assert.Equal(WireSlide, aliases[PresentationSlide]);
+            Assert.Equal(SecondWireSlide, aliases[SecondPresentationSlide]);
+        }
+
+        [Fact]
+        public async Task PowerPoint_incremental_slide_addition_reuses_the_existing_slides_creation_ids()
+        {
+            const string thirdSlide = "ppt/slides/slide3.xml";
+            const string thirdWireSlide = "ppt/slides/slide_102_55667788.xml";
+            var original = CreatePresentationWithLargeSecondSlide();
+            var edited = EditPresentation(original, package => AddPresentationSlide(package,
+                thirdSlide, 258, 0x55667788, CompressionOption.Normal, "Third slide"));
+
+            var aliases = await ValidatePresentationEditAsync(original, edited, trackSecondSlide: true);
+            foreach (var (part, wire) in new[]
+            {
+                (PresentationSlide, WireSlide), (SecondPresentationSlide, SecondWireSlide), (thirdSlide, thirdWireSlide),
+            })
+            {
+                Assert.Equal(wire, aliases[part]);
+                Assert.Equal(OcsPresentationNames.RelationshipsPath(wire), aliases[OcsPresentationNames.RelationshipsPath(part)]);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PowerPoint_incremental_edit_revalidates_the_creation_id(bool removeCreationId)
+        {
+            var original = CreateOcsPresentation();
+            var edited = EditPresentation(original, package => EditSlide(package, PresentationSlide, slide =>
+            {
+                var creationId = Assert.Single(slide.Descendants(Presentation2010Xml + "creationId"));
+                if (removeCreationId) creationId.Remove();
+                else creationId.SetAttributeValue("val", 0x11223344);
+            }));
+
+            var aliases = await ValidatePresentationEditAsync(original, edited, supported: !removeCreationId);
+            if (!removeCreationId)
+            {
+                const string wire = "ppt/slides/slide_100_11223344.xml";
+                Assert.Equal(wire, aliases[PresentationSlide]);
+                Assert.Equal(OcsPresentationNames.RelationshipsPath(wire),
+                    aliases[OcsPresentationNames.RelationshipsPath(PresentationSlide)]);
+            }
+        }
+
+        [Fact]
+        public async Task PowerPoint_incremental_edit_rejects_a_creation_id_that_disagrees_with_the_wire_name()
+        {
+            var original = EditPresentation(CreateOcsPresentation(), package =>
+            {
+                var oldSlide = package.GetPart(new Uri("/" + PresentationSlide, UriKind.Relative));
+                var renamed = CreateSlideWithLayout(package, oldSlide, WireSlide, CompressionOption.Normal);
+                using (var input = oldSlide.GetStream(FileMode.Open, FileAccess.Read))
+                using (var output = renamed.GetStream(FileMode.Create, FileAccess.Write)) input.CopyTo(output);
 
                 var main = package.GetPart(new Uri("/ppt/presentation.xml", UriKind.Relative));
-                var relationship = main.CreateRelationship(PackUriHelper.GetRelativeUri(main.Uri, second.Uri),
-                    TargetMode.Internal, OfficeRelationships + "/slide");
-                XDocument presentation;
-                using (var input = main.GetStream(FileMode.Open, FileAccess.Read)) presentation = XDocument.Load(input);
-                presentation.Root!.Element(PresentationXml + "sldIdLst")!.Add(new XElement(PresentationXml + "sldId",
-                    new XAttribute("id", 257), new XAttribute(XName.Get("id", OfficeRelationships), relationship.Id)));
-                using (var output = main.GetStream(FileMode.Create, FileAccess.Write)) presentation.Save(output);
+                var relationship = Assert.Single(main.GetRelationshipsByType(OfficeRelationships + "/slide"));
+                main.DeleteRelationship(relationship.Id);
+                main.CreateRelationship(PackUriHelper.GetRelativeUri(main.Uri, renamed.Uri),
+                    TargetMode.Internal, OfficeRelationships + "/slide", relationship.Id);
+                package.DeletePart(oldSlide.Uri);
+            });
+            var edited = EditPresentation(original, package => EditSlide(package, WireSlide,
+                slide => Assert.Single(slide.Descendants(Presentation2010Xml + "creationId")).SetAttributeValue("val", 0x11223344)));
+
+            await ValidatePresentationEditAsync(original, edited, supported: false);
+        }
+
+        [Theory]
+        [InlineData("PPT/SLIDES/SLIDE_100_A1B2C3D4.XML")]
+        [InlineData("ppt/slides/_rels/slide_100_A1B2C3D4.xml.RELS")]
+        public async Task PowerPoint_incremental_edit_rejects_part_names_that_collide_with_existing_aliases(string collision)
+        {
+            var original = CreateOcsPresentation();
+            using var bytes = new MemoryStream();
+            bytes.Write(original);
+            bytes.Position = 0;
+            using (var zip = new ZipArchive(bytes, ZipArchiveMode.Update, leaveOpen: true))
+                zip.CreateEntry(collision);
+
+            await ValidatePresentationEditAsync(original, bytes.ToArray(), supported: false);
+        }
+
+        private static async Task<Dictionary<string, string>> ValidatePresentationEditAsync(
+            byte[] original, byte[] edited, bool supported = true, bool trackSecondSlide = false)
+        {
+            var content = new BatchContent(new InMemoryContentStore());
+            var provider = new StorageProvider(new InMemoryDocumentRepository(content), content);
+            var documents = new CellBridgeDocumentService(provider)
+            {
+                OfficeCollaborationOptions = new() { EnableOfficeCollaboration = true },
+            };
+            var head = Assert.IsType<DocumentHead>(await documents.CreateAsync(PresentationPath, original, TestActor.Value));
+            var fresh = Assert.IsType<DocumentHead>(await documents.CreateAsync("/shared/edited.pptx", edited, TestActor.Value));
+            Assert.Equal(true, head.Package.OcsPresentationSupported);
+            Assert.Equal(supported, fresh.Package.OcsPresentationSupported);
+            await using var parent = Assert.IsType<ChunkMapStream>(
+                await provider.OpenSelectedPackageAsync(head, head.Package, default));
+            await using var candidate = Assert.IsType<ChunkMapStream>(
+                await provider.OpenSelectedPackageAsync(fresh, fresh.Package, default));
+            var parentIndex = Assert.IsType<ValidatedZipIndex>(parent.ZipIndex);
+            var freshIndex = Assert.IsType<ValidatedZipIndex>(candidate.ZipIndex);
+            Assert.True(parentIndex.HasVerifiedPresentationAliases(head.Package));
+
+            if (trackSecondSlide)
+            {
+                var second = Assert.Single(freshIndex.Entries, entry => entry.FullName == SecondPresentationSlide);
+                long payloadStart = second.LocalHeaderOffset + second.LocalHeaderLength;
+                long payloadEnd = payloadStart + second.CompressedSize;
+                Assert.True(second.CompressedSize >= 768 * 1024);
+                content.MediaKeys = candidate.ChunkMap.Slices.Where(slice =>
+                    slice.StartOffset < payloadEnd && slice.StartOffset + slice.Length > payloadStart)
+                    .Select(slice => slice.ElementHandle.Key).ToHashSet(StringComparer.Ordinal);
+                Assert.NotEmpty(content.MediaKeys);
             }
+
+            var start = content.Snapshot();
+            var index = await OfficePackageValidation.ValidateChunkedDocumentAsync(candidate, PresentationPath,
+                provider.Limits.MaxDocumentBytes, parentIndex, default, collectCollaborationIds: true, parentPackage: head.Package);
+            if (trackSecondSlide)
+                Assert.Equal(0, (content.Snapshot() - start).MediaBytesRead);
+            Assert.Equal(supported, index.PresentationAliases.HasValue);
+            Assert.Equal(freshIndex.PresentationAliases?.ToArray(), index.PresentationAliases?.ToArray());
+            return index.ToPresentationAliasDictionary();
+        }
+
+        private static byte[] CreatePresentationWithLargeSecondSlide()
+        {
+            var text = new byte[768 * 1024];
+            new Random(2).NextBytes(text);
+            return EditPresentation(CreateOcsPresentation(), package => AddPresentationSlide(package, SecondPresentationSlide,
+                257, 0x11223344, CompressionOption.NotCompressed, Convert.ToBase64String(text)));
+        }
+
+        private static byte[] EditPresentation(byte[] original, Action<Package> edit)
+        {
+            using var bytes = new MemoryStream();
+            bytes.Write(original);
+            bytes.Position = 0;
+            using (var package = Package.Open(bytes, FileMode.Open, FileAccess.ReadWrite)) edit(package);
             return bytes.ToArray();
+        }
+
+        private static void EditSlide(Package package, string path, Action<XDocument> edit)
+        {
+            var part = package.GetPart(new Uri("/" + path, UriKind.Relative));
+            XDocument slide;
+            using (var input = part.GetStream(FileMode.Open, FileAccess.Read)) slide = XDocument.Load(input);
+            edit(slide);
+            using var output = part.GetStream(FileMode.Create, FileAccess.Write);
+            slide.Save(output);
+        }
+
+        private static PackagePart CreateSlideWithLayout(Package package, PackagePart source, string path,
+            CompressionOption compression)
+        {
+            var part = package.CreatePart(new Uri("/" + path, UriKind.Relative), source.ContentType, compression);
+            var layout = Assert.Single(source.GetRelationshipsByType(OfficeRelationships + "/slideLayout"));
+            part.CreateRelationship(layout.TargetUri, TargetMode.Internal, layout.RelationshipType, layout.Id);
+            return part;
+        }
+
+        private static void AddPresentationSlide(Package package, string path, uint id, uint creationId,
+            CompressionOption compression, string title)
+        {
+            var first = package.GetPart(new Uri("/" + PresentationSlide, UriKind.Relative));
+            var added = CreateSlideWithLayout(package, first, path, compression);
+
+            XDocument slide;
+            using (var input = first.GetStream(FileMode.Open, FileAccess.Read)) slide = XDocument.Load(input);
+            Assert.Single(slide.Descendants(Presentation2010Xml + "creationId")).SetAttributeValue("val", creationId);
+            Assert.Single(slide.Descendants(DrawingXml + "t")).Value = title;
+            using (var output = added.GetStream(FileMode.Create, FileAccess.Write)) slide.Save(output);
+
+            var main = package.GetPart(new Uri("/ppt/presentation.xml", UriKind.Relative));
+            var relationship = main.CreateRelationship(PackUriHelper.GetRelativeUri(main.Uri, added.Uri),
+                TargetMode.Internal, OfficeRelationships + "/slide");
+            XDocument presentation;
+            using (var input = main.GetStream(FileMode.Open, FileAccess.Read)) presentation = XDocument.Load(input);
+            presentation.Root!.Element(PresentationXml + "sldIdLst")!.Add(new XElement(PresentationXml + "sldId",
+                new XAttribute("id", id), new XAttribute(XName.Get("id", OfficeRelationships), relationship.Id)));
+            using (var output = main.GetStream(FileMode.Create, FileAccess.Write)) presentation.Save(output);
         }
     }
 }

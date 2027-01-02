@@ -332,18 +332,57 @@ internal static class OfficePackageValidation
             mappingParts.Sum(entry => entry.UncompressedBytes) > OcsPresentationNames.MappingExpandedLimit)
             return null;
 
-        if (parent is not null && parent.Count == entries.Count && parentIndex is not null && parentPackage is not null &&
-            parentIndex.HasVerifiedPresentationAliases(parentPackage) &&
+        bool unchanged = parent is not null && parent.Count == entries.Count &&
             entries.All(entry => parent.ContainsKey(entry.FullName)) &&
-            mappingParts.All(entry => parent[entry.FullName].UncompressedSha256 == entry.UncompressedSha256))
-            return parentIndex.PresentationAliases;
+            mappingParts.All(HasMatchingDigest);
+        if (unchanged && parentPackage?.OcsPresentationSupported == false &&
+            parent!.Values.All(entry => !OcsPresentationNames.IsPresentationMetadata(entry.FullName) ||
+                entry.UncompressedBytes <= OcsPresentationNames.PartUncompressedLimit) &&
+            parent.Values.Where(entry => OcsPresentationNames.IsMappingPart(entry.FullName))
+                .Sum(entry => entry.CompressedSize) <= OcsPresentationNames.MappingCompressedLimit)
+            return null;
+
+        var verifiedParent = parentIndex is not null && parentPackage is not null &&
+            parentIndex.HasVerifiedPresentationAliases(parentPackage) ? parentIndex : null;
+        if (unchanged && verifiedParent is not null)
+            return verifiedParent.PresentationAliases;
+
+        var names = entries.Select(entry => entry.FullName).ToHashSet(StringComparer.Ordinal);
+        var partsToRead = mappingParts;
+        Func<Func<string, Stream>, Dictionary<string, string>> build = open => OcsPresentationNames.Build(names, open, ct);
+        if (parent is not null && verifiedParent is not null)
+        {
+            var parentNames = parent.Keys.ToHashSet(StringComparer.Ordinal);
+            var parentAliases = verifiedParent.ToPresentationAliasDictionary();
+            if (CanUseUnchangedStructureFastPath(parentNames))
+            {
+                partsToRead = mappingParts.Where(entry => OcsPresentationNames.IsSlideOrLayoutPart(entry.FullName) &&
+                    !HasMatchingDigest(entry)).ToArray();
+                var changedPaths = partsToRead.Select(entry => entry.FullName).ToHashSet(StringComparer.Ordinal);
+                build = open => OcsPresentationNames.UpdateForUnchangedStructure(
+                    names, parentNames, parentAliases, changedPaths, open, ct);
+            }
+            else
+            {
+                var verifiedCreationIds = new Dictionary<string, uint>(StringComparer.Ordinal);
+                foreach (var entry in mappingParts)
+                {
+                    if (HasMatchingDigest(entry) &&
+                        OcsPresentationNames.TryParseWireIds(entry.FullName, parentAliases, out _, out uint creationId))
+                        verifiedCreationIds.Add(entry.FullName, creationId);
+                }
+                partsToRead = mappingParts.Where(entry => !verifiedCreationIds.ContainsKey(entry.FullName)).ToArray();
+                build = open => OcsPresentationNames.Build(names, open, ct,
+                    path => verifiedCreationIds.TryGetValue(path, out uint id) ? id : null);
+            }
+        }
 
         // The alias parser reads XML synchronously. Load only the bounded
         // mapping payloads asynchronously before giving it in-memory streams.
-        if (content is ChunkMapStream chunks)
-            chunks.PlanBatchReads(mappingParts.Select(entry => (PayloadOffset(entry), entry.CompressedSize)).ToArray());
-        var parts = new Dictionary<string, (byte[] Bytes, ushort Method)>(mappingParts.Length, StringComparer.Ordinal);
-        foreach (var entry in mappingParts)
+        if (partsToRead.Length != 0 && content is ChunkMapStream chunks)
+            chunks.PlanBatchReads(partsToRead.Select(entry => (PayloadOffset(entry), entry.CompressedSize)).ToArray());
+        var parts = new Dictionary<string, (byte[] Bytes, ushort Method)>(partsToRead.Length, StringComparer.Ordinal);
+        foreach (var entry in partsToRead)
         {
             ct.ThrowIfCancellationRequested();
             var bytes = new byte[(int)entry.CompressedSize];
@@ -351,10 +390,9 @@ internal static class OfficePackageValidation
             parts.Add(entry.FullName, (bytes, entry.CompressionMethod));
         }
 
-        var names = entries.Select(entry => entry.FullName).ToHashSet(StringComparer.Ordinal);
         try
         {
-            var aliases = OcsPresentationNames.Build(names, Open, ct);
+            var aliases = build(Open);
             if (aliases.Any(alias => alias.Key.Length > MaxCollaborationPartName ||
                 alias.Value.Length > MaxCollaborationPartName))
                 return null;
@@ -366,6 +404,19 @@ internal static class OfficePackageValidation
             // A valid Office file can lack the creation IDs needed for OCS.
             return null;
         }
+
+        bool HasMatchingDigest(ValidatedZipEntry entry) =>
+            parent is not null && parent.TryGetValue(entry.FullName, out var previous) &&
+            previous.UncompressedSha256 == entry.UncompressedSha256;
+
+        bool CanUseUnchangedStructureFastPath(IReadOnlySet<string> parentNames) =>
+            mappingParts.All(entry => !OcsPresentationNames.IsStructuralMappingPart(entry.FullName) ||
+                HasMatchingDigest(entry)) &&
+            parentNames.All(name => !(OcsPresentationNames.IsStructuralMappingPart(name) ||
+                OcsPresentationNames.IsNamingPart(name)) || names.Contains(name)) &&
+            names.All(name => (!OcsPresentationNames.IsNamingPart(name) || parentNames.Contains(name)) &&
+                (!OcsPresentationNames.TryGetSource(name, out string source) ||
+                    !OcsPresentationNames.IsNamingPart(source) || names.Contains(source)));
 
         Stream Open(string name)
         {

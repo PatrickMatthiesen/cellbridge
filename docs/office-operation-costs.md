@@ -265,21 +265,31 @@ participants. Concurrent cold requests share one load per package
 version. Each caller checks its grant and cursor again after the load.
 Canceling one request leaves the load available to other callers.
 
-For blob downloads, each host caches verified chunk maps and ZIP payload
-ranges by exact package version. The cache counts one unit per package,
-chunk slice and ZIP entry, up to 16,384 units. Entries expire after a
-minute without use. Each reply opens its own stream and verifies the
-requested content. The cache holds no package bytes. Both SQL providers
-read object metadata and chunks together for up to 64 content handles
-per command. The metadata side of the join filters the keys once.
-The reader checks length, ordinal order and the content digest. An
-empty object still needs a matching metadata row.
+Each active collaboration room retains the immutable verified package index
+(`OcsPackageIndex`) for its current package version and clears it on a
+checkpoint. Blob replies share that index. A reply opens the package to load
+an index when the room has no index for its selected version. Each reply
+opens its own stream and verifies the requested content. Both SQL providers
+read object metadata and chunks together for up to 64 content handles per
+command. The metadata side of the join filters the keys once. The reader
+checks length, ordinal order and the content digest. An empty object still
+needs a matching metadata row.
 
-PowerPoint discovery caches unsupported naming metadata by validated ZIP
-index digest. When `EnableOfficeCollaboration` is true, discovery parses
-the XML and validates the binary layout. The first opener of that version
-uses the saved layout to write the streams once. The cache holds at most
-16 parsed documents covering up to 4 MiB of uncompressed source XML.
+When `EnableOfficeCollaboration` is true, PowerPoint saves record OCS
+eligibility and verified wire aliases in the validated ZIP index. Discovery
+answers from package metadata without reading content. Incremental saves
+validate changed ZIP parts, read only changed mapping parts when the
+presentation reference graph is unchanged, and reuse verified creation IDs
+for unchanged slides and layouts. Legacy `.pptx`
+packages without recorded eligibility use a bounded per-host cache keyed
+by validated ZIP index digest. The cache retains verified aliases and
+deterministic rejections. A later request tries again after a transient
+failure.
+
+Word discovery parses the XML and validates the binary layout. The first
+opener of that version uses the saved layout to write the streams once.
+The cache holds at most 16 parsed documents covering up to 4 MiB of
+uncompressed source XML.
 Word can wait about 30 seconds before joining. The cache keeps prepared
 inputs for up to one minute of reuse before a join requires another read.
 The parsed models and layout indexes add managed memory.

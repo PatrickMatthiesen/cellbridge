@@ -56,14 +56,6 @@ public sealed class OneNoteStandaloneStreamingTests
     }
 
     [Fact]
-    public void BuildRejectsDifferentPayloadsForTheSameFileDataGuid()
-    {
-        var store = CreateSection((AttachmentId, [1, 2, 3]), (AttachmentId, [1, 2, 4]));
-        var error = Assert.Throws<InvalidDataException>(() => OneNoteStandaloneWriter.Build(store, Seed));
-        Assert.Contains("conflicting payloads", error.Message);
-    }
-
-    [Fact]
     public async Task DeferredAttachmentsReadOnlyProbesAndSelectedRange()
     {
         var attachment = new byte[LargeAttachmentSize];

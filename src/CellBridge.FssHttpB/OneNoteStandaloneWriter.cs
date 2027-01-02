@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using static CellBridge.FssHttpB.GenericPartitionGraphSnapshot.DeferredBlobInfo;
 
 namespace CellBridge.FssHttpB;
 
@@ -40,8 +41,13 @@ public static partial class OneNoteStandaloneWriter
 
     /// <summary>Builds a standalone revision store with byte ranges backed by the supplied BLOB source.</summary>
     /// <remarks>Keep the seekable source open and reserve its cursor for this build and each subsequent document read.</remarks>
-    public static async ValueTask<OneNoteStandaloneDocument> BuildAsync(OneNoteOnlineStore store, Stream? deferredBlobSource,
-        Guid versionSeed, CancellationToken cancellationToken = default)
+    public static ValueTask<OneNoteStandaloneDocument> BuildAsync(OneNoteOnlineStore store, Stream? deferredBlobSource,
+        Guid versionSeed, CancellationToken cancellationToken = default) =>
+        BuildAsync(store, deferredBlobSource, versionSeed, null, null, cancellationToken);
+
+    internal static async ValueTask<OneNoteStandaloneDocument> BuildAsync(OneNoteOnlineStore store, Stream? deferredBlobSource,
+        Guid versionSeed, IReadOnlyDictionary<ExGuid, int>? knownFileDataOffsets, Dictionary<ExGuid, int>? probedFileDataOffsets,
+        CancellationToken cancellationToken = default)
     {
         ValidateStore(store);
         cancellationToken.ThrowIfCancellationRequested();
@@ -51,7 +57,8 @@ public static partial class OneNoteStandaloneWriter
         if (deferredBlobSource is null)
             throw new InvalidOperationException("Standalone OneNote export requires a source for deferred BLOBs.");
 
-        var payloads = await ReadDeferredPayloadsAsync(deferred, deferredBlobSource, cancellationToken).ConfigureAwait(false);
+        var payloads = await ReadDeferredPayloadsAsync(deferred, deferredBlobSource, knownFileDataOffsets,
+            probedFileDataOffsets, cancellationToken).ConfigureAwait(false);
         var document = BuildCore(store, output, payloads, cancellationToken);
         await output.VerifyFileDataAsync(cancellationToken).ConfigureAwait(false);
         return document;
@@ -103,6 +110,7 @@ public static partial class OneNoteStandaloneWriter
     // Follow the directory order so a storage stream can batch the probes.
     private static async ValueTask<Dictionary<ExGuid, FileContent?>> ReadDeferredPayloadsAsync(
         IReadOnlyDictionary<ExGuid, GenericPartitionGraphSnapshot.DeferredBlobInfo> deferred, Stream source,
+        IReadOnlyDictionary<ExGuid, int>? knownFileDataOffsets, Dictionary<ExGuid, int>? probedFileDataOffsets,
         CancellationToken cancellationToken)
     {
         var payloads = new Dictionary<ExGuid, FileContent?>(deferred.Count);
@@ -112,10 +120,21 @@ public static partial class OneNoteStandaloneWriter
             foreach (var info in deferred.Values)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (info.FileDataOffset >= 0)
+                int effectiveOffset = info.FileDataOffset;
+                if (effectiveOffset == UnknownFileDataOffset && knownFileDataOffsets is not null &&
+                    knownFileDataOffsets.TryGetValue(info.Id, out int known))
+                    effectiveOffset = known;
+                if (effectiveOffset >= 0)
                 {
-                    payloads.Add(info.Id, new(default, info.PayloadLength - info.FileDataOffset,
-                        info.PayloadOffset + info.FileDataOffset, info));
+                    if (effectiveOffset > info.PayloadLength)
+                        throw new InvalidDataException("OneNote BLOB file data offset exceeds the envelope length.");
+                    payloads.Add(info.Id, new(default, info.PayloadLength - effectiveOffset,
+                        info.PayloadOffset + effectiveOffset, info));
+                    continue;
+                }
+                if (effectiveOffset == NotFileDataOffset)
+                {
+                    payloads.Add(info.Id, null);
                     continue;
                 }
 
@@ -132,8 +151,10 @@ public static partial class OneNoteStandaloneWriter
                 // Only rooted file data requires the BLOB body to be a Binary Item.
                 var valid = Compact64bitInt.TryDecode(reader.RemainingSpan, out ulong length, out int compactLength) &&
                     length == (ulong)(header.Length - compactLength);
+                int resolvedOffset = valid ? checked(reader.Position + compactLength) : NotFileDataOffset;
+                probedFileDataOffsets?.Add(info.Id, resolvedOffset);
                 payloads.Add(info.Id, valid
-                    ? new(default, checked((int)length), info.PayloadOffset + reader.Position + compactLength, info)
+                    ? new(default, info.PayloadLength - resolvedOffset, info.PayloadOffset + resolvedOffset, info)
                     : null);
             }
         }

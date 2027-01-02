@@ -31,30 +31,59 @@ internal static class OcsPresentationNames
         name == ContentTypes || name.EndsWith(".rels", StringComparison.Ordinal);
 
     internal static bool IsMappingPart(string name) =>
+        IsStructuralMappingPart(name) || IsSlideOrLayoutPart(name);
+
+    internal static bool IsSlideOrLayoutPart(string name) =>
+        IsPart(name, Slide.Prefix) || IsPart(name, Layout.Prefix);
+
+    internal static bool IsStructuralMappingPart(string name) =>
         name is Presentation or PresentationRelationships ||
-        IsPart(name, Slide.Prefix) || IsPart(name, Layout.Prefix) || IsPart(name, Master.Prefix) ||
+        IsPart(name, Master.Prefix) ||
         TryGetSource(name, out string source) && IsPart(source, Master.Prefix);
 
+    internal static bool IsNamingPart(string name) =>
+        IsSlideOrLayoutPart(name) || IsPart(name, Master.Prefix) || IsTheme(name);
+
+    internal static bool TryParseWireIds(string path, IReadOnlyDictionary<string, string> parentAliases,
+        out uint refId, out uint creationId)
+    {
+        refId = creationId = 0;
+        var kind = SlideOrLayoutKind(path);
+        if (kind is null) return false;
+
+        string wire = parentAliases.TryGetValue(path, out string? alias) ? alias : path;
+        if (!IsPart(wire, kind.Prefix)) return false;
+        var suffix = wire.AsSpan(kind.Prefix.Length);
+        if (suffix[0] != '_') return false;
+        var ids = suffix[1..^4];
+        int separator = ids.IndexOf('_');
+        return separator >= 0 &&
+            uint.TryParse(ids[..separator], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out refId) &&
+            uint.TryParse(ids[(separator + 1)..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out creationId) &&
+            suffix.SequenceEqual(WireSuffix(refId, creationId));
+    }
+
     internal static Dictionary<string, string> Build(
-        IReadOnlySet<string> names, Func<string, Stream> openXml, CancellationToken ct)
+        IReadOnlySet<string> names, Func<string, Stream> openXml, CancellationToken ct,
+        Func<string, uint?>? tryGetVerifiedCreationId = null)
     {
         ct.ThrowIfCancellationRequested();
-        var exactNames = new HashSet<string>(names, StringComparer.Ordinal);
-        var occupied = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
-        var aliases = new Dictionary<string, string>(StringComparer.Ordinal);
-        var mapped = new HashSet<string>(StringComparer.Ordinal);
-        if (occupied.Count != exactNames.Count)
-            throw new InvalidDataException("Ambiguous casing in PowerPoint part names.");
+        var mapping = new AliasBuilder(names);
 
-        var references = ReadPart(Presentation, "presentation", OpenMappingPart, ct).References;
+        var references = ReadPart(Presentation, "presentation", OpenPart, ct).References;
         var relationships = ReadRelationships(Presentation);
         foreach (var reference in references)
         {
             string path = ReferencedPart(Presentation, reference, relationships);
-            var part = ReadPart(path, reference.Kind.Element, OpenMappingPart, ct);
-            string suffix = RecordName(path, reference, part.CreationId);
-            if (reference.Kind != Master) continue;
+            if (reference.Kind != Master)
+            {
+                RecordName(path, reference);
+                continue;
+            }
 
+            var part = ReadPart(path, Master.Element, OpenPart, ct);
+            string suffix = WireSuffix(reference.Id, part.CreationId);
+            mapping.AddPart(path, Master.Prefix, suffix);
             var masterRelationships = ReadRelationships(path);
             bool hasTheme = false;
             foreach (var relationship in masterRelationships.Values)
@@ -62,39 +91,38 @@ internal static class OcsPresentationNames
                 if ((string?)relationship.Attribute("Type") != ThemeRelationship) continue;
                 if (hasTheme) throw new InvalidDataException($"'{path}' has multiple theme relationships.");
                 hasTheme = true;
-                AddPart(InternalTarget(path, relationship), ThemePrefix, suffix);
+                mapping.AddPart(InternalTarget(path, relationship), ThemePrefix, suffix);
             }
 
             foreach (var layout in part.References)
             {
                 string layoutPath = ReferencedPart(path, layout, masterRelationships);
-                var layoutPart = ReadPart(layoutPath, Layout.Element, OpenMappingPart, ct);
-                RecordName(layoutPath, layout, layoutPart.CreationId);
+                RecordName(layoutPath, layout);
             }
         }
 
-        foreach (string name in exactNames)
+        foreach (string name in mapping.Names)
         {
             ct.ThrowIfCancellationRequested();
             string part = TryGetSource(name, out string source) ? source : name;
-            if ((IsPart(part, Slide.Prefix) || IsPart(part, Master.Prefix) || IsPart(part, Layout.Prefix) ||
-                IsTheme(part)) && !mapped.Contains(part))
+            if (IsNamingPart(part) && !mapping.Mapped.Contains(part))
                 throw new InvalidDataException($"No supported PowerPoint naming relationship for '{name}'.");
         }
-        return aliases;
+        return mapping.Aliases;
 
-        Stream OpenMappingPart(string path)
+        void RecordName(string path, Reference reference)
         {
-            ct.ThrowIfCancellationRequested();
-            if (!exactNames.Contains(path) || !IsMappingPart(path))
-                throw new InvalidDataException($"Missing or unsupported PowerPoint metadata '{path}'.");
-            return openXml(path);
+            uint creationId = tryGetVerifiedCreationId?.Invoke(path) ??
+                ReadPart(path, reference.Kind.Element, OpenPart, ct).CreationId;
+            mapping.AddPart(path, reference.Kind.Prefix, WireSuffix(reference.Id, creationId));
         }
+
+        Stream OpenPart(string path) => OpenMappingPart(path, mapping.Names, openXml, ct);
 
         Dictionary<string, XElement> ReadRelationships(string path)
         {
             string name = RelationshipsPath(path);
-            using var stream = OpenMappingPart(name);
+            using var stream = OpenPart(name);
             var root = LoadMetadata(stream, name, Rel + "Relationships", ct);
             var result = new Dictionary<string, XElement>(StringComparer.Ordinal);
             foreach (var relationship in root.Elements(Rel + "Relationship"))
@@ -105,17 +133,72 @@ internal static class OcsPresentationNames
             }
             return result;
         }
+    }
 
-        string RecordName(string path, Reference reference, uint creationId)
+    // The verified parent supplies naming IDs when the reference graph is unchanged.
+    internal static Dictionary<string, string> UpdateForUnchangedStructure(IReadOnlySet<string> names,
+        IReadOnlySet<string> parentNames, IReadOnlyDictionary<string, string> parentAliases,
+        IReadOnlySet<string> changedSlideOrLayoutPaths, Func<string, Stream> openXml, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var mapping = new AliasBuilder(names);
+        foreach (var (path, wire) in parentAliases)
         {
-            string suffix = FormattableString.Invariant($"_{reference.Id:X}_{creationId:X}.xml");
-            AddPart(path, reference.Kind.Prefix, suffix);
-            return suffix;
+            ct.ThrowIfCancellationRequested();
+            if (changedSlideOrLayoutPaths.Contains(path) ||
+                TryGetSource(path, out string source) && changedSlideOrLayoutPaths.Contains(source))
+                continue;
+            mapping.AddAlias(path, wire);
         }
 
-        void AddPart(string path, string prefix, string suffix)
+        foreach (string path in changedSlideOrLayoutPaths)
         {
-            if (!IsPart(path, prefix) || !exactNames.Contains(path) || !mapped.Add(path))
+            ct.ThrowIfCancellationRequested();
+            var kind = SlideOrLayoutKind(path);
+            if (kind is null || !parentNames.Contains(path) ||
+                !TryParseWireIds(path, parentAliases, out uint refId, out _))
+                throw new InvalidDataException($"Missing, unsupported, or ambiguous PowerPoint part '{path}'.");
+            uint creationId = ReadPart(path, kind.Element, OpenPart, ct).CreationId;
+            mapping.AddPart(path, kind.Prefix, WireSuffix(refId, creationId));
+        }
+        return mapping.Aliases;
+
+        Stream OpenPart(string path) => OpenMappingPart(path, mapping.Names, openXml, ct);
+    }
+
+    private static PartKind? SlideOrLayoutKind(string path) =>
+        IsPart(path, Slide.Prefix) ? Slide : IsPart(path, Layout.Prefix) ? Layout : null;
+
+    private static string WireSuffix(uint refId, uint creationId) =>
+        FormattableString.Invariant($"_{refId:X}_{creationId:X}.xml");
+
+    private static Stream OpenMappingPart(string path, IReadOnlySet<string> names, Func<string, Stream> openXml,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!names.Contains(path) || !IsMappingPart(path))
+            throw new InvalidDataException($"Missing or unsupported PowerPoint metadata '{path}'.");
+        return openXml(path);
+    }
+
+    private sealed class AliasBuilder
+    {
+        private readonly HashSet<string> occupied;
+        internal HashSet<string> Names { get; }
+        internal HashSet<string> Mapped { get; } = new(StringComparer.Ordinal);
+        internal Dictionary<string, string> Aliases { get; } = new(StringComparer.Ordinal);
+
+        internal AliasBuilder(IReadOnlySet<string> names)
+        {
+            Names = new(names, StringComparer.Ordinal);
+            occupied = new(names, StringComparer.OrdinalIgnoreCase);
+            if (occupied.Count != Names.Count)
+                throw new InvalidDataException("Ambiguous casing in PowerPoint part names.");
+        }
+
+        internal void AddPart(string path, string prefix, string suffix)
+        {
+            if (!IsPart(path, prefix) || !Names.Contains(path) || !Mapped.Add(path))
                 throw new InvalidDataException($"Missing, unsupported, or ambiguous PowerPoint part '{path}'.");
 
             string wire = prefix + suffix;
@@ -128,11 +211,11 @@ internal static class OcsPresentationNames
             AddAlias(RelationshipsPath(path), RelationshipsPath(wire));
         }
 
-        void AddAlias(string path, string wire)
+        internal void AddAlias(string path, string wire)
         {
             if (!occupied.Add(wire))
                 throw new InvalidDataException($"PowerPoint naming collision at '{wire}'.");
-            aliases.Add(path, wire);
+            Aliases.Add(path, wire);
         }
     }
 
@@ -342,7 +425,7 @@ internal static class OcsPresentationNames
         return true;
     }
 
-    private static bool TryGetSource(string name, out string source)
+    internal static bool TryGetSource(string name, out string source)
     {
         source = "";
         if (name == "_rels/.rels") return true;

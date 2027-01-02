@@ -30,6 +30,45 @@ public sealed partial class OcsEndpointTests
             Assert.Equal(0, budget.ReservedBytes);
         }
 
+        [Fact]
+        public async Task Legacy_PowerPoint_caches_rejection_for_a_deck_without_creation_ids()
+        {
+            var backing = TestStorage.Memory();
+            var head = await CreateAsync(backing, 1, ".pptx", OfficeDocumentTemplates.CreatePowerPointPresentation(),
+                enableOfficeCollaboration: false);
+            Assert.Null(head.Package.OcsPresentationSupported);
+            var (storage, content) = TrackReads(backing);
+            using var package = new OcsPackage(storage, new());
+
+            Assert.False(await package.CanOpenAsync(head, default));
+            int reads = content.Reads;
+            Assert.True(reads > 0);
+            Assert.False(await package.CanOpenAsync(head, default));
+            Assert.Equal(reads, content.Reads);
+        }
+
+        [Fact]
+        public async Task Legacy_PowerPoint_manifest_reuses_discovered_aliases()
+        {
+            var backing = TestStorage.Memory();
+            var head = await CreateAsync(backing, 1, ".pptx", CreateOcsPresentation(), enableOfficeCollaboration: false);
+            Assert.Null(head.Package.OcsPresentationSupported);
+            var scratch = new OcsBlobBudget(capacity: 64 * 1024);
+            using var package = new OcsPackage(backing, new(), scratch);
+            Assert.True(await package.CanOpenAsync(head, default));
+            Assert.Equal(0, scratch.ReservedBytes);
+
+            // A second read of the mapping parts for alias discovery would need scratch pages.
+            var reserved = scratch.Rent(64 * 1024);
+            try
+            {
+                using var manifest = await package.ReadManifestAsync(head, default);
+                Assert.Contains(WireSlide, manifest.Entries.Keys);
+                Assert.DoesNotContain(PresentationSlide, manifest.Entries.Keys);
+            }
+            finally { scratch.Return(reserved); }
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
@@ -71,7 +110,7 @@ public sealed partial class OcsEndpointTests
             {
                 int reads = content.Reads;
                 Assert.True(await package.CanOpenAsync(head, CancellationToken.None));
-                Assert.True(content.Reads > reads);
+                Assert.Equal(reads, content.Reads);
             }
             Assert.Equal(0, scratch.ReservedBytes);
             package.Dispose();

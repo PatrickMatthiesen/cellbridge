@@ -5,6 +5,7 @@ using CellBridge.FssHttpB;
 using CellBridge.Storage;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit.Abstractions;
 using static CellBridge.Tests.GraphFixture;
 using static CellBridge.Tests.OneNoteEditFixture;
@@ -221,11 +222,7 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
         Assert.Equal("attachment"u8.ToArray(), bytes[(blobStart + fileDataOffset)..]);
         using var source = new MemoryStream(bytes, writable: false);
 
-        var legacy = bytes[..offsetField].Concat(bytes[blobStart..]).ToArray();
-        legacy[19] = 2;
-        BinaryPrimitives.WriteInt32LittleEndian(legacy.AsSpan(20), metadataLength - sizeof(int));
-        int payloadOffsetField = offsetField - SHA256.HashSizeInBytes - sizeof(int) - sizeof(long);
-        BinaryPrimitives.WriteInt64LittleEndian(legacy.AsSpan(payloadOffsetField), blobStart - sizeof(int));
+        var legacy = RemoveFileDataOffsets(bytes);
         using var legacySource = new MemoryStream(legacy, writable: false);
         var v2 = await OneNoteOnlinePackage.ReadMetadataAsync(legacySource, ".one", limits, default);
         Assert.Null(v2.Graph.Elements.Single(element => element.DataElementExtendedGuid.Equals(blob.DataElementExtendedGuid)).Data);
@@ -238,6 +235,146 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(offsetField), fileDataOffset + 1);
         await Assert.ThrowsAsync<InvalidDataException>(async () =>
             await OneNoteOnlinePackage.ReadAsync(source, ".one", limits, default));
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(offsetField), -2);
+        var loadError = await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            await OneNoteOnlinePackage.ReadAsync(source, ".one", limits, default));
+        Assert.Contains("file data offset disagrees", loadError.Message);
+
+        // Store the tampered package with matching chunk digests so the native
+        // query reaches the deferred BLOB offset validation.
+        var provider = StorageTestDocuments.Memory();
+        var prepared = await IndexedDocumentPublicationBuilder.CreateAsync(Guid.NewGuid(), "/tampered.bin", bytes,
+            DocumentSecurity.Create(TestActor.Value.Identity), provider.Content, provider.Limits);
+        var package = prepared.Head.Package with { IsOpaqueHostContent = false, IsOneNoteOnline = true, HostFileExtension = ".one" };
+        const string path = "/tampered.one";
+        var head = prepared.Head with { Path = path, PathKey = StorageIds.PathKey(path), Package = package };
+        Assert.True((await provider.Documents.CreateAsync(prepared with
+        {
+            Head = head,
+            InitialRevision = prepared.InitialRevision with { Package = package },
+        })).Created);
+        var queryError = await Assert.ThrowsAsync<StorageCorruptionException>(() => Query(new(provider), head, TestActor.Value));
+        Assert.Contains("file data offset disagrees", queryError.Message);
+    }
+
+    [Fact]
+    public async Task V3NonFileBlobDoesNotNeedAnExportProbe()
+    {
+        var section = OneNoteOnlineFactory.CreateSection("Notes.one");
+        var blob = StorageManifestBuilder.BuildObjectDataBlobDataElement(NewId(), SerialNumber.Null, [0, 1]);
+        var graph = GenericPartitionGraphSnapshot.Create(section.Elements.Append(blob), section.StorageIndex);
+        var bytes = OneNoteOnlinePackage.Encode(graph);
+        int blobStart = 28 + BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(20));
+        Assert.Equal(-2, BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(blobStart - sizeof(int))));
+        using var source = new MemoryStream(bytes, writable: false);
+        var limits = new StorageLimits();
+        await OneNoteOnlinePackage.ReadAsync(source, ".one", limits, default);
+        var store = await OneNoteOnlinePackage.ReadMetadataAsync(source, ".one", limits, default);
+        source.Position = 0;
+        var seed = Guid.NewGuid();
+        var standalone = await OneNoteStandaloneWriter.BuildAsync(store, source, seed);
+        Assert.Equal(0, source.Position);
+        Assert.Equal(OneNoteStandaloneWriter.Write(OneNoteOnlineStore.Read(section), seed), standalone.ToArray());
+    }
+
+    [Fact]
+    public async Task LegacyAttachmentOffsetsAreReusedAcrossHeadAndRangeRequests()
+    {
+        const int blobCount = 10;
+        const int blobSize = 1024 * 1024;
+        const int rangeLength = 64 * 1024;
+        var (graph, _, _, _, _, _) = CreateHeavyAttachmentSection(blobCount, blobSize);
+        var counting = new CountingOneNoteContentStore(new CellBridge.Storage.InMemory.InMemoryContentStore());
+        var provider = new StorageProvider(new CellBridge.Storage.InMemory.InMemoryDocumentRepository(counting), counting);
+        await using var services = new ServiceCollection().AddCellBridge(provider, requireDurability: false,
+            configure: options => options.EnableOfficeRealTime = false).BuildServiceProvider();
+        var service = services.GetRequiredService<CellBridgeDocumentService>();
+        var legacy = RemoveFileDataOffsets(OneNoteOnlinePackage.Encode(graph));
+        var head = Assert.IsType<DocumentHead>(await service.CreateAsync("/shared/Notebook/Heavy.one", legacy, TestActor.Value));
+        Assert.True(head.Package.IsOneNoteOnline);
+        await using var stored = Assert.IsType<ChunkMapStream>(await provider.Packages.OpenReadAsync(head.Package));
+        var attachmentReadSizes = stored.ChunkMap.Slices.Where(slice => slice.Length >= blobSize)
+            .Select(slice => slice.ElementHandle.Length).ToArray();
+        Assert.Equal(blobCount, attachmentReadSizes.Length);
+        var identity = new DocumentIdentity.Resource(head.ResourceId);
+        var seed = new Guid(Convert.FromHexString(head.Package.ContentSha256!.AsSpan(0, 32)));
+        var expected = OneNoteStandaloneWriter.Write(OneNoteOnlineStore.Read(graph), seed);
+
+        counting.Reset();
+        await CheckHeadAsync();
+        Assert.True(counting.BytesRead >= (long)blobCount * blobSize, $"Cold HEAD read {counting.BytesRead} storage bytes.");
+
+        counting.Reset();
+        await CheckHeadAsync();
+        long metadataBytes = counting.BytesRead;
+        int metadataReads = counting.ReadCount;
+        Assert.InRange(metadataBytes, 1, 32 * 1024 - 1);
+
+        // Select a range well inside the first standalone file data store object.
+        var fileDataHeader = new Guid("BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC").ToByteArray();
+        int attachmentHeader = expected.AsSpan().IndexOf(fileDataHeader);
+        Assert.InRange(attachmentHeader, 1024, expected.Length - blobSize - 36);
+        int start = attachmentHeader + 36 + rangeLength;
+        int end = start + rangeLength - 1;
+        using var body = new MemoryStream();
+        var range = new DefaultHttpContext { RequestServices = services };
+        range.Request.Method = HttpMethods.Get;
+        range.Request.Headers.Range = $"bytes={start}-{end}";
+        range.Response.Body = body;
+
+        counting.Reset();
+        await CellBridge.AspNetCore.DocumentDelivery.SendAsync(range, service, TestActor.Value, identity);
+        Assert.Equal(StatusCodes.Status206PartialContent, range.Response.StatusCode);
+        Assert.Equal(head.Etag, range.Response.Headers.ETag.ToString());
+        Assert.Equal(rangeLength, range.Response.ContentLength);
+        Assert.Equal($"bytes {start}-{end}/{expected.Length}", range.Response.Headers.ContentRange.ToString());
+        Assert.Equal(expected.AsSpan(start, rangeLength).ToArray(), body.ToArray());
+        Assert.Equal(metadataReads + 1, counting.ReadCount);
+        // The content store reads the whole encoded element, including its framing.
+        Assert.Contains(counting.BytesRead - metadataBytes, attachmentReadSizes);
+
+        async Task CheckHeadAsync()
+        {
+            using var headBody = new MemoryStream();
+            var request = new DefaultHttpContext { RequestServices = services };
+            request.Request.Method = HttpMethods.Head;
+            request.Response.Body = headBody;
+            await CellBridge.AspNetCore.DocumentDelivery.SendAsync(request, service, TestActor.Value, identity);
+            Assert.Equal(StatusCodes.Status200OK, request.Response.StatusCode);
+            Assert.Equal(head.Etag, request.Response.Headers.ETag.ToString());
+            Assert.Equal(expected.LongLength, request.Response.ContentLength);
+            Assert.Equal(0, headBody.Length);
+        }
+    }
+
+    private static byte[] RemoveFileDataOffsets(byte[] v3)
+    {
+        const int headerLength = 28;
+        int metadataLength = BinaryPrimitives.ReadInt32LittleEndian(v3.AsSpan(20));
+        int blobCount = BinaryPrimitives.ReadInt32LittleEndian(v3.AsSpan(24));
+        int removedBytes = blobCount * sizeof(int);
+        int payloadStart = headerLength + metadataLength;
+        var directory = new BinaryReaderEx(v3, headerLength, metadataLength);
+        ExGuid.Deserialize(directory);
+        DataElementPackage.Deserialize(directory);
+
+        var legacy = new BinaryWriterEx();
+        legacy.WriteBytes("CellBridge\0ONESTORE\x02"u8);
+        legacy.WriteInt32(metadataLength - removedBytes);
+        legacy.WriteInt32(blobCount);
+        legacy.WriteBytes(v3.AsSpan(headerLength, directory.Position - headerLength));
+        for (int i = 0; i < blobCount; i++)
+        {
+            ExGuid.Deserialize(directory).Serialize(legacy);
+            SerialNumber.Deserialize(directory).Serialize(legacy);
+            legacy.WriteInt64(directory.ReadInt64() - removedBytes);
+            legacy.WriteInt32(directory.ReadInt32());
+            legacy.WriteBytes(directory.ReadBytes(SHA256.HashSizeInBytes));
+            directory.ReadInt32();
+        }
+        Assert.Equal(payloadStart, directory.Position);
+        legacy.WriteBytes(v3.AsSpan(payloadStart));
+        return legacy.ToArray();
     }
 
     [Fact]
@@ -245,70 +382,8 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
     {
         const int blobCount = 10;
         const int blobSize = 1024 * 1024;
-        var fileId = new Guid("8DFAB807-A83A-4AC0-9393-E1DD0691CFB8");
-        var ancestor = new Guid("E2FA6D4F-08F1-4E6B-B156-0EDFB16FB083");
-        var baseGraph = OneNoteOnlineFactory.CreateSection("Heavy.one", fileId, ancestor);
-        var baseStore = OneNoteOnlineStore.Read(baseGraph);
-        var elements = baseGraph.Elements.ToList();
-        var index = elements.Single(e => e.DataElementExtendedGuid.Equals(baseGraph.StorageIndex));
-        var mappings = StorageIndexPatch.Read(index).ToList();
-        var section = baseStore.DataCell;
-        var page = new CellId(section.LongId, OneId(112));
-        ExGuid series = OneId(111), manifest = OneId(113), meta = OneId(114), pageNode = OneId(116),
-            outline = OneId(117), outlineElement = OneId(118), text = OneId(119);
-
-        var oldSection = baseGraph.GetCurrentRevision(section);
-        var sectionManifest = mappings.Single(m => section.Equals(m.Cell)).Target;
-        elements.RemoveAll(e => e.DataElementExtendedGuid.Equals(sectionManifest));
-        AddCell(section, sectionManifest, OneId(201), oldSection, [],
-            new Item(baseStore.ContentRoot, 1, Properties([series], [], (0x24001C20, U32(1))), [series]),
-            new Item(series, 4, U32(0x00060008)),
-            new Item(series, 1, Properties([], [page], (0x2C001D63, U32(1))), Cells: [page]));
-
-        ExGuid pageRevision = OneId(202), pageCellManifest = OneId(204);
-        var pageItems = new List<Item>
-        {
-            new(manifest, 4, U32(0x00060037)),
-            new(manifest, 1, Properties([pageNode], [], (0x24001C1F, U32(1))), [pageNode]),
-            new(meta, 4, U32(0x00020030)),
-            new(meta, 1, Properties([], [], (0x1C001CF3, Atom("Heavy page")))),
-            new(pageNode, 4, U32(0x0006000B)),
-            new(pageNode, 1, Properties([outline], [], (0x24001C20, U32(1))), [outline]),
-            new(outline, 4, U32(0x0006000C)),
-            new(outline, 1, Properties([outlineElement], [], (0x24001C20, U32(1))), [outlineElement]),
-            new(outlineElement, 4, U32(0x0006000D)),
-            new(text, 4, U32(0x0006000E)),
-            new(text, 1, Properties([], [], (0x1C001C22, Atom("Initial")))),
-        };
-        var children = new List<ExGuid> { text };
-        var rng = new Random(77);
-        int nextNode = 1;
-        for (int i = 0; i < blobCount; i++)
-        {
-            var blobData = new byte[blobSize];
-            rng.NextBytes(blobData);
-            var wire = new BinaryWriterEx();
-            new BinaryItem(blobData).Serialize(wire);
-            ExGuid container = new(1, new Guid(nextNode++, 1, 3, 0, 1, 2, 3, 4, 5, 6, 7));
-            ExGuid blobId = new(1, new Guid(nextNode++, 1, 3, 0, 1, 2, 3, 4, 5, 6, 7));
-            ExGuid owner = new(1, new Guid(nextNode++, 1, 3, 0, 1, 2, 3, 4, 5, 6, 7));
-            pageItems.Add(new(container, 4, U32(0x00080036)));
-            pageItems.Add(new(container, 1, Properties([], [],
-                (0x1C00343E, [.. U32(16), .. Guid.NewGuid().ToByteArray()]),
-                (0x0800343D, []), (0x1C003424, Atom(".bin")))));
-            pageItems.Add(new(container, 2, [], Blob: blobId));
-            elements.Add(Element(DataElementType.ObjectDataBLOBDataElementData, blobId,
-                w => Record(w, StreamObjectTypeHeaderStart.ObjectDataBLOB, b => b.WriteBytes(wire.ToArray()))));
-            children.Add(owner);
-            pageItems.Add(new(owner, 4, U32(0x00060035)));
-            pageItems.Add(new(owner, 1, Properties([container], [], (0x20001D9B, []),
-                (0x1C001D9C, Atom($"f{i}.bin")), (0x1C001C22, Atom($"f{i}.bin"))), [container]));
-        }
-        pageItems.Add(new(outlineElement, 1, Properties(children.ToArray(), [],
-            (0x24001C1F, U32((uint)children.Count))), children.ToArray()));
-        AddCell(page, pageCellManifest, pageRevision, ExGuid.Null, [(1, manifest), (2, meta)], pageItems.ToArray());
-        index.Data = StorageIndexPatch.Serialize(mappings);
-        var built = GenericPartitionGraphSnapshot.Create(elements, baseGraph.StorageIndex);
+        var (built, section, page, pageRevision, text, containerId) = CreateHeavyAttachmentSection(blobCount, blobSize);
+        var elements = built.Elements;
 
         var counting = new CountingOneNoteContentStore(new CellBridge.Storage.InMemory.InMemoryContentStore());
         var provider = new StorageProvider(new CellBridge.Storage.InMemory.InMemoryDocumentRepository(counting), counting);
@@ -361,7 +436,7 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
         Assert.True(counting.BytesRead < 128 * 1024, $"Delta query read {counting.BytesRead} bytes on a 10 MiB .one section.");
 
         // 3) Small page edit must not read or rewrite untouched 10 MiB attachment BLOBs.
-        var oldMapping = mappings.Single(m => page.Equals(m.Cell));
+        var oldMapping = ReadMappings(built).Single(m => page.Equals(m.Cell));
         var editGroup = Group(NewId(), new Item(text, 1, Properties([], [], (0x1C001C22, Atom("Edited text")))));
         var nextRev = NewId();
         var editRev = Revision(NewId(), nextRev, pageRevision, editGroup.DataElementExtendedGuid);
@@ -429,7 +504,6 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
         new BinaryItem("saved"u8.ToArray()).Serialize(wireData);
         var added = Element(DataElementType.ObjectDataBLOBDataElementData, replacement,
             w => Record(w, StreamObjectTypeHeaderStart.ObjectDataBLOB, b => b.WriteBytes(wireData.ToArray())));
-        var containerId = pageItems.First(i => i.Blob is not null).Object;
         var fileGroup = Group(NewId(), new Item(containerId, 2, [], Blob: replacement));
         var fileRevision = NewId();
         var record = Revision(NewId(), fileRevision, nextRev, fileGroup.DataElementExtendedGuid);
@@ -448,6 +522,77 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
 
         var snapshot = Assert.IsType<NormalizedDocumentSnapshot>(await provider.Documents.ExportDocumentAsync(head.ResourceId));
         await new NormalizedSnapshotGraphSource(snapshot, provider.Content, provider.Limits).VerifyPackagesAsync();
+    }
+
+    private static (GenericPartitionGraphSnapshot Graph, CellId Section, CellId Page, ExGuid PageRevision,
+        ExGuid Text, ExGuid AttachmentContainer) CreateHeavyAttachmentSection(int blobCount, int blobSize)
+    {
+        var fileId = new Guid("8DFAB807-A83A-4AC0-9393-E1DD0691CFB8");
+        var ancestor = new Guid("E2FA6D4F-08F1-4E6B-B156-0EDFB16FB083");
+        var baseGraph = OneNoteOnlineFactory.CreateSection("Heavy.one", fileId, ancestor);
+        var baseStore = OneNoteOnlineStore.Read(baseGraph);
+        var elements = baseGraph.Elements.ToList();
+        var index = elements.Single(e => e.DataElementExtendedGuid.Equals(baseGraph.StorageIndex));
+        var mappings = StorageIndexPatch.Read(index).ToList();
+        var section = baseStore.DataCell;
+        var page = new CellId(section.LongId, OneId(112));
+        ExGuid series = OneId(111), manifest = OneId(113), meta = OneId(114), pageNode = OneId(116),
+            outline = OneId(117), outlineElement = OneId(118), text = OneId(119);
+
+        var oldSection = baseGraph.GetCurrentRevision(section);
+        var sectionManifest = mappings.Single(m => section.Equals(m.Cell)).Target;
+        elements.RemoveAll(e => e.DataElementExtendedGuid.Equals(sectionManifest));
+        AddCell(section, sectionManifest, OneId(201), oldSection, [],
+            new Item(baseStore.ContentRoot, 1, Properties([series], [], (0x24001C20, U32(1))), [series]),
+            new Item(series, 4, U32(0x00060008)),
+            new Item(series, 1, Properties([], [page], (0x2C001D63, U32(1))), Cells: [page]));
+
+        ExGuid pageRevision = OneId(202), pageCellManifest = OneId(204);
+        var pageItems = new List<Item>
+        {
+            new(manifest, 4, U32(0x00060037)),
+            new(manifest, 1, Properties([pageNode], [], (0x24001C1F, U32(1))), [pageNode]),
+            new(meta, 4, U32(0x00020030)),
+            new(meta, 1, Properties([], [], (0x1C001CF3, Atom("Heavy page")))),
+            new(pageNode, 4, U32(0x0006000B)),
+            new(pageNode, 1, Properties([outline], [], (0x24001C20, U32(1))), [outline]),
+            new(outline, 4, U32(0x0006000C)),
+            new(outline, 1, Properties([outlineElement], [], (0x24001C20, U32(1))), [outlineElement]),
+            new(outlineElement, 4, U32(0x0006000D)),
+            new(text, 4, U32(0x0006000E)),
+            new(text, 1, Properties([], [], (0x1C001C22, Atom("Initial")))),
+        };
+        var children = new List<ExGuid> { text };
+        var rng = new Random(77);
+        int nextNode = 1;
+        for (int i = 0; i < blobCount; i++)
+        {
+            var blobData = new byte[blobSize];
+            rng.NextBytes(blobData);
+            var wire = new BinaryWriterEx();
+            new BinaryItem(blobData).Serialize(wire);
+            ExGuid container = new(1, new Guid(nextNode++, 1, 3, 0, 1, 2, 3, 4, 5, 6, 7));
+            ExGuid blobId = new(1, new Guid(nextNode++, 1, 3, 0, 1, 2, 3, 4, 5, 6, 7));
+            ExGuid owner = new(1, new Guid(nextNode++, 1, 3, 0, 1, 2, 3, 4, 5, 6, 7));
+            pageItems.Add(new(container, 4, U32(0x00080036)));
+            pageItems.Add(new(container, 1, Properties([], [],
+                (0x1C00343E, [.. U32(16), .. Guid.NewGuid().ToByteArray()]),
+                (0x0800343D, []), (0x1C003424, Atom(".bin")))));
+            pageItems.Add(new(container, 2, [], Blob: blobId));
+            elements.Add(Element(DataElementType.ObjectDataBLOBDataElementData, blobId,
+                w => Record(w, StreamObjectTypeHeaderStart.ObjectDataBLOB, b => b.WriteBytes(wire.ToArray()))));
+            children.Add(owner);
+            pageItems.Add(new(owner, 4, U32(0x00060035)));
+            pageItems.Add(new(owner, 1, Properties([container], [], (0x20001D9B, []),
+                (0x1C001D9C, Atom($"f{i}.bin")), (0x1C001C22, Atom($"f{i}.bin"))), [container]));
+        }
+        pageItems.Add(new(outlineElement, 1, Properties(children.ToArray(), [],
+            (0x24001C1F, U32((uint)children.Count))), children.ToArray()));
+        AddCell(page, pageCellManifest, pageRevision, ExGuid.Null, [(1, manifest), (2, meta)], pageItems.ToArray());
+        index.Data = StorageIndexPatch.Serialize(mappings);
+        var built = GenericPartitionGraphSnapshot.Create(elements, baseGraph.StorageIndex);
+
+        return (built, section, page, pageRevision, text, pageItems.First(i => i.Blob is not null).Object);
 
         static ExGuid OneId(uint v) => new(v, new("11111111-2222-3333-4444-555555555555"));
 
@@ -475,11 +620,13 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
     private sealed class CountingOneNoteContentStore(IContentStore inner) : IContentStore
     {
         private long _bytesRead, _bytesWritten;
+        private int _readCount;
         public bool Durable => inner.Durable;
         public bool Shared => inner.Shared;
         public long BytesRead => Volatile.Read(ref _bytesRead);
         public long BytesWritten => Volatile.Read(ref _bytesWritten);
-        public void Reset() { _bytesRead = 0; _bytesWritten = 0; }
+        public int ReadCount => Volatile.Read(ref _readCount);
+        public void Reset() { _bytesRead = 0; _bytesWritten = 0; _readCount = 0; }
         public async ValueTask<ContentHandle> WriteAsync(Stream source, CancellationToken ct = default)
         {
             var handle = await inner.WriteAsync(source, ct);
@@ -489,6 +636,7 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
         public ValueTask<Stream> OpenReadAsync(ContentHandle handle, CancellationToken ct = default)
         {
             Interlocked.Add(ref _bytesRead, handle.Length);
+            Interlocked.Increment(ref _readCount);
             return inner.OpenReadAsync(handle, ct);
         }
     }

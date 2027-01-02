@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using CellBridge.FssHttpB;
 using CellBridge.Storage.Abstractions;
+using static CellBridge.FssHttpB.GenericPartitionGraphSnapshot.DeferredBlobInfo;
 
 namespace CellBridge.AspNetCore;
 
@@ -127,7 +128,7 @@ internal static class OneNoteOnlinePackage
             var (bodyOffset, body) = IndexedGraphRecords.ReadBlobSlice(element);
             return Compact64bitInt.TryDecode(body.Span, out ulong length, out int prefix) && length == (ulong)(body.Length - prefix)
                 ? checked(bodyOffset + prefix)
-                : -1;
+                : NotFileDataOffset;
         }
         catch (EndOfStreamException ex)
         {
@@ -169,7 +170,7 @@ internal static class OneNoteOnlinePackage
             throw new StorageCorruptionException("OneNote attachment BLOB content disagrees with its recorded digest.");
         var element = new DataElement(DataElementType.ObjectDataBLOBDataElementData, info.Id, info.SerialNumber) { Data = bytes };
         int fileDataOffset = ReadFileDataOffset(element);
-        if (info.FileDataOffset >= 0 && fileDataOffset != info.FileDataOffset)
+        if (info.FileDataOffset != UnknownFileDataOffset && fileDataOffset != info.FileDataOffset)
             throw new StorageCorruptionException("OneNote BLOB file data offset disagrees with its directory entry.");
         return element;
     }
@@ -246,9 +247,9 @@ internal static class OneNoteOnlinePackage
                 long offset = reader.ReadInt64();
                 int length = reader.ReadInt32();
                 var sha = reader.ReadBytes(SHA256.HashSizeInBytes);
-                int fileDataOffset = hasFileDataOffsets ? reader.ReadInt32() : -1;
+                int fileDataOffset = hasFileDataOffsets ? reader.ReadInt32() : UnknownFileDataOffset;
                 if (id.IsNull || offset != expectedOffset || length < 0 || length > input.Length - offset ||
-                    fileDataOffset < -1 || fileDataOffset > length)
+                    fileDataOffset < NotFileDataOffset || fileDataOffset > length)
                     throw new InvalidDataException("Invalid OneNote BLOB directory entry.");
                 var info = new GenericPartitionGraphSnapshot.DeferredBlobInfo(id, serial, offset, length, sha, fileDataOffset);
                 if (!deferred.TryAdd(id, info))
@@ -281,7 +282,7 @@ internal static class OneNoteOnlinePackage
                         throw new InvalidDataException("OneNote BLOB payload disagrees with its directory digest.");
                     var element = new DataElement(DataElementType.ObjectDataBLOBDataElementData, info.Id, info.SerialNumber)
                         { Data = blobData };
-                    if (info.FileDataOffset >= 0 && ReadFileDataOffset(element) != info.FileDataOffset)
+                    if (info.FileDataOffset != UnknownFileDataOffset && ReadFileDataOffset(element) != info.FileDataOffset)
                         throw new InvalidDataException("OneNote BLOB file data offset disagrees with its directory entry.");
                     allElements.Add(element);
                 }

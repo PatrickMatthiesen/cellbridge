@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using CellBridge.Client;
 using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage.Abstractions;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace CellBridge.AspNetCore;
 
@@ -48,7 +49,10 @@ internal sealed class OcsReadLease : IAsyncDisposable
 /// <summary>Serves the original ZIP payload of each part, excluding its local header and descriptor.</summary>
 internal sealed class OcsPackage : IDisposable
 {
+    private enum LegacyPresentationRejection { Unsupported, Capacity, InvalidMetadata }
+
     private readonly Dictionary<DocumentPackage, ManifestLoad> loading = [];
+    private readonly MemoryCache legacyPresentations = new(new MemoryCacheOptions { SizeLimit = 16 * 1024 });
 
     private readonly StorageProvider provider;
     private readonly OcsBlobBudget budget;
@@ -94,12 +98,13 @@ internal sealed class OcsPackage : IDisposable
     private async ValueTask<bool> CanOpenLegacyPresentationAsync(DocumentHead head, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (head.Package.ZipIndexSha256 is null) return false;
+        if (head.Package.ZipIndexSha256 is not { } key) return false;
+        if (legacyPresentations.TryGetValue(key, out object? cached)) return cached is Dictionary<string, string>;
         try
         {
             await using var selection = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
             if (selection is not ChunkMapStream { ZipIndex: { } zip } chunks) return false;
-            await ReadPresentationAliasesAsync(chunks, zip, ct);
+            await ReadLegacyPresentationAliasesAsync(head, chunks, zip, ct);
             return true;
         }
         catch (Exception ex) when (ex is InvalidDataException or OcsCapacityException or OcsUnsupportedException)
@@ -109,22 +114,44 @@ internal sealed class OcsPackage : IDisposable
         }
     }
 
-    public void Dispose() => documents.Dispose();
+    public void Dispose()
+    {
+        legacyPresentations.Dispose();
+        documents.Dispose();
+    }
 
-    private async ValueTask<Dictionary<string, string>> ReadPresentationAliasesAsync(
-        ChunkMapStream chunks, ValidatedZipIndex zip, CancellationToken ct)
+    private async ValueTask<Dictionary<string, string>> ReadLegacyPresentationAliasesAsync(
+        DocumentHead head, ChunkMapStream chunks, ValidatedZipIndex zip, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        string key = head.Package.ZipIndexSha256!;
+        if (legacyPresentations.TryGetValue(key, out object? cached))
+        {
+            if (cached is Dictionary<string, string> knownAliases) return knownAliases;
+            throw cached switch
+            {
+                LegacyPresentationRejection.Unsupported => new OcsUnsupportedException(),
+                LegacyPresentationRejection.Capacity => new OcsCapacityException(),
+                _ => new InvalidDataException("Invalid PowerPoint naming metadata."),
+            };
+        }
+
         if (zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries ||
             zip.Entries.Any(e => e.FullName.Length > OfficePackageValidation.MaxCollaborationPartName ||
                 OcsPresentationNames.IsPresentationMetadata(e.FullName) &&
                 e.UncompressedBytes > OcsPresentationNames.PartUncompressedLimit))
+        {
+            RememberLegacyPresentation(key, LegacyPresentationRejection.Unsupported, 1, ct);
             throw new OcsUnsupportedException();
+        }
 
         var parts = zip.Entries.Where(e => OcsPresentationNames.IsMappingPart(e.FullName)).ToArray();
         if (parts.Sum(e => (long)e.CompressedSize) > OcsPresentationNames.MappingCompressedLimit ||
             parts.Sum(e => (long)e.UncompressedBytes) > OcsPresentationNames.MappingExpandedLimit)
+        {
+            RememberLegacyPresentation(key, LegacyPresentationRejection.Capacity, 1, ct);
             throw new OcsCapacityException();
+        }
 
         chunks.PlanBatchReads(parts.Select(PayloadRange).ToArray());
         var data = new Dictionary<string, (OcsBlob Blob, ValidatedZipEntry Entry)>(parts.Length, StringComparer.Ordinal);
@@ -137,8 +164,15 @@ internal sealed class OcsPackage : IDisposable
             }
 
             var names = zip.Entries.Select(e => e.FullName).ToHashSet(StringComparer.Ordinal);
-            var aliases = OcsPresentationNames.Build(names, Open, ct);
-            ct.ThrowIfCancellationRequested();
+            Dictionary<string, string> aliases;
+            try { aliases = OcsPresentationNames.Build(names, Open, ct); }
+            catch (InvalidDataException)
+            {
+                // The parser uses only buffered package bytes. Storage and page-rent failures can be retried.
+                RememberLegacyPresentation(key, LegacyPresentationRejection.InvalidMetadata, 1, ct);
+                throw;
+            }
+            RememberLegacyPresentation(key, aliases, aliases.Count + 1, ct);
             return aliases;
         }
         finally
@@ -151,6 +185,13 @@ internal sealed class OcsPackage : IDisposable
             var part = data[name];
             return OcsPartBuffer.Open(part.Blob, part.Entry);
         }
+    }
+
+    private void RememberLegacyPresentation(string key, object result, int size, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        legacyPresentations.Set(key, result,
+            new MemoryCacheEntryOptions { Size = size, SlidingExpiration = TimeSpan.FromMinutes(10) });
     }
 
     // A peer checkpoint changes only document.xml. The next editor needs
@@ -244,9 +285,17 @@ internal sealed class OcsPackage : IDisposable
         if (slides && head.Package.OcsPresentationSupported == false) throw new OcsUnsupportedException();
 
         await using var source = await provider.OpenSelectedPackageAsync(head, head.Package, ct);
-        if (source is not ChunkMapStream { ZipIndex: { } zip } chunks ||
-            zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries)
+        if (source is not ChunkMapStream { ZipIndex: { } zip } chunks)
             throw new OcsUnsupportedException();
+
+        Dictionary<string, string>? aliases = null;
+        if (slides)
+        {
+            aliases = zip.HasVerifiedPresentationAliases(head.Package)
+                ? zip.ToPresentationAliasDictionary()
+                : await ReadLegacyPresentationAliasesAsync(head, chunks, zip, ct);
+        }
+        if (zip.Entries.Length > OfficePackageValidation.MaxCollaborationEntries) throw new OcsUnsupportedException();
 
         string prefix = slides ? "" : "main/";
         var entries = new Dictionary<string, OcsValue>(zip.Entries.Length, StringComparer.Ordinal);
@@ -273,14 +322,7 @@ internal sealed class OcsPackage : IDisposable
             entries.Add(prefix + entry.FullName, new(id, entry.CompressedSize, attributes.Encode()));
         }
         var packageIndex = CreatePackageIndex(chunks, zip);
-        OcsPresentation? presentation = null;
-        if (slides)
-        {
-            var aliases = zip.HasVerifiedPresentationAliases(head.Package)
-                ? zip.ToPresentationAliasDictionary()
-                : await ReadPresentationAliasesAsync(chunks, zip, ct);
-            presentation = await OcsPresentation.CreateAsync(chunks, zip, entries, aliases, budget, ct);
-        }
+        var presentation = aliases is null ? null : await OcsPresentation.CreateAsync(chunks, zip, entries, aliases, budget, ct);
         return new(entries, presentation, PackageIndex: packageIndex);
     }
 
