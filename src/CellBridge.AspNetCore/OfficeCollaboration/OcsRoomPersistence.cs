@@ -11,7 +11,7 @@ namespace CellBridge.AspNetCore;
 // Retain only mutable room information. The document's verified ZIP index supplies the
 // published dictionary. Each participant has its own keys for membership and replay receipts.
 internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = null,
-    Action<OcsRoom, OcsPackageIndex?>? onPackageIndexChanged = null)
+    Action<OcsRoom, OcsPackageIndex?>? onPackageIndexChanged = null, Action? onPackageIndexUsed = null)
 {
     private sealed record SessionData(string Id, string Format, string Path, DocumentAuthorizationBinding? Policy,
         long Sequence, long HostSequence, long? LastRevision, long? IndexSavedRevision,
@@ -40,6 +40,13 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
     }
 
     internal void WritePackageIndex(OcsPackageIndex? index) => Volatile.Write(ref packageIndex, index);
+
+    internal OcsPackageIndex? TakePackageIndex()
+    {
+        var index = PackageIndex;
+        if (index is not null) onPackageIndexUsed?.Invoke();
+        return index;
+    }
 
     // Restoring an empty view must leave the other view's index available to reuse.
     private void ClearPackageIndex()

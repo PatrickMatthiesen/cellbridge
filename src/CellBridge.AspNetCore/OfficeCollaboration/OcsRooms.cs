@@ -103,7 +103,7 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             Id = id;
             Idle = new(this);
             IndexedNode = new(this);
-            Mutable = new(Publish, ChangePackageIndex);
+            Mutable = new(Publish, ChangePackageIndex, TouchPackageIndex);
         }
 
         internal readonly Guid Id;
@@ -118,12 +118,10 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
         internal int Users;
         internal DateTimeOffset LastUse;
 
-        internal OcsRoom GetOrCreatePublished() => Published ??= new(onPackageIndexChanged: ChangePackageIndex);
+        internal OcsRoom GetOrCreatePublished() => Published ??= new(onPackageIndexChanged: ChangePackageIndex,
+            onPackageIndexUsed: TouchPackageIndex);
 
-        internal void TouchPackageIndex(OcsRoom room)
-        {
-            if (room.PackageIndex is not null) packageIndexes.TouchPackageIndex(this);
-        }
+        private void TouchPackageIndex() => packageIndexes.TouchPackageIndex(this);
 
         private void ChangePackageIndex(OcsRoom room, OcsPackageIndex? index) =>
             packageIndexes.TryRetainPackageIndex(this, room, index);
@@ -289,7 +287,6 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             slot.Cache.EnterReadLock();
             if (slot.Published is { } cached && cached.Cursor == cursor && (cached.HasManifest || loaded is null))
             {
-                slot.TouchPackageIndex(cached);
                 lease = new(slot, cached);
                 return true;
             }
@@ -322,7 +319,6 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             slot.Cache.EnterReadLock();
             if (slot.Published is { } current && current.Cursor == cursor)
             {
-                slot.TouchPackageIndex(current);
                 lease = new(slot, current);
                 return true;
             }
@@ -368,7 +364,6 @@ internal sealed class OcsRoomRegistry(TimeProvider time, int maxRooms = OcsRoomR
             Release(slot, entered: false);
             throw;
         }
-        slot.TouchPackageIndex(slot.Mutable);
         return new(this, slot);
     }
 

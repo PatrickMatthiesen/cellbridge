@@ -352,25 +352,30 @@ public sealed class OneNoteStandaloneDocument
             {
                 var segment = _segments[i];
                 var payload = result.AsSpan((int)segment.Offset, (int)segment.Length);
-                if (segment.Envelope is not { } envelope)
+                if (segment.Envelope is null && segment.DuplicateEnvelopes is null)
                 {
                     segment.Memory.Span.CopyTo(payload);
                     continue;
                 }
 
-                VerifySegmentEnvelope(i);
                 buffer ??= ArrayPool<byte>.Shared.Rent(CopyBufferSize);
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                int headerLength = checked((int)(segment.StreamOffset - envelope.PayloadOffset));
-                AppendEnvelopeBytes(hash, envelope.PayloadOffset, headerLength, buffer);
-                while (!payload.IsEmpty)
+                if (segment.Envelope is { } envelope)
                 {
-                    var slice = payload[..Math.Min(payload.Length, CopyBufferSize)];
-                    _deferredSource!.ReadExactly(slice);
-                    hash.AppendData(slice);
-                    payload = payload[slice.Length..];
+                    VerifySegmentEnvelope(i);
+                    int headerLength = checked((int)(segment.StreamOffset - envelope.PayloadOffset));
+                    AppendEnvelopeBytes(hash, envelope.PayloadOffset, headerLength, buffer);
+                    while (!payload.IsEmpty)
+                    {
+                        var slice = payload[..Math.Min(payload.Length, CopyBufferSize)];
+                        _deferredSource!.ReadExactly(slice);
+                        hash.AppendData(slice);
+                        payload = payload[slice.Length..];
+                    }
+                    VerifyDigest(hash, envelope);
                 }
-                VerifyDigest(hash, envelope);
+                else segment.Memory.Span.CopyTo(payload);
+
                 if (segment.DuplicateEnvelopes is { } duplicates)
                     foreach (var duplicate in duplicates)
                     {
@@ -405,7 +410,15 @@ public sealed class OneNoteStandaloneDocument
                 int start = (int)(offset - segment.Offset);
                 int count = (int)(Math.Min(end, segment.End) - offset);
                 if (segment.Envelope is null)
-                    await destination.WriteAsync(segment.Memory.Slice(start, count), cancellationToken).ConfigureAwait(false);
+                {
+                    if (start == 0 && count == segment.Length && segment.DuplicateEnvelopes is { } duplicates)
+                    {
+                        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        await VerifyDuplicatesAsync(hash, duplicates, cancellationToken).ConfigureAwait(false);
+                    }
+                    if (count != 0)
+                        await destination.WriteAsync(segment.Memory.Slice(start, count), cancellationToken).ConfigureAwait(false);
+                }
                 else
                 {
                     await VerifySegmentEnvelopeAsync(i, cancellationToken).ConfigureAwait(false);

@@ -369,8 +369,11 @@ V3 online OneNote packages record each attachment's file-data offset in the
 BLOB directory. HTTP `HEAD` computes the standalone export length from the
 export layout. `GET` and single-range downloads stream the export directly
 from attachment chunks and verify each selected attachment's file-data offset
-against its BLOB envelope before sending its bytes. These requests need no
-export cache or temporary files. Attachments in V2 packages have unknown
+against its BLOB envelope before sending its bytes, including for partial
+attachment ranges. When a download includes an entire attachment, CellBridge
+also verifies the directory SHA-256 of its BLOB envelope and any duplicate
+BLOB envelopes before sending the attachment's final chunk. These requests
+need no export cache or temporary files. Attachments in V2 packages have unknown
 offsets. V3 packages created by metadata-only edits to V2 packages can keep
 those offsets unknown until the attachments are rewritten. Both use a bounded
 per-host cache of probed offsets to compute the layout on repeat requests.

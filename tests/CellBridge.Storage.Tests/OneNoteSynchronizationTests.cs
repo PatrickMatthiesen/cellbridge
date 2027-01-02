@@ -329,10 +329,12 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false, 128 * 1024 + 17)]
-    [InlineData(true, 128 * 1024 + 17)]
-    [InlineData(false, 0)]
-    public async Task V3FullDownloadsRejectAnAttachmentDigestMismatch(bool duplicate, int blobSize)
+    [InlineData(false, 128 * 1024 + 17, false)]
+    [InlineData(true, 128 * 1024 + 17, false)]
+    [InlineData(false, 0, true)]
+    [InlineData(true, 0, true)]
+    [InlineData(true, 128 * 1024 + 17, true)]
+    public async Task V3FullDownloadsRejectAnAttachmentDigestMismatch(bool duplicate, int blobSize, bool corruptDirectoryDigest)
     {
         var (graph, _, _, _, _, _) = CreateHeavyAttachmentSection(duplicate ? 2 : 1, blobSize, sharedFileDataId: duplicate);
         var seed = Guid.NewGuid();
@@ -346,7 +348,7 @@ public sealed class OneNoteSynchronizationTests(ITestOutputHelper output)
         var entry = ReadLastV3BlobEntry(bytes);
         int fileDataOffset = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(entry.OffsetField));
         Assert.Equal(blobSize, entry.Length - fileDataOffset);
-        if (blobSize == 0)
+        if (corruptDirectoryDigest)
             bytes[entry.OffsetField - SHA256.HashSizeInBytes] ^= 0xFF;
         else
             bytes[entry.Start + fileDataOffset + (blobSize / 2)] ^= 0xFF;

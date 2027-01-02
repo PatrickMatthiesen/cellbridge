@@ -262,22 +262,21 @@ public static partial class OneNoteStandaloneWriter
                 if (!previous.OffsetVerified) _pendingEnvelopeVerifications.Add(previous);
                 if (!current.OffsetVerified) _pendingEnvelopeVerifications.Add(current);
 
-                if (previous.Envelope is { } left && current.Envelope is { } right &&
-                    left.PayloadLength == right.PayloadLength && left.Sha256.AsSpan().SequenceEqual(right.Sha256))
+                if (current.Envelope is { } duplicate &&
+                    (previous.Envelope is not { } primary || !primary.Id.Equals(duplicate.Id)))
                 {
-                    if (!left.Id.Equals(right.Id))
-                    {
-                        long offset = (long)existing.Location.Offset + FileDataHeaderSize;
-                        if (!_duplicateEnvelopes.TryGetValue(offset, out var duplicates))
-                            _duplicateEnvelopes.Add(offset, duplicates = []);
-                        duplicates.Add(right);
-                    }
+                    long offset = (long)existing.Location.Offset + FileDataHeaderSize;
+                    if (!_duplicateEnvelopes.TryGetValue(offset, out var duplicates))
+                        _duplicateEnvelopes.Add(offset, duplicates = []);
+                    duplicates.Add(duplicate);
                 }
-                else if (previous.Envelope is null && current.Envelope is null)
+
+                if (previous.Envelope is null && current.Envelope is null)
                 {
                     if (!previous.Memory.Span.SequenceEqual(current.Memory.Span)) throw ConflictingFileData();
                 }
-                else if (previous.Length != 0)
+                else if (previous.Length != 0 && (previous.Envelope is not { } left || current.Envelope is not { } right ||
+                    left.PayloadLength != right.PayloadLength || !left.Sha256.AsSpan().SequenceEqual(right.Sha256)))
                 {
                     // Different wire encodings can contain byte-identical file data.
                     _pendingFileComparisons.Add((previous, current));
@@ -299,8 +298,8 @@ public static partial class OneNoteStandaloneWriter
             writer.Write(0u);
             writer.Write(0ul);
             var content = file.Content;
-            // Even empty deferred file data has an envelope to verify.
-            if (content.Length != 0 || content.Envelope is not null)
+            // An empty payload can still have a primary or duplicate deferred envelope to verify.
+            if (content.Length != 0 || deferredSource is not null)
                 _payloads.Add(new((long)chunk.Offset + FileDataHeaderSize, content.Length,
                     content.Memory, content.StreamOffset, content.Envelope, content.OffsetVerified));
             for (int i = 0; i < padding; i++) writer.Write((byte)0);

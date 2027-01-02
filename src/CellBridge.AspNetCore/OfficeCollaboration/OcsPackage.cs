@@ -350,11 +350,12 @@ internal sealed class OcsPackage : IDisposable
         CancellationToken ct)
     {
         if (items.Count == 0 || options.NoBlobs) return new(200, control);
-        var lease = new OcsReadLease { PackageIndex = room.PackageIndex };
+        var lease = new OcsReadLease();
         bool transferred = false;
         try
         {
             var sent = new HashSet<string>(StringComparer.Ordinal);
+            bool usesPackageIndex = false;
             foreach (var item in items)
             {
                 ct.ThrowIfCancellationRequested();
@@ -374,7 +375,9 @@ internal sealed class OcsPackage : IDisposable
                 if (room.Word is not null) return new(409);
                 var path = room.Presentation?.HostName(item.Key) ?? item.Key[5..];
                 lease.Parts.Add((name, value.BlobSize, null, path));
+                usesPackageIndex = true;
             }
+            if (usesPackageIndex) lease.PackageIndex = room.TakePackageIndex();
             transferred = true;
             return new(200, control) { Lease = lease };
         }

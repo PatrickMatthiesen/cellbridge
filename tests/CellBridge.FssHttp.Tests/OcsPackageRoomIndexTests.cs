@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Reflection;
+using System.Text.Json;
 using CellBridge.AspNetCore;
 using CellBridge.FssHttpB.OfficeCollaboration;
 using CellBridge.Storage.Abstractions;
@@ -116,7 +117,7 @@ public sealed partial class OcsEndpointTests
         }
 
         [Fact]
-        public async Task Room_indexes_share_a_weight_budget_and_warm_reads_promote_the_room()
+        public async Task Room_indexes_share_a_weight_budget_and_only_blob_selection_promotes_the_room()
         {
             var backing = TestStorage.Memory();
             var documents = CreateService(backing);
@@ -152,6 +153,7 @@ public sealed partial class OcsEndpointTests
 
             using var firstReader = registry.OpenReader(first.ResourceId, default);
             using var secondReader = registry.OpenReader(second.ResourceId, default);
+            const string key = "main/" + WorkbookPart;
             Assert.True(secondReader.TryRead(null, secondRead, budget, default, out var secondSelection));
             OcsReply reply;
             OcsValue value;
@@ -160,13 +162,31 @@ public sealed partial class OcsEndpointTests
                 var room = secondSelection.Room;
                 Assert.Same(secondIndex, room.PackageIndex);
                 Assert.Same(secondIndex, secondWriter.Room.PackageIndex);
-                const string key = "main/" + WorkbookPart;
                 value = room.Main[key];
                 reply = OcsPackage.Select(room, [new(key, [value])], new(), new { }, default);
                 Assert.Same(secondIndex, reply.Lease?.PackageIndex);
+            }
+            await using var retainedReply = reply;
 
-                Assert.True(firstReader.TryRead(null, firstRead, budget, default, out var firstSelection));
-                using (firstSelection) Assert.Same(firstIndex, firstSelection.Room.PackageIndex);
+            Assert.True(firstReader.TryRead(null, firstRead, budget, default, out var firstSelection));
+            OcsReply firstReply;
+            using (firstSelection)
+            {
+                var room = firstSelection.Room;
+                firstReply = OcsPackage.Select(room, [new(key, [room.Main[key]])], new(), new { }, default);
+                Assert.Same(firstIndex, firstReply.Lease?.PackageIndex);
+            }
+            await firstReply.DisposeAsync();
+
+            var secondCursor = secondRead.State!.Cursor;
+            Assert.True(secondReader.TryRead(secondCursor, secondRead, budget, default, out var warmSelection));
+            using (warmSelection)
+            {
+                var room = warmSelection.Room;
+                using var options = JsonDocument.Parse("""{"BlobOptions":{"NoBlobsInResponse":true}}""");
+                var poll = OcsPackage.Select(room, [new(key, [value])], OcsBlobOptions.Parse(options.RootElement),
+                    new { }, default);
+                Assert.Null(poll.Lease);
 
                 // Eviction clears both views even while a reader holds the room lock.
                 thirdWriter.InstallManifest(thirdManifest);
@@ -176,14 +196,11 @@ public sealed partial class OcsEndpointTests
                 Assert.Null(secondWriter.Room.PackageIndex);
                 Assert.Null(room.PackageIndex);
                 Assert.True(room.HasManifest);
-                Assert.Equal(secondRead.State!.Cursor, room.Cursor);
+                Assert.Equal(secondCursor, room.Cursor);
             }
-            await using (reply)
-            {
-                int indexReads = reads.IndexReads;
-                await AssertBlobAsync(await package.OpenAsync(reply, second, default), value);
-                Assert.Equal(indexReads, reads.IndexReads);
-            }
+            int indexReads = reads.IndexReads;
+            await AssertBlobAsync(await package.OpenAsync(reply, second, default), value);
+            Assert.Equal(indexReads, reads.IndexReads);
         }
 
         [Fact]
