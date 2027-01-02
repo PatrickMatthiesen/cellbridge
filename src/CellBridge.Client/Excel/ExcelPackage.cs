@@ -561,14 +561,24 @@ internal sealed partial class ExcelPackage : IDisposable
                 else if (reader.Depth == sheetDataDepth)
                     inSheetData = false;
             }
-            if (reader.NodeType != XmlNodeType.Element || reader.NamespaceURI != S.NamespaceName)
+            if (reader.NodeType != XmlNodeType.Element)
+                continue;
+
+            bool isMain = reader.NamespaceURI == S.NamespaceName;
+            if (inSheetData && reader.Depth == rowDepth && (!isMain || reader.LocalName != "row"))
+                throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
+            if (inRow && reader.Depth == cellDepth && (!isMain || reader.LocalName is not ("c" or "extLst")))
+                throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
+            if (!isMain)
                 continue;
 
             switch (reader.LocalName)
             {
                 case "f":
                     return true;
-                case "sheetData" when reader.Depth == sheetDataDepth && !hasSheetData:
+                case "sheetData" when reader.Depth == sheetDataDepth:
+                    if (hasSheetData)
+                        throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
                     hasSheetData = true;
                     inSheetData = !reader.IsEmptyElement;
                     break;
