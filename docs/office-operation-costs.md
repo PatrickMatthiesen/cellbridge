@@ -279,8 +279,8 @@ checks length, ordinal order and the content digest. An empty object still needs
 a matching metadata row.
 
 When `EnableOfficeCollaboration` is true, PowerPoint saves record OCS
-eligibility and verified wire aliases in the validated ZIP index. Discovery
-answers from package metadata without reading content when eligibility is recorded.
+eligibility on `DocumentPackage` and verified wire aliases in `ValidatedZipIndex`.
+Discovery answers from package metadata without reading content when eligibility is recorded.
 Incremental saves validate changed ZIP parts. With verified parent aliases, they
 reuse verified creation IDs for unchanged slides and layouts. When the
 presentation reference graph is unchanged, they read only changed mapping parts.

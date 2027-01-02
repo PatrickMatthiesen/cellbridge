@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using static CellBridge.FssHttpB.GenericPartitionGraphSnapshot.DeferredBlobInfo;
 
 namespace CellBridge.FssHttpB;
@@ -175,6 +176,14 @@ public static partial class OneNoteStandaloneWriter
             : NotFileDataOffset;
     }
 
+    internal static void VerifyDeferredBlobFileDataOffset(ReadOnlyMemory<byte> prefix,
+        GenericPartitionGraphSnapshot.DeferredBlobInfo envelope, long streamOffset, long length)
+    {
+        int resolvedOffset = ParseDeferredBlobFileDataOffset(prefix, envelope.PayloadLength);
+        if (resolvedOffset != streamOffset - envelope.PayloadOffset || envelope.PayloadLength - resolvedOffset != length)
+            throw new InvalidDataException("OneNote BLOB file data offset disagrees with its directory entry.");
+    }
+
     private static void CheckHeaderProperties(OneNoteOnlineStore store, CellId root)
     {
         if (store.Header.FileId == Guid.Empty)
@@ -315,6 +324,7 @@ public static partial class OneNoteStandaloneWriter
 /// <summary>A standalone OneNote revision store backed by ordered metadata and attachment segments.</summary>
 public sealed class OneNoteStandaloneDocument
 {
+    private const int CopyBufferSize = 64 * 1024;
     private readonly Segment[] _segments;
     private readonly Stream? _deferredSource;
     private readonly bool[]? _verified;
@@ -335,20 +345,45 @@ public sealed class OneNoteStandaloneDocument
     public byte[] ToArray()
     {
         var result = GC.AllocateUninitializedArray<byte>(checked((int)Length));
-        for (int i = 0; i < _segments.Length; i++)
+        byte[]? buffer = null;
+        try
         {
-            var segment = _segments[i];
-            var slice = result.AsSpan((int)segment.Offset, (int)segment.Length);
-            if (segment.StreamOffset < 0)
-                segment.Memory.Span.CopyTo(slice);
-            else
+            for (int i = 0; i < _segments.Length; i++)
             {
+                var segment = _segments[i];
+                var payload = result.AsSpan((int)segment.Offset, (int)segment.Length);
+                if (segment.Envelope is not { } envelope)
+                {
+                    segment.Memory.Span.CopyTo(payload);
+                    continue;
+                }
+
                 VerifySegmentEnvelope(i);
-                _deferredSource!.Position = segment.StreamOffset;
-                _deferredSource.ReadExactly(slice);
+                buffer ??= ArrayPool<byte>.Shared.Rent(CopyBufferSize);
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                int headerLength = checked((int)(segment.StreamOffset - envelope.PayloadOffset));
+                AppendEnvelopeBytes(hash, envelope.PayloadOffset, headerLength, buffer);
+                while (!payload.IsEmpty)
+                {
+                    var slice = payload[..Math.Min(payload.Length, CopyBufferSize)];
+                    _deferredSource!.ReadExactly(slice);
+                    hash.AppendData(slice);
+                    payload = payload[slice.Length..];
+                }
+                VerifyDigest(hash, envelope);
+                if (segment.DuplicateEnvelopes is { } duplicates)
+                    foreach (var duplicate in duplicates)
+                    {
+                        AppendEnvelopeBytes(hash, duplicate.PayloadOffset, duplicate.PayloadLength, buffer);
+                        VerifyDigest(hash, duplicate);
+                    }
             }
+            return result;
         }
-        return result;
+        finally
+        {
+            if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
     }
 
     /// <summary>Writes the specified byte range directly to the destination stream.</summary>
@@ -369,20 +404,14 @@ public sealed class OneNoteStandaloneDocument
                 var segment = _segments[i];
                 int start = (int)(offset - segment.Offset);
                 int count = (int)(Math.Min(end, segment.End) - offset);
-                if (segment.StreamOffset < 0)
+                if (segment.Envelope is null)
                     await destination.WriteAsync(segment.Memory.Slice(start, count), cancellationToken).ConfigureAwait(false);
                 else
                 {
                     await VerifySegmentEnvelopeAsync(i, cancellationToken).ConfigureAwait(false);
-                    _deferredSource!.Position = segment.StreamOffset + start;
-                    for (int copied = 0; copied < count;)
-                    {
-                        buffer ??= ArrayPool<byte>.Shared.Rent(64 * 1024);
-                        var slice = buffer.AsMemory(0, Math.Min(count - copied, 64 * 1024));
-                        await _deferredSource.ReadExactlyAsync(slice, cancellationToken).ConfigureAwait(false);
-                        await destination.WriteAsync(slice, cancellationToken).ConfigureAwait(false);
-                        copied += slice.Length;
-                    }
+                    buffer ??= ArrayPool<byte>.Shared.Rent(CopyBufferSize);
+                    await WriteDeferredSegmentAsync(segment, start, count, buffer, destination, cancellationToken)
+                        .ConfigureAwait(false);
                 }
                 offset += count;
             }
@@ -391,6 +420,93 @@ public sealed class OneNoteStandaloneDocument
         {
             if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
+    }
+
+    private async ValueTask WriteDeferredSegmentAsync(Segment segment, int start, int count,
+        byte[] buffer, Stream destination, CancellationToken cancellationToken)
+    {
+        var envelope = start == 0 && count == segment.Length ? segment.Envelope : null;
+        using var hash = envelope is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        if (envelope is not null)
+        {
+            int headerLength = checked((int)(segment.StreamOffset - envelope.PayloadOffset));
+            await AppendEnvelopeBytesAsync(hash!, envelope.PayloadOffset, headerLength, buffer, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else _deferredSource!.Position = segment.StreamOffset + start;
+
+        do
+        {
+            var slice = buffer.AsMemory(0, Math.Min(count, CopyBufferSize));
+            await _deferredSource!.ReadExactlyAsync(slice, cancellationToken).ConfigureAwait(false);
+            count -= slice.Length;
+            if (hash is not null)
+            {
+                hash.AppendData(slice.Span);
+                if (count == 0)
+                {
+                    VerifyDigest(hash, envelope!);
+                    // Keep the final payload bytes in buffer until every duplicate has been verified.
+                    if (segment.DuplicateEnvelopes is { } duplicates)
+                        await VerifyDuplicatesAsync(hash, duplicates, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            if (!slice.IsEmpty)
+                await destination.WriteAsync(slice, cancellationToken).ConfigureAwait(false);
+        }
+        while (count != 0);
+    }
+
+    private async ValueTask VerifyDuplicatesAsync(IncrementalHash hash,
+        GenericPartitionGraphSnapshot.DeferredBlobInfo[] duplicates, CancellationToken cancellationToken)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(CopyBufferSize);
+        try
+        {
+            foreach (var duplicate in duplicates)
+            {
+                await AppendEnvelopeBytesAsync(hash, duplicate.PayloadOffset, duplicate.PayloadLength, buffer, cancellationToken)
+                    .ConfigureAwait(false);
+                VerifyDigest(hash, duplicate);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    private void AppendEnvelopeBytes(IncrementalHash hash, long offset, int length, byte[] buffer)
+    {
+        _deferredSource!.Position = offset;
+        while (length > 0)
+        {
+            var slice = buffer.AsSpan(0, Math.Min(length, CopyBufferSize));
+            _deferredSource.ReadExactly(slice);
+            hash.AppendData(slice);
+            length -= slice.Length;
+        }
+    }
+
+    private async ValueTask AppendEnvelopeBytesAsync(IncrementalHash hash, long offset, int length, byte[] buffer,
+        CancellationToken cancellationToken)
+    {
+        _deferredSource!.Position = offset;
+        while (length > 0)
+        {
+            var slice = buffer.AsMemory(0, Math.Min(length, CopyBufferSize));
+            await _deferredSource.ReadExactlyAsync(slice, cancellationToken).ConfigureAwait(false);
+            hash.AppendData(slice.Span);
+            length -= slice.Length;
+        }
+    }
+
+    private static void VerifyDigest(IncrementalHash hash, GenericPartitionGraphSnapshot.DeferredBlobInfo envelope)
+    {
+        Span<byte> actual = stackalloc byte[SHA256.HashSizeInBytes];
+        hash.GetHashAndReset(actual);
+        if (!actual.SequenceEqual(envelope.Sha256))
+            throw new InvalidDataException("OneNote BLOB payload disagrees with its directory digest.");
     }
 
     internal async ValueTask VerifyRangeAsync(long offset, long length, CancellationToken cancellationToken = default)
@@ -431,11 +547,13 @@ public sealed class OneNoteStandaloneDocument
         if (_verified is null || _verified[index]) return;
 
         var segment = _segments[index];
-        var prefix = new byte[Math.Min(OneNoteStandaloneWriter.DeferredBlobProbeSize, segment.EnvelopeLength)];
-        _deferredSource!.Position = segment.EnvelopeOffset;
+        var envelope = segment.Envelope!;
+        var prefix = new byte[Math.Min(OneNoteStandaloneWriter.DeferredBlobProbeSize, envelope.PayloadLength)];
+        _deferredSource!.Position = envelope.PayloadOffset;
         try { _deferredSource.ReadExactly(prefix); }
         catch (EndOfStreamException ex) { throw new InvalidDataException("Incomplete OneNote BLOB envelope.", ex); }
-        ValidateSegmentEnvelope(index, prefix);
+        OneNoteStandaloneWriter.VerifyDeferredBlobFileDataOffset(prefix, envelope, segment.StreamOffset, segment.Length);
+        _verified[index] = true;
     }
 
     private async ValueTask VerifySegmentEnvelopeAsync(int index, CancellationToken cancellationToken)
@@ -443,25 +561,18 @@ public sealed class OneNoteStandaloneDocument
         if (_verified is null || _verified[index]) return;
 
         var segment = _segments[index];
-        var prefix = new byte[Math.Min(OneNoteStandaloneWriter.DeferredBlobProbeSize, segment.EnvelopeLength)];
-        _deferredSource!.Position = segment.EnvelopeOffset;
+        var envelope = segment.Envelope!;
+        var prefix = new byte[Math.Min(OneNoteStandaloneWriter.DeferredBlobProbeSize, envelope.PayloadLength)];
+        _deferredSource!.Position = envelope.PayloadOffset;
         try { await _deferredSource.ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false); }
         catch (EndOfStreamException ex) { throw new InvalidDataException("Incomplete OneNote BLOB envelope.", ex); }
-        ValidateSegmentEnvelope(index, prefix);
-    }
-
-    private void ValidateSegmentEnvelope(int index, ReadOnlyMemory<byte> prefix)
-    {
-        var segment = _segments[index];
-        int resolvedOffset = OneNoteStandaloneWriter.ParseDeferredBlobFileDataOffset(prefix, segment.EnvelopeLength);
-        int expectedOffset = checked((int)(segment.StreamOffset - segment.EnvelopeOffset));
-        if (resolvedOffset != expectedOffset || segment.EnvelopeLength - resolvedOffset != segment.Length)
-            throw new InvalidDataException("OneNote BLOB file data offset disagrees with its directory entry.");
-        _verified![index] = true;
+        OneNoteStandaloneWriter.VerifyDeferredBlobFileDataOffset(prefix, envelope, segment.StreamOffset, segment.Length);
+        _verified[index] = true;
     }
 
     internal readonly record struct Segment(long Offset, long Length, ReadOnlyMemory<byte> Memory, long StreamOffset,
-        long EnvelopeOffset = -1, int EnvelopeLength = 0, bool OffsetVerified = true)
+        GenericPartitionGraphSnapshot.DeferredBlobInfo? Envelope = null, bool OffsetVerified = true,
+        GenericPartitionGraphSnapshot.DeferredBlobInfo[]? DuplicateEnvelopes = null)
     {
         internal Segment(long offset, ReadOnlyMemory<byte> memory) : this(offset, memory.Length, memory, -1) { }
         internal long End => Offset + Length;

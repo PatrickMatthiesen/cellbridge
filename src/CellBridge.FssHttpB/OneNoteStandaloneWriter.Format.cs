@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using DeferredBlobInfo = CellBridge.FssHttpB.GenericPartitionGraphSnapshot.DeferredBlobInfo;
 
 namespace CellBridge.FssHttpB;
 
@@ -26,7 +27,9 @@ public static partial class OneNoteStandaloneWriter
         private readonly Dictionary<Guid, uint> _guidIndices = [];
         private readonly Dictionary<Guid, (Chunk Location, FileContent Content)> _fileData = [];
         private readonly HashSet<(Guid Id, FileContent Content)> _seenFileData = [];
+        private readonly HashSet<FileContent> _pendingEnvelopeVerifications = [];
         private readonly List<(FileContent Left, FileContent Right)> _pendingFileComparisons = [];
+        private readonly Dictionary<long, List<DeferredBlobInfo>> _duplicateEnvelopes = [];
         private readonly List<uint> _nodeCounts = [];
         private long _position = HeaderSize;
         private uint _idOrdinal;
@@ -191,7 +194,9 @@ public static partial class OneNoteStandaloneWriter
                 var payload = _payloads[i];
                 int length = (int)(payload.Offset - offset);
                 segments[2 * i + 1] = new(offset, metadata[..length]);
-                segments[2 * i + 2] = payload;
+                segments[2 * i + 2] = _duplicateEnvelopes.TryGetValue(payload.Offset, out var duplicates)
+                    ? payload with { DuplicateEnvelopes = duplicates.ToArray() }
+                    : payload;
                 metadata = metadata[length..];
                 offset = payload.End;
             }
@@ -254,13 +259,25 @@ public static partial class OneNoteStandaloneWriter
                 var previous = existing.Content;
                 var current = file.Content;
                 if (previous.Length != current.Length) throw ConflictingFileData();
-                if (previous.Length == 0) return;
-                if (previous.Envelope is null && current.Envelope is null)
+                if (!previous.OffsetVerified) _pendingEnvelopeVerifications.Add(previous);
+                if (!current.OffsetVerified) _pendingEnvelopeVerifications.Add(current);
+
+                if (previous.Envelope is { } left && current.Envelope is { } right &&
+                    left.PayloadLength == right.PayloadLength && left.Sha256.AsSpan().SequenceEqual(right.Sha256))
+                {
+                    if (!left.Id.Equals(right.Id))
+                    {
+                        long offset = (long)existing.Location.Offset + FileDataHeaderSize;
+                        if (!_duplicateEnvelopes.TryGetValue(offset, out var duplicates))
+                            _duplicateEnvelopes.Add(offset, duplicates = []);
+                        duplicates.Add(right);
+                    }
+                }
+                else if (previous.Envelope is null && current.Envelope is null)
                 {
                     if (!previous.Memory.Span.SequenceEqual(current.Memory.Span)) throw ConflictingFileData();
                 }
-                else if (previous.Envelope is not { } left || current.Envelope is not { } right ||
-                    left.PayloadLength != right.PayloadLength || !left.Sha256.AsSpan().SequenceEqual(right.Sha256))
+                else if (previous.Length != 0)
                 {
                     // Different wire encodings can contain byte-identical file data.
                     _pendingFileComparisons.Add((previous, current));
@@ -282,11 +299,10 @@ public static partial class OneNoteStandaloneWriter
             writer.Write(0u);
             writer.Write(0ul);
             var content = file.Content;
-            // An unverified directory offset can make a nonempty attachment appear empty.
-            if (content.Length != 0 || !content.OffsetVerified)
+            // Even empty deferred file data has an envelope to verify.
+            if (content.Length != 0 || content.Envelope is not null)
                 _payloads.Add(new((long)chunk.Offset + FileDataHeaderSize, content.Length,
-                    content.Memory, content.StreamOffset, content.Envelope?.PayloadOffset ?? -1,
-                    content.Envelope?.PayloadLength ?? 0, content.OffsetVerified));
+                    content.Memory, content.StreamOffset, content.Envelope, content.OffsetVerified));
             for (int i = 0; i < padding; i++) writer.Write((byte)0);
             WriteGuid(writer, FileDataFooter);
             _fileData.Add(file.Id, (chunk, file.Content));
@@ -294,6 +310,19 @@ public static partial class OneNoteStandaloneWriter
 
         internal async ValueTask VerifyFileDataAsync(CancellationToken cancellationToken)
         {
+            if (_pendingEnvelopeVerifications.Count != 0)
+            {
+                var prefixBuffer = new byte[DeferredBlobProbeSize];
+                foreach (var content in _pendingEnvelopeVerifications)
+                {
+                    var envelope = content.Envelope!;
+                    var prefix = prefixBuffer.AsMemory(0, Math.Min(prefixBuffer.Length, envelope.PayloadLength));
+                    deferredSource!.Position = envelope.PayloadOffset;
+                    try { await deferredSource.ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false); }
+                    catch (EndOfStreamException ex) { throw new InvalidDataException("Incomplete OneNote BLOB envelope.", ex); }
+                    VerifyDeferredBlobFileDataOffset(prefix, envelope, content.StreamOffset, content.Length);
+                }
+            }
             if (_pendingFileComparisons.Count == 0) return;
 
             const int chunkSize = 64 * 1024;

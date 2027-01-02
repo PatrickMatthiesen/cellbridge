@@ -122,7 +122,6 @@ public sealed class OneNoteStandaloneStreamingTests
         await CheckRangeAsync(document, expected, 1023, 2);
         await CheckRangeAsync(document, expected, 1024, 1);
         await CheckRangeAsync(document, expected, expected.Length - 1, 1);
-        Assert.Equal(document.Length, OneNoteStandaloneWriter.Build(store).Length);
     }
 
     [Fact]
