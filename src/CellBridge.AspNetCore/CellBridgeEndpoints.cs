@@ -82,6 +82,7 @@ public static class CellBridgeEndpoints
         services.AddSingleton(options);
         configureHosting?.Invoke(new CellBridgeHostingBuilder(services, options));
         services.TryAddSingleton(options.Hashing);
+        services.TryAddSingleton<OneNoteDeferredOffsetCache>();
         services.AddSingleton(provider);
         services.AddAuthorization();
         services.TryAddSingleton<ICellBridgeAuthorizationPolicy, StoredGrantAuthorizationPolicy>();

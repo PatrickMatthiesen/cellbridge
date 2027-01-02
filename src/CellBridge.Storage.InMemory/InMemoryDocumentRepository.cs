@@ -242,19 +242,27 @@ public sealed partial class InMemoryDocumentRepository : IDocumentRepository, II
         await entry.Guard.WaitAsync(cancellationToken);
         try
         {
-            if (entry.Head.IsDeleted) return null;
+            if (entry.Head.IsDeleted || !entry.Partitions.TryGetValue(request.PartitionKind, out var selectedPartition)) return null;
+            var receipt = entry.Receipts.GetValueOrDefault(request.Operation);
+            if (receipt is not null)
+                return new SavePreparationRead(Control(entry), new PartitionRead(entry.Head, selectedPartition.Head, [], []), receipt)
+                {
+                    ReplayPosition = selectedPartition.ReplayPosition,
+                    Graph = null,
+                    PreparedMappingKeys = ImmutableArray<IndexedMappingKey>.Empty,
+                    CurrentZipIndex = null,
+                };
             var requestedMappings = request.AffectedMappings.IsDefaultOrEmpty
                 ? ImmutableArray<IndexedMappingKey>.Empty : request.AffectedMappings.Distinct().ToImmutableArray();
             var read = SelectPartition(entry, new(request.PartitionKind)
                 { IncludeCatalog = request.IncludeCatalog, IncludeBindings = request.IncludeBindings }, requestedMappings);
             if (read is null) return null;
-            var receipt = entry.Receipts.GetValueOrDefault(request.Operation);
-            var graph = request.Graph is not null && receipt is null
+            var graph = request.Graph is not null
                 ? ReadSaveGraph(entry, read, request.Graph)
                 : null;
             return new SavePreparationRead(Control(entry), read, receipt)
                 {
-                    ReplayPosition = entry.Partitions[request.PartitionKind].ReplayPosition,
+                    ReplayPosition = selectedPartition.ReplayPosition,
                     Graph = graph,
                     PreparedMappingKeys = requestedMappings,
                     CurrentZipIndex = request.PartitionKind == 0

@@ -1,12 +1,14 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using DeferredBlobInfo = CellBridge.FssHttpB.GenericPartitionGraphSnapshot.DeferredBlobInfo;
 
 namespace CellBridge.FssHttpB;
 
 public static partial class OneNoteStandaloneWriter
 {
-    private sealed class RevisionStoreOutput(bool isToc, Guid versionSeed) : IDisposable
+    private sealed class RevisionStoreOutput(bool isToc, Guid versionSeed, Stream? deferredSource = null) : IDisposable
     {
         private const int HeaderSize = 1024, MaximumSize = 128 * 1024 * 1024;
         private const int FragmentOverhead = 36, FragmentNodeBytes = 4096 - FragmentOverhead - 4;
@@ -19,12 +21,17 @@ public static partial class OneNoteStandaloneWriter
         private static readonly Guid FileDataFooter = new("71FBA722-0F79-4A0B-BB13-899256426B24");
         private static readonly Chunk Nil = new(ulong.MaxValue, 0);
 
-        private readonly MemoryStream _file = new() { Position = HeaderSize };
+        private readonly MemoryStream _metadata = new();
+        private readonly List<OneNoteStandaloneDocument.Segment> _payloads = [];
         private readonly Dictionary<ExGuid, ObjectSpace> _spaces = [];
         private readonly Dictionary<Guid, uint> _guidIndices = [];
-        private readonly Dictionary<Guid, (Chunk Location, int DataLength)> _fileData = [];
-        private readonly HashSet<(Guid Id, ReadOnlyMemory<byte> Content)> _verifiedFileData = [];
+        private readonly Dictionary<Guid, (Chunk Location, FileContent Content)> _fileData = [];
+        private readonly HashSet<(Guid Id, FileContent Content)> _seenFileData = [];
+        private readonly HashSet<FileContent> _pendingEnvelopeVerifications = [];
+        private readonly List<(FileContent Left, FileContent Right)> _pendingFileComparisons = [];
+        private readonly Dictionary<long, List<DeferredBlobInfo>> _duplicateEnvelopes = [];
         private readonly List<uint> _nodeCounts = [];
+        private long _position = HeaderSize;
         private uint _idOrdinal;
 
         internal void AddRevision(CellId cell, Revision revision)
@@ -120,9 +127,9 @@ public static partial class OneNoteStandaloneWriter
             space.Nodes.Add(Node(0x01C));
         }
 
-        internal byte[] Finish(OneNoteOnlineHeader header, ExGuid rootSpace)
+        internal OneNoteStandaloneDocument Finish(OneNoteOnlineHeader header, ExGuid rootSpace)
         {
-            using var writer = new BinaryWriter(_file, System.Text.Encoding.UTF8, leaveOpen: true);
+            using var writer = new BinaryWriter(_metadata, Encoding.UTF8, leaveOpen: true);
             var rootNodes = new List<byte[]> { SpaceReference(rootSpace), Node(0x004, w => WriteId(w, rootSpace)) };
             foreach (var id in _spaces.Keys)
                 if (!id.Equals(rootSpace)) rootNodes.Add(SpaceReference(id));
@@ -144,39 +151,57 @@ public static partial class OneNoteStandaloneWriter
                 writer.Write((uint)i + 16);
                 writer.Write(_nodeCounts[i]);
             }
-            var entries = Bytes(new(transaction.Offset, checked((uint)_nodeCounts.Count * 8)));
+            var entries = Bytes(transaction with { Length = checked((uint)_nodeCounts.Count * 8) });
             uint crc = UpdateCrc(isToc ? 0 : uint.MaxValue, entries, isToc);
             writer.Write(1u); // Transaction sentinel.
             writer.Write(isToc ? crc : ~crc);
             WriteChunkRef(writer, Nil);
 
-            long fileLength = _file.Length;
-            _file.Position = 0;
+            var headerBytes = new byte[HeaderSize];
+            using var headerStream = new MemoryStream(headerBytes, writable: true);
+            using var headerWriter = new BinaryWriter(headerStream);
             // MS-ONESTORE 2.3.1. Version fields describe the standalone layout.
-            WriteGuid(writer, isToc ? TocFileType : SectionFileType);
-            WriteGuid(writer, header.FileId);
-            WriteGuid(writer, Guid.Empty); // Legacy file version.
-            WriteGuid(writer, RevisionStoreFormat);
-            for (int i = 0; i < 4; i++) writer.Write(isToc ? 0x1Bu : 0x2Au);
-            writer.Write(0ul); // Legacy free chunk list.
-            writer.Write(uint.MaxValue); writer.Write(0u); // Legacy transaction log, fcrNil.
-            writer.Write(1u); // cTransactionsInLog.
-            writer.Write(0u); writer.Write(0ul); // Legacy file length and placeholder.
-            writer.Write(uint.MaxValue); writer.Write(0u); // Legacy root, fcrNil.
-            writer.Write(0ul); // Legacy free space plus four flags.
-            WriteGuid(writer, header.AncestorFileId);
-            writer.Write(header.NameCrc);
-            WriteChunkRef(writer, Nil); // No optional hashed chunk list.
-            WriteChunkRef(writer, transaction);
-            WriteChunkRef(writer, root);
-            WriteChunkRef(writer, Nil); // No unallocated chunks.
-            writer.Write((ulong)fileLength);
-            writer.Write(0ul); // Free space.
-            WriteGuid(writer, NextId()); // New file version for this transaction.
-            writer.Write(1ul); // File version generation.
-            WriteGuid(writer, NextId()); // Deny-read version.
-            // The initially unwritten bytes through HeaderSize are zero, including reserved fields.
-            return _file.ToArray();
+            WriteGuid(headerWriter, isToc ? TocFileType : SectionFileType);
+            WriteGuid(headerWriter, header.FileId);
+            WriteGuid(headerWriter, Guid.Empty); // Legacy file version.
+            WriteGuid(headerWriter, RevisionStoreFormat);
+            for (int i = 0; i < 4; i++) headerWriter.Write(isToc ? 0x1Bu : 0x2Au);
+            headerWriter.Write(0ul); // Legacy free chunk list.
+            headerWriter.Write(uint.MaxValue); headerWriter.Write(0u); // Legacy transaction log, fcrNil.
+            headerWriter.Write(1u); // cTransactionsInLog.
+            headerWriter.Write(0u); headerWriter.Write(0ul); // Legacy file length and placeholder.
+            headerWriter.Write(uint.MaxValue); headerWriter.Write(0u); // Legacy root, fcrNil.
+            headerWriter.Write(0ul); // Legacy free space plus four flags.
+            WriteGuid(headerWriter, header.AncestorFileId);
+            headerWriter.Write(header.NameCrc);
+            WriteChunkRef(headerWriter, Nil); // No optional hashed chunk list.
+            WriteChunkRef(headerWriter, transaction);
+            WriteChunkRef(headerWriter, root);
+            WriteChunkRef(headerWriter, Nil); // No unallocated chunks.
+            headerWriter.Write((ulong)_position);
+            headerWriter.Write(0ul); // Free space.
+            WriteGuid(headerWriter, NextId()); // New file version for this transaction.
+            headerWriter.Write(1ul); // File version generation.
+            WriteGuid(headerWriter, NextId()); // Deny-read version.
+
+            // Metadata fills each gap between payloads, including file data framing.
+            var segments = new OneNoteStandaloneDocument.Segment[2 + 2 * _payloads.Count];
+            segments[0] = new(0, headerBytes);
+            var metadata = _metadata.GetBuffer().AsMemory(0, (int)_metadata.Length);
+            long offset = HeaderSize;
+            for (int i = 0; i < _payloads.Count; i++)
+            {
+                var payload = _payloads[i];
+                int length = (int)(payload.Offset - offset);
+                segments[2 * i + 1] = new(offset, metadata[..length]);
+                segments[2 * i + 2] = _duplicateEnvelopes.TryGetValue(payload.Offset, out var duplicates)
+                    ? payload with { DuplicateEnvelopes = duplicates.ToArray() }
+                    : payload;
+                metadata = metadata[length..];
+                offset = payload.End;
+            }
+            segments[^1] = new(offset, metadata);
+            return new(segments, _position, deferredSource);
 
             byte[] SpaceReference(ExGuid id)
             {
@@ -227,39 +252,115 @@ public static partial class OneNoteStandaloneWriter
 
         private void WriteFileData(FileData file)
         {
-            // ReadOnlyMemory equality identifies the same immutable graph BLOB slice.
-            // Compare the bytes only once per distinct slice that claims this GUID.
-            if (!_verifiedFileData.Add((file.Id, file.Content))) return;
+            // Compare only once per distinct graph BLOB slice that claims this GUID.
+            if (!_seenFileData.Add((file.Id, file.Content))) return;
             if (_fileData.TryGetValue(file.Id, out var existing))
             {
-                if (!Bytes(existing.Location).Slice(FileDataHeaderSize, existing.DataLength).SequenceEqual(file.Content.Span))
-                    throw new InvalidDataException("OneNote file data GUID identifies conflicting payloads.");
+                var previous = existing.Content;
+                var current = file.Content;
+                if (previous.Length != current.Length) throw ConflictingFileData();
+                if (!previous.OffsetVerified) _pendingEnvelopeVerifications.Add(previous);
+                if (!current.OffsetVerified) _pendingEnvelopeVerifications.Add(current);
+
+                if (current.Envelope is { } duplicate &&
+                    (previous.Envelope is not { } primary || !primary.Id.Equals(duplicate.Id)))
+                {
+                    long offset = (long)existing.Location.Offset + FileDataHeaderSize;
+                    if (!_duplicateEnvelopes.TryGetValue(offset, out var duplicates))
+                        _duplicateEnvelopes.Add(offset, duplicates = []);
+                    duplicates.Add(duplicate);
+                }
+
+                if (previous.Envelope is null && current.Envelope is null)
+                {
+                    if (!previous.Memory.Span.SequenceEqual(current.Memory.Span)) throw ConflictingFileData();
+                }
+                else if (previous.Length != 0 && (previous.Envelope is not { } left || current.Envelope is not { } right ||
+                    left.PayloadLength != right.PayloadLength || !left.Sha256.AsSpan().SequenceEqual(right.Sha256)))
+                {
+                    // Different wire encodings can contain byte-identical file data.
+                    _pendingFileComparisons.Add((previous, current));
+                }
                 return;
             }
 
             // MS-ONESTORE 2.6.13. The stored length excludes padding and the
             // chunk ends on an 8-byte boundary.
-            int alignment = (int)(-_file.Position & 7);
+            int alignment = (int)(-_position & 7);
             long unpadded = FileDataHeaderSize + (long)file.Content.Length + 16;
             int padding = (int)(-unpadded & 7);
             var reservation = BeginChunk(alignment + unpadded + padding);
-            using var writer = new BinaryWriter(_file, Encoding.UTF8, leaveOpen: true);
+            using var writer = new BinaryWriter(_metadata, Encoding.UTF8, leaveOpen: true);
             for (int i = 0; i < alignment; i++) writer.Write((byte)0);
-            var chunk = new Chunk((ulong)_file.Position, reservation.Length - (uint)alignment);
+            var chunk = new Chunk(reservation.Offset + (uint)alignment, reservation.Length - (uint)alignment);
             WriteGuid(writer, FileDataHeader);
             writer.Write((ulong)file.Content.Length);
             writer.Write(0u);
             writer.Write(0ul);
-            writer.Write(file.Content.Span);
+            var content = file.Content;
+            // An empty payload can still have a primary or duplicate deferred envelope to verify.
+            if (content.Length != 0 || deferredSource is not null)
+                _payloads.Add(new((long)chunk.Offset + FileDataHeaderSize, content.Length,
+                    content.Memory, content.StreamOffset, content.Envelope, content.OffsetVerified));
             for (int i = 0; i < padding; i++) writer.Write((byte)0);
             WriteGuid(writer, FileDataFooter);
-            _fileData.Add(file.Id, (chunk, file.Content.Length));
+            _fileData.Add(file.Id, (chunk, file.Content));
         }
+
+        internal async ValueTask VerifyFileDataAsync(CancellationToken cancellationToken)
+        {
+            if (_pendingEnvelopeVerifications.Count != 0)
+            {
+                var prefixBuffer = new byte[DeferredBlobProbeSize];
+                foreach (var content in _pendingEnvelopeVerifications)
+                {
+                    var envelope = content.Envelope!;
+                    var prefix = prefixBuffer.AsMemory(0, Math.Min(prefixBuffer.Length, envelope.PayloadLength));
+                    deferredSource!.Position = envelope.PayloadOffset;
+                    try { await deferredSource.ReadExactlyAsync(prefix, cancellationToken).ConfigureAwait(false); }
+                    catch (EndOfStreamException ex) { throw new InvalidDataException("Incomplete OneNote BLOB envelope.", ex); }
+                    VerifyDeferredBlobFileDataOffset(prefix, envelope, content.StreamOffset, content.Length);
+                }
+            }
+            if (_pendingFileComparisons.Count == 0) return;
+
+            const int chunkSize = 64 * 1024;
+            var buffer = ArrayPool<byte>.Shared.Rent(2 * chunkSize);
+            try
+            {
+                foreach (var (left, right) in _pendingFileComparisons)
+                {
+                    for (int offset = 0; offset < left.Length;)
+                    {
+                        int count = Math.Min(left.Length - offset, chunkSize);
+                        var a = await ReadPartAsync(left, offset, buffer.AsMemory(0, count)).ConfigureAwait(false);
+                        var b = await ReadPartAsync(right, offset, buffer.AsMemory(chunkSize, count)).ConfigureAwait(false);
+                        if (!a.Span.SequenceEqual(b.Span)) throw ConflictingFileData();
+                        offset += count;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            }
+
+            async ValueTask<ReadOnlyMemory<byte>> ReadPartAsync(FileContent content, int offset, Memory<byte> slice)
+            {
+                if (content.StreamOffset < 0) return content.Memory.Slice(offset, slice.Length);
+                deferredSource!.Position = content.StreamOffset + offset;
+                await deferredSource.ReadExactlyAsync(slice, cancellationToken).ConfigureAwait(false);
+                return slice;
+            }
+        }
+
+        private static InvalidDataException ConflictingFileData() =>
+            new("OneNote file data GUID identifies conflicting payloads.");
 
         private (Chunk Location, bool HasOids, bool HasSpaces) WritePropertySet(CellId cell, ObjectGroupObject obj,
             Dictionary<Guid, uint> table)
         {
-            using var writer = new BinaryWriter(_file, System.Text.Encoding.UTF8, leaveOpen: true);
+            using var writer = new BinaryWriter(_metadata, Encoding.UTF8, leaveOpen: true);
             var input = new BinaryReaderEx(obj.Content);
             // MS-ONESTORE 2.6.1 and 2.7.8. The inline property body is already in
             // offline format. Rebase the ordered references onto this offline GUID table.
@@ -384,7 +485,7 @@ public static partial class OneNoteStandaloneWriter
             }
             fragments.Add((start, nodes.Count, length));
 
-            using var writer = new BinaryWriter(_file, System.Text.Encoding.UTF8, leaveOpen: true);
+            using var writer = new BinaryWriter(_metadata, Encoding.UTF8, leaveOpen: true);
             Chunk next = Nil;
             for (int i = fragments.Count - 1; i >= 0; i--)
             {
@@ -405,12 +506,14 @@ public static partial class OneNoteStandaloneWriter
 
         private Chunk BeginChunk(long length)
         {
-            if (_file.Position + length > MaximumSize)
+            if (_position + length > MaximumSize)
                 throw new InvalidDataException("Standalone OneNote output exceeds 128 MiB.");
-            return new((ulong)_file.Position, (uint)length);
+            var chunk = new Chunk((ulong)_position, (uint)length, (int)_metadata.Position);
+            _position += length;
+            return chunk;
         }
 
-        private ReadOnlySpan<byte> Bytes(Chunk chunk) => _file.GetBuffer().AsSpan((int)chunk.Offset, (int)chunk.Length);
+        private ReadOnlySpan<byte> Bytes(Chunk chunk) => _metadata.GetBuffer().AsSpan(chunk.MetadataOffset, (int)chunk.Length);
 
         private Guid NextId()
         {
@@ -471,9 +574,10 @@ public static partial class OneNoteStandaloneWriter
             return crc;
         }
 
-        public void Dispose() => _file.Dispose();
+        public void Dispose() => _metadata.Dispose();
 
-        private readonly record struct Chunk(ulong Offset, uint Length);
+        // MetadataOffset is used for metadata lookups. Only Offset and Length are serialized.
+        private readonly record struct Chunk(ulong Offset, uint Length, int MetadataOffset = 0);
 
         private sealed class ObjectSpace
         {

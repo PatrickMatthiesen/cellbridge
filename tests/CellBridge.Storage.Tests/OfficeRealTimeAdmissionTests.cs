@@ -21,10 +21,20 @@ public sealed class OfficeRealTimeAdmissionTests
     public async Task RepeatedDocumentActivityReportsBusyAndCanRetryWithoutPermissionChanges(bool together)
     {
         var provider = StorageTestDocuments.Memory();
-        var state = (await new CellBridgeDocumentService(provider).CreateAsync(
+        var setup = new CellBridgeDocumentService(provider);
+        var state = (await setup.CreateAsync(
             "/rtc-activity.docx", MinimalDocx.Create(), TestActor.Value))!;
+        IDocumentAuthorizationProvider? externalPolicy = null;
+        if (!together)
+        {
+            externalPolicy = new GatedPolicy(gateFirstCall: false);
+            setup = new CellBridgeDocumentService(provider, documentAuthorizationProvider: externalPolicy);
+            Assert.True(await setup.BindExternalAuthorizationAsync(state.ResourceId, state.StateVersion, null, Scope));
+            state = (await provider.Documents.FindAsync(new DocumentIdentity.Resource(state.ResourceId)))!;
+        }
         var repository = new ChurningControlReadRepository(provider.Documents);
-        var service = new CellBridgeDocumentService(new StorageProvider(repository, provider.Content));
+        var service = new CellBridgeDocumentService(new StorageProvider(repository, provider.Content),
+            documentAuthorizationProvider: externalPolicy);
 
         async Task Authorize()
         {
@@ -32,7 +42,7 @@ public sealed class OfficeRealTimeAdmissionTests
             {
                 var allowed = await service.AuthorizeOfficeRealTimeTogetherAsync(state.ResourceId,
                     state.LifecycleGeneration, [new(TestActor.Value, null, DocumentAccess.Read, false)],
-                    CancellationToken.None);
+                    CancellationToken.None, beforeConfirmation: static _ => ValueTask.CompletedTask);
                 Assert.Equal([true], allowed);
             }
             else
@@ -177,7 +187,8 @@ public sealed class OfficeRealTimeAdmissionTests
         };
 
         var admissionTask = service.AuthorizeOfficeRealTimeTogetherAsync(state.ResourceId,
-            state.LifecycleGeneration, checks, CancellationToken.None).AsTask();
+            state.LifecycleGeneration, checks, CancellationToken.None,
+            beforeConfirmation: static _ => ValueTask.CompletedTask).AsTask();
         await gate.FinalReadEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         var current = (await repository.ReadControlAsync(state.ResourceId))!;
@@ -278,7 +289,7 @@ public sealed class OfficeRealTimeAdmissionTests
         public void Advance(TimeSpan elapsed) => _now += elapsed;
     }
 
-    private sealed class GatedPolicy : IDocumentAuthorizationProvider
+    private sealed class GatedPolicy(bool gateFirstCall = true) : IDocumentAuthorizationProvider
     {
         private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -294,7 +305,7 @@ public sealed class OfficeRealTimeAdmissionTests
             CancellationToken cancellationToken = default)
         {
             _requests.Enqueue(request);
-            if (Interlocked.Exchange(ref _gated, 1) == 0)
+            if (gateFirstCall && Interlocked.Exchange(ref _gated, 1) == 0)
             {
                 _entered.TrySetResult();
                 await _release.Task.WaitAsync(cancellationToken);

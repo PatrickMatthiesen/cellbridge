@@ -7,146 +7,218 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
     RequestHashOptions? hashOptions = null, ProtocolHashingOptions? hashing = null,
     QueryResponseSpool? spool = null)
 {
-    private readonly Dictionary<ExGuid, DataElement> _elements = new();
-    private readonly HashSet<ExGuid> _saveIds = [];
-    private readonly List<QueryBudget> _queryBudgets = [];
-    private readonly Dictionary<ExGuid, DataElement> _projections = new();
-    private readonly ProtocolHashingOptions _hashing = hashing ?? ProtocolHashingOptions.Default;
+    private const string InvalidHashInput = "The query contains an object group unsuitable for negotiated hashing.";
 
-    private sealed record QueryBudget(HashSet<ExGuid> Ids, ulong Maximum);
+    private readonly Dictionary<ExGuid, (int Index, Projection Element)> _elements = new();
+    private readonly Dictionary<ExGuid, List<QueryBudget>> _budgetsByElement = new();
+    private readonly ProtocolHashingOptions _hashing = hashing ?? ProtocolHashingOptions.Default;
+    private readonly QueryResponseSpool.InlineBudget? _inline = spool?.CreateInlineBudget();
+    private long _projectedBytes;
+
+    private readonly record struct Projection(DataElement Original, DataElement Output, long Size, bool IsSaved);
+
+    private sealed class QueryBudget(ulong maximum, long used)
+    {
+        public ulong Maximum { get; } = maximum;
+        public long Used { get; set; } = used;
+    }
+
+    private sealed record PackageChanges(List<Projection> Elements, long ProjectedBytes, long PageBytes,
+        Dictionary<QueryBudget, long>? BudgetDeltas, Dictionary<byte[], long>? InlineDeltas, long InlineBytes);
+
+    private readonly record struct Admission(PackageChanges? Changes, string? Error = null);
 
     // This budget counts serialized data elements, as page selection does.
     // Mandatory save payloads must pass this same check before publication.
     // A cancelled save can also reach this check when recovering an accepted receipt.
-    public bool CanAppend(DataElementPackage? package) =>
-        TryCombine(package, true, CancellationToken.None, out _, out _, out _, out _);
+    public bool CanAppend(DataElementPackage? package) => TryCombine(package, save: true, CancellationToken.None).Error is null;
 
     public void AppendSave(FsshttpbResponse save)
     {
         // Publication already committed. Preserve its acknowledgment even when the
         // caller cancelled during commit. The service observes cancellation next.
-        if (!TryCombine(save.DataElementPackage, true, CancellationToken.None,
-            out var proposed, out var projected, out var saveIds, out var error))
+        var admission = TryCombine(save.DataElementPackage, save: true, CancellationToken.None);
+        if (admission.Error is { } error)
             throw new InvalidOperationException($"A published save response failed its preflight: {error}");
-        CommitPackage(save.DataElementPackage, proposed, projected, saveIds);
+        if (admission.Changes is { } changes) CommitPackage(changes);
+        else if (save.DataElementPackage is not null) response.DataElementPackage ??= new();
         response.SubResponses.AddRange(save.SubResponses);
     }
 
-    // Returns whether the admitted package may reference staged query bytes.
     public bool Append(FsshttpbResponse query, QueryChangesSubRequestData? controls = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        AppendQuery(query, controls, TryCombine(query.DataElementPackage, save: false, cancellationToken));
+
+    // Returns whether the admitted package may reference staged query bytes.
+    public async ValueTask<bool> AppendAsync(FsshttpbResponse query, QueryChangesSubRequestData? controls = null,
+        CancellationToken cancellationToken = default) =>
+        AppendQuery(query, controls, await TryCombineAsync(query.DataElementPackage, cancellationToken));
+
+    private bool AppendQuery(FsshttpbResponse query, QueryChangesSubRequestData? controls, Admission admission)
     {
-        if (!TryCombine(query.DataElementPackage, false, cancellationToken,
-            out var proposed, out var projected, out var saveIds, out var error))
+        if (admission.Error is { } error) Reject(query, error);
+        else if (admission.Changes is { } changes)
         {
-            Reject(query, error!);
-            response.SubResponses.AddRange(query.SubResponses);
-            return false;
+            CommitPackage(changes);
+            // Selection can finish an element beyond the threshold, and hashing
+            // can enlarge it. Freeze the admitted page's allowance for later
+            // merges and save preflight.
+            if (controls?.MaxDataElements is > 0)
+            {
+                var budget = new QueryBudget(Math.Max(controls.MaxDataElements.Value, checked((ulong)changes.PageBytes)),
+                    changes.PageBytes);
+                foreach (var element in changes.Elements)
+                {
+                    var id = element.Original.DataElementExtendedGuid;
+                    if (!_budgetsByElement.TryGetValue(id, out var constraints))
+                        _budgetsByElement.Add(id, constraints = []);
+                    constraints.Add(budget);
+                }
+            }
         }
-        CommitPackage(query.DataElementPackage, proposed, projected, saveIds);
-        // Selection can finish an element beyond the client threshold, and
-        // hashing can enlarge it. Freeze the admitted projected page's allowance
-        // for later merges and save preflight. TryCombine enforces previous
-        // allowances and the independent aggregate server limit first.
-        if (query.DataElementPackage is { } package && controls?.MaxDataElements is > 0)
+        else if (query.DataElementPackage is not null)
         {
-            var ids = package.DataElements.Select(e => e.DataElementExtendedGuid).ToHashSet();
-            _queryBudgets.Add(new(ids, Math.Max(controls.MaxDataElements.Value,
-                checked((ulong)ids.Sum(id => Size(projected[id]))))));
+            response.DataElementPackage ??= new();
         }
         response.SubResponses.AddRange(query.SubResponses);
-        return query.DataElementPackage is { DataElements.Count: > 0 };
+        return admission.Changes is not null;
     }
 
-    private bool TryCombine(DataElementPackage? package, bool save, CancellationToken ct,
-        out Dictionary<ExGuid, DataElement> proposed, out Dictionary<ExGuid, DataElement> projected,
-        out HashSet<ExGuid> saveIds, out string? error)
+    private Admission TryCombine(DataElementPackage? package, bool save, CancellationToken ct)
     {
-        proposed = new Dictionary<ExGuid, DataElement>(_elements);
-        projected = new();
-        saveIds = new(_saveIds);
-        error = null;
-        foreach (var element in package?.DataElements ?? [])
-        {
-            if (save) saveIds.Add(element.DataElementExtendedGuid);
-            if (proposed.TryGetValue(element.DataElementExtendedGuid, out var previous))
-            {
-                // A storage index is a transmission envelope. A PutChanges delta
-                // and a later full query can describe the same accepted map.
-                if (previous.DataElementType == DataElementType.StorageIndexDataElementData &&
-                    element.DataElementType == previous.DataElementType)
-                {
-                    try
-                    {
-                        proposed[element.DataElementExtendedGuid] = CombineIndexes(previous, element,
-                            generated: !saveIds.Contains(element.DataElementExtendedGuid), ct);
-                    }
-                    catch (InvalidDataException ex) { error = ex.Message; return false; }
-                    continue;
-                }
-                if (previous.DataElementType != element.DataElementType ||
-                    !PayloadEquals(previous, element, ct) ||
-                    !previous.SerialNumber.IsNull && !element.SerialNumber.IsNull && !previous.SerialNumber.Equals(element.SerialNumber))
-                {
-                    error = "Response results contain conflicting immutable data-element identities.";
-                    return false;
-                }
-                if (previous.SerialNumber.IsNull && !element.SerialNumber.IsNull)
-                {
-                    proposed[element.DataElementExtendedGuid] = element;
-                }
-            }
-            else
-            {
-                proposed.Add(element.DataElementExtendedGuid, element);
-            }
-        }
-        long proposedBytes = 0;
+        if (package is not { DataElements.Count: > 0 }) return default;
+        if (MergeElements(package, save, ct, out var error) is not { } proposed) return new(null, error);
+
+        var projected = new List<Projection>(proposed.Count);
         try
         {
-            foreach (var (id, element) in proposed)
+            foreach (var element in proposed.Values)
             {
                 ct.ThrowIfCancellationRequested();
-                DataElement output;
-                if (saveIds.Contains(id)) output = element;
-                else if (_elements.TryGetValue(id, out var original) && ReferenceEquals(original, element) &&
-                    _projections.TryGetValue(id, out var cached)) output = cached;
-                else output = Project(element, ct);
-                projected.Add(id, output);
-                proposedBytes = checked(proposedBytes + Size(output));
+                var output = ReuseProjection(element, save, out bool isSaved) ?? Project(element, ct);
+                projected.Add(new(element, output, Size(output), isSaved));
             }
         }
         catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException)
         {
-            error = "The query contains an object group unsuitable for negotiated hashing.";
-            return false;
+            return new(null, InvalidHashInput);
         }
-        if (proposedBytes > maxBytes)
+        return Validate(projected, ct);
+    }
+
+    private async ValueTask<Admission> TryCombineAsync(DataElementPackage? package, CancellationToken ct)
+    {
+        if (package is not { DataElements.Count: > 0 }) return default;
+        if (MergeElements(package, save: false, ct, out var error) is not { } proposed) return new(null, error);
+
+        var projected = new List<Projection>(proposed.Count);
+        try
         {
-            error = "The combined response payload exceeds the server data-element budget.";
-            return false;
-        }
-        var candidate = projected;
-        foreach (var constraint in _queryBudgets)
-        {
-            ulong used = 0;
-            foreach (var id in constraint.Ids)
+            foreach (var element in proposed.Values)
             {
-                ulong size = (ulong)Size(candidate[id]);
-                if (size > constraint.Maximum - used)
-                {
-                    error = "The projected response exceeds an admitted QueryChanges page allowance.";
-                    return false;
-                }
-                used += size;
+                ct.ThrowIfCancellationRequested();
+                var output = ReuseProjection(element, save: false, out bool isSaved) ?? await ProjectAsync(element, ct);
+                projected.Add(new(element, output, Size(output), isSaved));
             }
         }
-        if (package is not null && spool?.CanRetainInline(projected.Values, ct) == false)
+        catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException)
         {
-            error = "The request exceeds the server inline data-element budget.";
-            return false;
+            return new(null, InvalidHashInput);
         }
-        return true;
+        return Validate(projected, ct);
+    }
+
+    private Dictionary<ExGuid, DataElement>? MergeElements(DataElementPackage package, bool save, CancellationToken ct,
+        out string? error)
+    {
+        error = null;
+        var proposed = new Dictionary<ExGuid, DataElement>(package.DataElements.Count);
+        foreach (var element in package.DataElements)
+        {
+            var id = element.DataElementExtendedGuid;
+            var current = _elements.GetValueOrDefault(id).Element;
+            if (!proposed.TryGetValue(id, out var previous)) previous = current.Original;
+            if (previous is null)
+            {
+                proposed.Add(id, element);
+                continue;
+            }
+
+            // A storage index is a transmission envelope. A PutChanges delta
+            // and a later full query can describe the same accepted map.
+            if (previous.DataElementType == DataElementType.StorageIndexDataElementData &&
+                element.DataElementType == previous.DataElementType)
+            {
+                try { proposed[id] = CombineIndexes(previous, element, generated: !save && !current.IsSaved, ct); }
+                catch (InvalidDataException ex) { error = ex.Message; return null; }
+                continue;
+            }
+            if (previous.DataElementType != element.DataElementType ||
+                !PayloadEquals(previous, element, ct) ||
+                !previous.SerialNumber.IsNull && !element.SerialNumber.IsNull && !previous.SerialNumber.Equals(element.SerialNumber))
+            {
+                error = "Response results contain conflicting immutable data-element identities.";
+                return null;
+            }
+            proposed[id] = previous.SerialNumber.IsNull && !element.SerialNumber.IsNull ? element : previous;
+        }
+        return proposed;
+    }
+
+    private DataElement? ReuseProjection(DataElement element, bool save, out bool isSaved)
+    {
+        var current = _elements.GetValueOrDefault(element.DataElementExtendedGuid).Element;
+        isSaved = save || current.IsSaved;
+        if (isSaved) return element;
+        return ReferenceEquals(current.Original, element) ? current.Output : null;
+    }
+
+    private Admission Validate(List<Projection> projected, CancellationToken ct)
+    {
+        long deltaBytes = 0;
+        long pageBytes = 0;
+        Dictionary<QueryBudget, long>? budgetDeltas = null;
+        foreach (var element in projected)
+        {
+            ct.ThrowIfCancellationRequested();
+            var id = element.Original.DataElementExtendedGuid;
+            long delta = element.Size - _elements.GetValueOrDefault(id).Element.Size;
+            deltaBytes = checked(deltaBytes + delta);
+            pageBytes = checked(pageBytes + element.Size);
+            if (delta == 0 || !_budgetsByElement.TryGetValue(id, out var budgets)) continue;
+            budgetDeltas ??= new();
+            foreach (var budget in budgets)
+                budgetDeltas[budget] = checked(budgetDeltas.GetValueOrDefault(budget) + delta);
+        }
+        long projectedBytes = checked(_projectedBytes + deltaBytes);
+        if (projectedBytes > maxBytes)
+            return new(null, "The combined response payload exceeds the server data-element budget.");
+
+        if (budgetDeltas is not null)
+        {
+            foreach (var (budget, delta) in budgetDeltas)
+            {
+                // Both the old and new page usage are bounded by the aggregate
+                // long-sized budget. The client allowance itself can be ulong.MaxValue.
+                if (checked((ulong)(budget.Used + delta)) > budget.Maximum)
+                    return new(null, "The projected response exceeds an admitted QueryChanges page allowance.");
+            }
+        }
+
+        Dictionary<byte[], long>? inlineDeltas = null;
+        long inlineBytes = 0;
+        if (_inline is not null)
+        {
+            foreach (var element in projected)
+            {
+                ct.ThrowIfCancellationRequested();
+                var previous = _elements.GetValueOrDefault(element.Original.DataElementExtendedGuid).Element.Output;
+                _inline.TrackChange(previous, element.Output, ref inlineDeltas);
+            }
+            if (inlineDeltas is not null && !_inline.CanRetainInline(inlineDeltas, ct, out inlineBytes))
+                return new(null, "The request exceeds the server inline data-element budget.");
+        }
+        return new(new(projected, projectedBytes, pageBytes, budgetDeltas, inlineDeltas, inlineBytes));
     }
 
     private bool PayloadEquals(DataElement left, DataElement right, CancellationToken ct) =>
@@ -155,9 +227,22 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
     private DataElement Project(DataElement element, CancellationToken ct)
     {
         if (spool is null) return ObjectGroupWireHash.Project(element, hashOptions, _hashing);
-        var source = _hashing.Enabled && hashOptions?.Requested == true &&
-            element.DataElementType == DataElementType.ObjectGroupDataElementData
-                ? spool.ReadForHash(element) : element;
+        var source = NeedsHashInput(element) ? spool.ReadForHash(element) : element;
+        return ProjectSpoolPayload(element, source, ct);
+    }
+
+    private async ValueTask<DataElement> ProjectAsync(DataElement element, CancellationToken ct)
+    {
+        if (spool is null) return ObjectGroupWireHash.Project(element, hashOptions, _hashing);
+        var source = NeedsHashInput(element) ? await spool.ReadForHashAsync(element, ct) : element;
+        return ProjectSpoolPayload(element, source, ct);
+    }
+
+    private bool NeedsHashInput(DataElement element) => _hashing.Enabled && hashOptions?.Requested == true &&
+        element.DataElementType == DataElementType.ObjectGroupDataElementData;
+
+    private DataElement ProjectSpoolPayload(DataElement element, DataElement source, CancellationToken ct)
+    {
         var payload = ObjectGroupWireHash.ProjectPayload(source, hashOptions, _hashing);
         ct.ThrowIfCancellationRequested();
         if (payload is null) return element;
@@ -167,7 +252,7 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
         if (hashOptions!.HashesInsteadOfData)
             result.Data = payload;
         else
-            spool.PrependPayload(element, result, payload);
+            spool!.PrependPayload(element, result, payload);
         return result;
     }
 
@@ -193,21 +278,29 @@ internal sealed class QueryChangesResponseAssembler(FsshttpbResponse response, l
         { Data = StorageIndexPatch.Serialize(mappings.Values) };
     }
 
-    private void CommitPackage(DataElementPackage? package, Dictionary<ExGuid, DataElement> proposed,
-        Dictionary<ExGuid, DataElement> projected, HashSet<ExGuid> saveIds)
+    private void CommitPackage(PackageChanges changes)
     {
-        if (package is not null)
+        var output = (response.DataElementPackage ??= new()).DataElements;
+        foreach (var element in changes.Elements)
         {
-            response.DataElementPackage ??= new();
-            response.DataElementPackage.DataElements.Clear();
-            response.DataElementPackage.DataElements.AddRange(projected.Values);
-            _elements.Clear();
-            foreach (var pair in proposed) _elements.Add(pair.Key, pair.Value);
-            _projections.Clear();
-            foreach (var pair in projected) _projections.Add(pair.Key, pair.Value);
-            _saveIds.Clear();
-            _saveIds.UnionWith(saveIds);
+            var id = element.Original.DataElementExtendedGuid;
+            if (_elements.TryGetValue(id, out var current))
+            {
+                _elements[id] = (current.Index, element);
+                if (!ReferenceEquals(current.Element.Output, element.Output))
+                    output[current.Index] = element.Output;
+            }
+            else
+            {
+                _elements.Add(id, (output.Count, element));
+                output.Add(element.Output);
+            }
         }
+        _projectedBytes = changes.ProjectedBytes;
+        if (changes.BudgetDeltas is { } budgetDeltas)
+            foreach (var (budget, delta) in budgetDeltas) budget.Used = checked(budget.Used + delta);
+        if (changes.InlineDeltas is { } inlineDeltas)
+            _inline!.Commit(inlineDeltas, changes.InlineBytes);
     }
 
     // Admission has always counted Current framing, independently of the final

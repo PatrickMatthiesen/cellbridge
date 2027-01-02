@@ -10,7 +10,8 @@ namespace CellBridge.AspNetCore;
 
 // Retain only mutable room information. The document's verified ZIP index supplies the
 // published dictionary. Each participant has its own keys for membership and replay receipts.
-internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = null)
+internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = null,
+    Action<OcsRoom, OcsPackageIndex?>? onPackageIndexChanged = null, Action? onPackageIndexUsed = null)
 {
     private sealed record SessionData(string Id, string Format, string Path, DocumentAuthorizationBinding? Policy,
         long Sequence, long HostSequence, long? LastRevision, long? IndexSavedRevision,
@@ -27,6 +28,33 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
 
     private bool restoresPublishedContent;
     internal CollaborationCursor? Cursor { get; private set; }
+    private OcsPackageIndex? packageIndex;
+    internal OcsPackageIndex? PackageIndex
+    {
+        get => Volatile.Read(ref packageIndex);
+        private set
+        {
+            if (onPackageIndexChanged is null) WritePackageIndex(value);
+            else onPackageIndexChanged(this, value);
+        }
+    }
+
+    internal void WritePackageIndex(OcsPackageIndex? index) => Volatile.Write(ref packageIndex, index);
+
+    internal OcsPackageIndex? TakePackageIndex()
+    {
+        var index = PackageIndex;
+        if (index is not null) onPackageIndexUsed?.Invoke();
+        return index;
+    }
+
+    // Restoring an empty view must leave the other view's index available to reuse.
+    private void ClearPackageIndex()
+    {
+        if (PackageIndex is not null) PackageIndex = null;
+    }
+
+    internal void RememberPackageIndex(OcsPackageIndex index) => PackageIndex = index;
     internal bool Modified => writes.Count != 0 || removals.Count != 0;
 
     private static string UploadKey(string participant, string id) =>
@@ -148,6 +176,7 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
         foreach (var part in wireChanges.Values) part.Override?.Blob.Dispose();
         wireChanges.Clear();
         ReleaseManifest();
+        ClearPackageIndex();
         pendingSince = lastWordEdit = null;
         excelBase = null;
         lastRevision = indexSavedRevision = null;
@@ -220,7 +249,8 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
         // A PowerPoint wire name can change without republishing the ZIP.
         if (source.Presentation is not null && Cursor != source.Cursor) return;
         InstallManifest(source.Word?.CopyManifest() ??
-            new(new(source.Main, StringComparer.Ordinal), source.Presentation?.Copy()));
+            new(new(source.Main, StringComparer.Ordinal), source.Presentation?.Copy(),
+                PackageIndex: source.PackageIndex));
     }
 
     internal void InstallManifest(OcsManifest manifest)
@@ -228,6 +258,8 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
         Main = manifest.Entries;
         Presentation = manifest.Presentation;
         Word = manifest.Word;
+        if (manifest.PackageIndex is { } index) PackageIndex = index;
+        else ClearPackageIndex();
         if (Word is not null)
             foreach (var name in Alternate.Keys) Main.Remove(name);
         // A remote deletion carries only the record key, even when the
@@ -311,6 +343,7 @@ internal sealed partial class OcsRoom(Action<CollaborationChange>? publish = nul
                     {
                         if (Presentation is not null) partNames.Clear();
                         ReleaseManifest();
+                        ClearPackageIndex();
                     }
                     Id = session.Id;
                     Format = session.Format;

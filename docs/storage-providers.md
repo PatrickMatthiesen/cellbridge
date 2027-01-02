@@ -365,11 +365,19 @@ store graph metadata and an attachment directory before the attachment bytes.
 Scoped queries and page edits can reuse immutable attachment chunks. Reading
 an older section without this directory still loads its full graph.
 
-The first HTTP download, HEAD or range request for an online revision can
-require a full standalone export. The process caches up to 16 exports and
-128 MiB in total. Exports over 256 KiB use temporary files when available.
-Every request still checks access to the selected revision. Eviction or a
-restart forces a new export.
+V3 online OneNote packages record each attachment's file-data offset in the
+BLOB directory. HTTP `HEAD` computes the standalone export length from the
+export layout. `GET` and single-range downloads stream the export directly
+from attachment chunks and verify each selected attachment's file-data offset
+against its BLOB envelope before sending its bytes, including for partial
+attachment ranges. When a download includes an entire attachment, CellBridge
+also verifies the directory SHA-256 of its BLOB envelope and any duplicate
+BLOB envelopes before sending the attachment's final chunk. These requests
+need no export cache or temporary files. Attachments in V2 packages have unknown
+offsets. V3 packages created by metadata-only edits to V2 packages can keep
+those offsets unknown until the attachments are rewritten. Both use a bounded
+per-host cache of probed offsets to compute the layout on repeat requests.
+Every request checks access to the selected revision.
 
 For Office saves, CellBridge reads the ZIP end record and central directory,
 checks the file type and bounds each local record by the next record or

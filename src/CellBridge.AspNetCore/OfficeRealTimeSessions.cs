@@ -25,13 +25,6 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
     private const int MaxPayloadBytes = 64 * 1024;
     private static readonly TimeSpan DispatchTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan RecipientSendTimeout = TimeSpan.FromSeconds(1);
-    private static readonly HashSet<string> ChangeTokenFields = new(StringComparer.Ordinal)
-    {
-        "ChangeToken", "ClientId", "CorrelationId", "EventCommitTimestampUtc", "EventReason",
-        "EventRequestId", "EventSourceApp", "IsVerificationEvent", "PartIds", "Properties",
-        "Source", "SubscriptionId", "SyncToken"
-    };
-
     private readonly object _sync = new();
     private readonly Dictionary<RoomKey, Room> _rooms = [];
     private readonly Dictionary<string, Connection> _connections = new(StringComparer.Ordinal);
@@ -253,15 +246,7 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
     {
         using var operationDeadline = CreateDeadline(cancellationToken);
         cancellationToken = operationDeadline.Token;
-        if (!TryValidatePayload(payload, out JsonDocument? document) || document is null) return false;
-        using (document)
-        {
-            // Native presence carries application state without an A field. The
-            // authenticated connection owns the dictionary key, not its payload.
-            if (!IdentityFieldMatches(document.RootElement, "A", ticket.ClientId) ||
-                !IdentityFieldMatches(document.RootElement, "clientId", ticket.ClientId) ||
-                !IdentityFieldMatches(document.RootElement, "Cid", ticket.ClientId, allowEmpty: true)) return false;
-        }
+        if (!OfficeRealTimePayloadValidator.IsValidPresencePayload(payload, ticket.ClientId, MaxPayloadBytes)) return false;
         return await RelayAsync(ticket, connectionId, DocumentAccess.Read, "presenceUpdated",
             [new Dictionary<string, string> { [ClientKey(ticket.ClientId)] = payload }, Array.Empty<string>()],
             (room, _) =>
@@ -281,47 +266,21 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
     {
         using var operationDeadline = CreateDeadline(cancellationToken);
         cancellationToken = operationDeadline.Token;
-        // Native Office also sends channel 1 as a signal with no JSON body.
-        // Validate that shape separately and relay the original empty string.
-        var validationPayload = channel == 1 && payload == string.Empty ? "{}" : payload;
-        if ((!IsClientChannel(channel) && channel != 4) || !TryValidatePayload(validationPayload, out JsonDocument? document) || document is null)
+        if (!OfficeRealTimePayloadValidator.TryValidateUpdateNotification(channel, payload, ticket.ClientId,
+            collaborationEnabled, MaxPayloadBytes, out var validation))
             return false;
-        using (document)
-        {
-            JsonElement root = document.RootElement;
-            // The captured native iPhone sends an empty channel-2 message as part
-            // of its connection lifecycle. Accept it after a read check without
-            // relaying it as document state.
-            if (channel == 2)
-            {
-                if (root.EnumerateObject().Any()) return false;
-                return await AuthorizeSenderAsync(ticket, connectionId, DocumentAccess.Read, cancellationToken).ConfigureAwait(false);
-            }
-            if (channel == 4)
-            {
-                if (!OfficeRealTimeExcelNotificationValidator.TryGetReportAccess(root, collaborationEnabled, out var reportAccess) ||
-                    !await AuthorizeAsync(ticket, reportAccess, true, cancellationToken).ConfigureAwait(false))
-                    return false;
-                lock (_sync)
-                    return !IsExpired(ticket) && _connections.TryGetValue(connectionId, out var connection) &&
-                        connection.Ticket == ticket;
-            }
-            if (channel == 1)
-            {
-                if (payload != string.Empty && !IsValidChannelOne(root)) return false;
-            }
-            else if (channel != 3 && root.TryGetProperty("A", out JsonElement senderValue))
-            {
-                if (senderValue.ValueKind != JsonValueKind.String ||
-                    !Guid.TryParse(senderValue.GetString(), out Guid populatedSender) || populatedSender != ticket.ClientId) return false;
-            }
-            if (channel == 3 && !OfficeRealTimeChannel3Validator.IsValid(root, ticket.ClientId)) return false;
-            if (channel == 8 && !root.TryGetProperty("SL2", out _) &&
-                !OfficeRealTimeExcelNotificationValidator.IsValid(root, 8, ticket.ClientId)) return false;
-        }
+        if (validation.Relay)
+            return await RelayAsync(ticket, connectionId, validation.RequiredAccess, "updateNotification",
+                [channel, payload], (_, _) => Task.FromResult(true), cancellationToken).ConfigureAwait(false);
 
-        return await RelayAsync(ticket, connectionId, DocumentAccess.Write, "updateNotification",
-            [channel, payload], (_, _) => Task.FromResult(true), cancellationToken).ConfigureAwait(false);
+        if (channel == 2)
+            return await AuthorizeSenderAsync(ticket, connectionId, validation.RequiredAccess, cancellationToken).ConfigureAwait(false);
+
+        if (!await AuthorizeAsync(ticket, validation.RequiredAccess, true, cancellationToken).ConfigureAwait(false))
+            return false;
+        lock (_sync)
+            return !IsExpired(ticket) && _connections.TryGetValue(connectionId, out var connection) &&
+                connection.Ticket == ticket;
     }
 
     public async Task PublishServerNotificationAsync(OfficeRealTimeServerNotification notification,
@@ -759,61 +718,6 @@ internal sealed class OfficeRealTimeSessionStore : IOfficeRealTimeSessionStore, 
         CancellationTokenSource source = CancellationTokenSource.CreateLinkedTokenSource(token);
         source.CancelAfter(DispatchTimeout);
         return source;
-    }
-
-    private static bool IsClientChannel(int channel) => channel is 1 or 2 or 3 or 8 or 14 or 18;
-
-    private static bool IsValidChannelOne(JsonElement root)
-    {
-        HashSet<string> allowed = new(StringComparer.Ordinal) { "HQ", "Id", "NT", "WEB" };
-        foreach (JsonProperty property in root.EnumerateObject())
-        {
-            if (ChangeTokenFields.Contains(property.Name) || !allowed.Contains(property.Name)) return false;
-        }
-        return root.EnumerateObject().Any();
-    }
-
-    private static bool IdentityFieldMatches(JsonElement root, string fieldName, Guid clientId, bool allowEmpty = false)
-    {
-        if (!root.TryGetProperty(fieldName, out JsonElement value)) return true;
-        if (value.ValueKind != JsonValueKind.String) return false;
-        string? text = value.GetString();
-        if (allowEmpty && string.IsNullOrEmpty(text)) return true;
-        return Guid.TryParse(text, out Guid suppliedClient) && suppliedClient == clientId;
-    }
-
-    private static bool TryValidatePayload(string? payload, out JsonDocument? document)
-    {
-        document = null;
-        if (payload is null) return false;
-        if (Encoding.UTF8.GetByteCount(payload) > MaxPayloadBytes) return false;
-        try
-        {
-            JsonDocument parsed = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 16, CommentHandling = JsonCommentHandling.Disallow });
-            if (parsed.RootElement.ValueKind != JsonValueKind.Object || HasDuplicateProperty(parsed.RootElement))
-            {
-                parsed.Dispose();
-                return false;
-            }
-            document = parsed;
-            return true;
-        }
-        catch (JsonException) { return false; }
-    }
-
-    private static bool HasDuplicateProperty(JsonElement element)
-    {
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            HashSet<string> names = new(StringComparer.Ordinal);
-            foreach (JsonProperty property in element.EnumerateObject())
-                if (!names.Add(property.Name) || HasDuplicateProperty(property.Value)) return true;
-        }
-        else if (element.ValueKind == JsonValueKind.Array)
-        {
-            foreach (JsonElement value in element.EnumerateArray()) if (HasDuplicateProperty(value)) return true;
-        }
-        return false;
     }
 
     private sealed class Room

@@ -158,6 +158,8 @@ public static class IndexedDocumentPublicationBuilder
             ZipIndexSha256 = zipIndexDigest,
             ZipCollaborationIdsSha256 = validation?.CollectsCollaborationIds == true
                 ? zipIndex!.ComputeCollaborationIdsDigest(zipIndexDigest!) : null,
+            OcsPresentationSupported = validation?.OcsPresentationSupported,
+            ZipPresentationAliasesSha256 = zipIndex?.ComputePresentationAliasesDigest(zipIndexDigest!),
             IsOpaqueHostContent = zipIndex is null && hostExtension is null,
             HostFileExtension = hostExtension,
             IsOneNoteOnline = online,

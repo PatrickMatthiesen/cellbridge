@@ -60,28 +60,64 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
     internal IReadOnlyDictionary<Guid, DocumentHead> ObservedQueries => _observedQueries;
     internal bool IsOnDisk => _stream.IsOnDisk;
 
-    // The Cell can keep reshaping its package until it completes. Check only
-    // its proposed output and the buffers already retained by completed Cells.
-    internal bool CanRetainInline(IEnumerable<DataElement> elements, CancellationToken ct)
-    {
-        long remaining = maximumBytes - _inlineBytes;
-        var proposed = new HashSet<byte[]>(InlineBufferComparer.Instance);
-        foreach (var element in elements)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (_elements.TryGetValue(element, out var extent))
-            {
-                if (!Fits(extent.Inline) || !Fits(extent.Prefix)) return false;
-            }
-            else if (!Fits(element.Data)) return false;
-        }
-        return true;
+    internal InlineBudget CreateInlineBudget() => new(this, maximumBytes);
 
-        bool Fits(byte[]? bytes)
+    // Cells assemble serially. The request-wide set of retained buffers stays
+    // fixed while this Cell tracks references in its own projected package.
+    internal sealed class InlineBudget(QueryResponseSpool spool, long maximumBytes)
+    {
+        private readonly Dictionary<byte[], long> _references = new(InlineBufferComparer.Instance);
+        private long _bytes;
+
+        internal void TrackChange(DataElement? previous, DataElement current, ref Dictionary<byte[], long>? deltas)
         {
-            if (bytes is not { Length: > 0 } || _inline.Contains(bytes) || !proposed.Add(bytes)) return true;
-            remaining -= bytes.Length;
-            return remaining >= 0;
+            if (ReferenceEquals(previous, current)) return;
+            if (previous is not null) TrackElement(previous, -1, ref deltas);
+            TrackElement(current, 1, ref deltas);
+        }
+
+        private void TrackElement(DataElement element, int delta, ref Dictionary<byte[], long>? deltas)
+        {
+            if (spool._elements.TryGetValue(element, out var extent))
+            {
+                TrackBuffer(extent.Inline, delta, ref deltas);
+                TrackBuffer(extent.Prefix, delta, ref deltas);
+            }
+            else
+                TrackBuffer(element.Data, delta, ref deltas);
+        }
+
+        private void TrackBuffer(byte[]? bytes, int delta, ref Dictionary<byte[], long>? deltas)
+        {
+            if (bytes is not { Length: > 0 } || spool._inline.Contains(bytes)) return;
+            deltas ??= new(InlineBufferComparer.Instance);
+            deltas[bytes] = deltas.GetValueOrDefault(bytes) + delta;
+        }
+
+        internal bool CanRetainInline(Dictionary<byte[], long> deltas, CancellationToken ct, out long bytes)
+        {
+            bytes = _bytes;
+            foreach (var (buffer, delta) in deltas)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (delta == 0) continue;
+                long previous = _references.GetValueOrDefault(buffer);
+                if (previous == 0) bytes += buffer.Length;
+                else if (previous + delta == 0) bytes -= buffer.Length;
+            }
+            return bytes <= maximumBytes - spool._inlineBytes;
+        }
+
+        internal void Commit(Dictionary<byte[], long> deltas, long bytes)
+        {
+            foreach (var (buffer, delta) in deltas)
+            {
+                if (delta == 0) continue;
+                long count = _references.GetValueOrDefault(buffer) + delta;
+                if (count == 0) _references.Remove(buffer);
+                else _references[buffer] = count;
+            }
+            _bytes = bytes;
         }
     }
 
@@ -329,11 +365,27 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
 
     internal DataElement ReadForHash(DataElement element)
     {
-        if (_elements.TryGetValue(element, out var extent) && extent.Prefix is null &&
+        if (!_elements.TryGetValue(element, out var extent)) return element;
+        return BorrowForHash(element, extent) ?? Materialize(element);
+    }
+
+    internal async ValueTask<DataElement> ReadForHashAsync(DataElement element, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_elements.TryGetValue(element, out var extent)) return element;
+        if (BorrowForHash(element, extent) is { } borrowed) return borrowed;
+        var payload = GC.AllocateUninitializedArray<byte>(extent.WireLength);
+        await ReadAsync(extent, 0, payload, cancellationToken);
+        return new(element.DataElementType, element.DataElementExtendedGuid, element.SerialNumber) { Data = payload };
+    }
+
+    private static DataElement? BorrowForHash(DataElement element, Extent extent)
+    {
+        if (extent.Prefix is null &&
             MemoryMarshal.TryGetArray(extent.Borrowed, out var bytes) &&
             bytes.Array is { } array && bytes.Count == array.Length && bytes.Count == extent.Length)
             return new(element.DataElementType, element.DataElementExtendedGuid, element.SerialNumber) { Data = array };
-        return Materialize(element);
+        return null;
     }
 
     internal void PrependPayload(DataElement element, DataElement projected, byte[] prefix)
@@ -472,6 +524,24 @@ internal sealed class QueryResponseSpool(long maximumBytes = 512L * 1024 * 1024,
             {
                 block.Source.Position = block.Offset;
                 block.Source.ReadExactly(bytes[..block.Length]);
+            }
+            position += block.Length;
+            bytes = bytes[block.Length..];
+        }
+    }
+
+    private async ValueTask ReadAsync(Extent extent, int position, Memory<byte> bytes, CancellationToken cancellationToken)
+    {
+        while (!bytes.IsEmpty)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var block = NextBlock(extent, position, bytes.Length);
+            if (block.Source is null)
+                block.Memory.CopyTo(bytes);
+            else
+            {
+                block.Source.Position = block.Offset;
+                await block.Source.ReadExactlyAsync(bytes[..block.Length], cancellationToken);
             }
             position += block.Length;
             bytes = bytes[block.Length..];

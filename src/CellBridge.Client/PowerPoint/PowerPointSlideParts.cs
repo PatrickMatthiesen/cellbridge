@@ -24,13 +24,15 @@ internal sealed partial class PowerPointPackage
 
     private IEnumerable<string> RegisteredLayouts()
     {
+        var presentationRelationships = ReadRelationshipIndex(PresentationPart);
         foreach (var master in _presentation.Element(P + "sldMasterIdLst")?.Elements(P + "sldMasterId") ?? [])
         {
-            var masterPart = FindReferencedPart(PresentationPart, master, "slideMaster");
+            var masterPart = FindReferencedPart(PresentationPart, presentationRelationships, master, "slideMaster");
             var root = Root(masterPart, P + "sldMaster");
+            var masterRelationships = ReadRelationshipIndex(masterPart);
             foreach (var layout in root.Element(P + "sldLayoutIdLst")?.Elements(P + "sldLayoutId") ?? [])
             {
-                var part = FindReferencedPart(masterPart, layout, "slideLayout");
+                var part = FindReferencedPart(masterPart, masterRelationships, layout, "slideLayout");
                 if (!string.Equals(FindRelatedPart(part, "slideMaster"), masterPart, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("A slide layout does not refer back to its registered master.");
                 yield return part;

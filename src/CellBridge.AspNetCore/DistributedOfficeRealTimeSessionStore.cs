@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Text;
 using System.Text.Json;
 using CellBridge.Storage.Abstractions;
 using Microsoft.AspNetCore.SignalR;
@@ -31,13 +30,6 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
     // applies the slower fallback room poll without waiting on worker capacity.
     private static readonly TimeSpan SchedulerInterval = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(250);
-    private static readonly HashSet<string> ChangeTokenFields = new(StringComparer.Ordinal)
-    {
-        "ChangeToken", "ClientId", "CorrelationId", "EventCommitTimestampUtc", "EventReason",
-        "EventRequestId", "EventSourceApp", "IsVerificationEvent", "PartIds", "Properties",
-        "Source", "SubscriptionId", "SyncToken"
-    };
-
     private readonly object _sync = new();
     private readonly Dictionary<string, LocalConnection> _connections = new(StringComparer.Ordinal);
     private readonly Dictionary<OfficeRealTimeRoomKey, LocalRoom> _rooms = [];
@@ -402,11 +394,7 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         string payload, CancellationToken cancellationToken)
     {
         if (IsStopping) return false;
-        if (!TryValidatePayload(payload, out var document) || document is null) return false;
-        using (document)
-            if (!IdentityMatches(document.RootElement, "A", ticket.ClientId) ||
-                !IdentityMatches(document.RootElement, "clientId", ticket.ClientId) ||
-                !IdentityMatches(document.RootElement, "Cid", ticket.ClientId, true)) return false;
+        if (!OfficeRealTimePayloadValidator.IsValidPresencePayload(payload, ticket.ClientId, MaxPayloadBytes)) return false;
         if (!TryGet(connectionId, ticket, out var sender)) return false;
         using var deadline = CreateDeadline(cancellationToken);
         if (!await AuthorizeAsync(ticket, DocumentAccess.Read, true, deadline.Token).ConfigureAwait(false))
@@ -419,47 +407,19 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
         int channel, string payload, CancellationToken cancellationToken)
     {
         if (IsStopping) return false;
-        // Preserve the captured empty channel-1 signal through the backplane.
-        var validationPayload = channel == 1 && payload == string.Empty ? "{}" : payload;
-        if ((!IsClientChannel(channel) && channel != 4) || !TryValidatePayload(validationPayload, out var document) || document is null)
+        if (!OfficeRealTimePayloadValidator.TryValidateUpdateNotification(channel, payload, ticket.ClientId,
+            _collaborationEnabled, MaxPayloadBytes, out var validation))
             return false;
-        using (document)
-        {
-            var root = document.RootElement;
-            // The captured iPhone sends an empty channel-2 lifecycle message.
-            // Acknowledge it after the read check, without publishing an event.
-            if (channel == 2)
-            {
-                if (root.EnumerateObject().Any() || !TryGet(connectionId, ticket, out var requester)) return false;
-                using var checkDeadline = CreateDeadline(cancellationToken);
-                if (!await AuthorizeAsync(ticket, DocumentAccess.Read, true, checkDeadline.Token).ConfigureAwait(false))
-                {
-                    await DenyAsync(requester, checkDeadline.Token).ConfigureAwait(false);
-                    return false;
-                }
-                return TryGet(connectionId, ticket, out _);
-            }
-            if (channel == 4)
-            {
-                if (!OfficeRealTimeExcelNotificationValidator.TryGetReportAccess(root, _collaborationEnabled, out var reportAccess) ||
-                    !TryGet(connectionId, ticket, out _)) return false;
-                using var checkDeadline = CreateDeadline(cancellationToken);
-                return await AuthorizeAsync(ticket, reportAccess, true, checkDeadline.Token).ConfigureAwait(false) &&
-                    TryGet(connectionId, ticket, out _);
-            }
-            if (channel == 1 && payload != string.Empty && !IsValidChannelOne(root)) return false;
-            if (channel != 1 && channel != 3 && root.TryGetProperty("A", out var senderValue) &&
-                (senderValue.ValueKind != JsonValueKind.String || !Guid.TryParse(senderValue.GetString(), out var suppliedId) || suppliedId != ticket.ClientId)) return false;
-            if (channel == 3 && !OfficeRealTimeChannel3Validator.IsValid(root, ticket.ClientId)) return false;
-            if (channel == 8 && !root.TryGetProperty("SL2", out _) &&
-                !OfficeRealTimeExcelNotificationValidator.IsValid(root, 8, ticket.ClientId)) return false;
-        }
         if (!TryGet(connectionId, ticket, out var connection)) return false;
         using var deadline = CreateDeadline(cancellationToken);
-        if (!await AuthorizeAsync(ticket, DocumentAccess.Write, true, deadline.Token).ConfigureAwait(false))
-        { await DenyAsync(connection, deadline.Token).ConfigureAwait(false); return false; }
+        if (!await AuthorizeAsync(ticket, validation.RequiredAccess, true, deadline.Token).ConfigureAwait(false))
+        {
+            if (channel != 4) await DenyAsync(connection, deadline.Token).ConfigureAwait(false);
+            return false;
+        }
+        if (!validation.Relay) return TryGet(connectionId, ticket, out _);
         return await PublishAsync(connection, "notification", "updateNotification", JsonSerializer.Serialize(new { channel, payload }),
-            DocumentAccess.Write, deadline.Token).ConfigureAwait(false);
+            validation.RequiredAccess, deadline.Token).ConfigureAwait(false);
     }
 
     public async Task PublishServerNotificationAsync(OfficeRealTimeServerNotification notification,
@@ -1337,46 +1297,6 @@ internal sealed class DistributedOfficeRealTimeSessionStore : IOfficeRealTimeSes
     }
 
     private static string ClientKey(Guid clientId) => clientId.ToString("B").ToLowerInvariant();
-    private static bool IsClientChannel(int channel) => channel is 1 or 2 or 3 or 8 or 14 or 18;
-    private static bool IsValidChannelOne(JsonElement root)
-    {
-        HashSet<string> allowed = new(StringComparer.Ordinal) { "HQ", "Id", "NT", "WEB" };
-        foreach (var property in root.EnumerateObject())
-            if (ChangeTokenFields.Contains(property.Name) || !allowed.Contains(property.Name)) return false;
-        return root.EnumerateObject().Any();
-    }
-    private static bool IdentityMatches(JsonElement root, string name, Guid client, bool allowEmpty = false)
-    {
-        if (!root.TryGetProperty(name, out var value)) return true;
-        if (value.ValueKind != JsonValueKind.String) return false;
-        string? text = value.GetString();
-        return allowEmpty && string.IsNullOrEmpty(text) || Guid.TryParse(text, out var parsed) && parsed == client;
-    }
-    private static bool TryValidatePayload(string? payload, out JsonDocument? document)
-    {
-        document = null;
-        if (payload is null || Encoding.UTF8.GetByteCount(payload) > MaxPayloadBytes) return false;
-        try
-        {
-            var parsed = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 16, CommentHandling = JsonCommentHandling.Disallow });
-            if (parsed.RootElement.ValueKind != JsonValueKind.Object || HasDuplicate(parsed.RootElement)) { parsed.Dispose(); return false; }
-            document = parsed;
-            return true;
-        }
-        catch (JsonException) { return false; }
-    }
-    private static bool HasDuplicate(JsonElement element)
-    {
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var property in element.EnumerateObject()) if (!names.Add(property.Name) || HasDuplicate(property.Value)) return true;
-        }
-        else if (element.ValueKind == JsonValueKind.Array)
-            foreach (var value in element.EnumerateArray()) if (HasDuplicate(value)) return true;
-        return false;
-    }
-
     private enum WorkKind { Heartbeat, Authorization, Poll, Reap, Cleanup }
     private sealed record WorkRequest(WorkKind Kind, DateTimeOffset QueuedUtc);
     private sealed record ReadyWork(LocalRoom? Room, WorkRequest? Request);

@@ -1,6 +1,7 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.CompilerServices;
-using System.Collections.Immutable;
+using System.Runtime.InteropServices;
 using CellBridge.Storage.Abstractions;
 using CellBridge.FssHttp;
 using CellBridge.Storage;
@@ -20,8 +21,8 @@ public sealed class FssHttpLockCoordinator
 
     private FssHttpLockCoordinator(StoredDocument document) => _document = document;
     private string? _schemaLockId;
-    private readonly Dictionary<string, Lease> _schemaOwners = new(StringComparer.OrdinalIgnoreCase);
-    private Lease? _exclusive;
+    private readonly Dictionary<string, LeaseState> _schemaOwners = new(StringComparer.OrdinalIgnoreCase);
+    private LeaseState? _exclusive;
     private long _generation;
     private HostLease? _hostLock;
     private DateTime? _authoritativeNow;
@@ -40,11 +41,8 @@ public sealed class FssHttpLockCoordinator
         coordinator._authoritativeNow = now;
         coordinator._schemaOwners.Clear();
         foreach (var owner in state.SchemaOwners)
-        {
-            var lease = RestoreLease(owner);
-            coordinator._schemaOwners.Add(lease.Client!, lease);
-        }
-        coordinator._exclusive = state.Exclusive is null ? null : RestoreLease(state.Exclusive);
+            coordinator._schemaOwners.Add(owner.Client!, owner);
+        coordinator._exclusive = state.Exclusive;
         coordinator._coauthors.Clear();
         foreach (var client in state.CoauthorClients.IsDefault ? [] : state.CoauthorClients)
             if (coordinator._schemaOwners.ContainsKey(CanonicalizeId(client)))
@@ -56,8 +54,7 @@ public sealed class FssHttpLockCoordinator
     public CoordinationState Capture()
     {
         lock (_gate)
-            return new(_schemaLockId, _schemaOwners.Values.Select(CaptureLease).ToImmutableArray(),
-                _exclusive is null ? null : CaptureLease(_exclusive), _generation)
+            return new(_schemaLockId, _schemaOwners.Values.ToImmutableArray(), _exclusive, _generation)
             {
                 HostLock = _hostLock,
                 CoauthorClients = _coauthors.Order(StringComparer.Ordinal).ToImmutableArray(),
@@ -66,11 +63,6 @@ public sealed class FssHttpLockCoordinator
                 DeletedCoauthorParticipants = _deletedCoauthorParticipants.ToImmutableArray(),
             };
     }
-
-    private static Lease RestoreLease(LeaseState state) => new(state.Id, state.Client, state.ExpiresUtc, (LockKind)state.Kind, state.SchemaId, state.OwnerSubject)
-        { TimeoutSeconds = state.TimeoutSeconds, BrowserRefreshPending = state.BrowserRefreshPending };
-    private static LeaseState CaptureLease(Lease state) => new(state.Id, state.Client, state.ExpiresUtc, (int)state.Kind, state.SchemaId, state.OwnerSubject)
-        { TimeoutSeconds = state.TimeoutSeconds, BrowserRefreshPending = state.BrowserRefreshPending };
 
     public static FssHttpLockCoordinator For(StoredDocument document, SubjectIdentity? actor = null)
     {
@@ -124,8 +116,8 @@ public sealed class FssHttpLockCoordinator
                         _schemaLockId = schemaId;
                     }
                     var refreshed = _schemaOwners.TryGetValue(client, out var previous);
-                    _schemaOwners[client] = new Lease(schemaId, client,
-                        instant.AddSeconds(timeout), LockKind.Schema, OwnerSubject: _actor.Subject)
+                    _schemaOwners[client] = new LeaseState(schemaId, client,
+                        instant.AddSeconds(timeout), (int)LockKind.Schema, SchemaId: null, OwnerSubject: _actor.Subject)
                     {
                         TimeoutSeconds = timeout,
                         BrowserRefreshPending = previous?.BrowserRefreshPending == true,
@@ -221,8 +213,8 @@ public sealed class FssHttpLockCoordinator
                     if (_schemaOwners.Count != 0)
                         return Fail(response, LockOperationResult.Conflict, "FileAlreadyLockedOnServer");
                     var refreshed = _exclusive is not null;
-                    _exclusive = new Lease(lockId, ReadClient(attrs),
-                        instant.AddSeconds(timeout), LockKind.Exclusive, OwnerSubject: _actor.Subject);
+                    _exclusive = new LeaseState(lockId, ReadClient(attrs),
+                        instant.AddSeconds(timeout), (int)LockKind.Exclusive, SchemaId: null, OwnerSubject: _actor.Subject);
                     return refreshed ? LockOperationResult.Refreshed : LockOperationResult.Granted;
 
                 case "RefreshLock":
@@ -259,8 +251,8 @@ public sealed class FssHttpLockCoordinator
                     _lastDeletedCoauthorSession = null;
                     _deletedCoauthorParticipants.Clear();
                     _schemaLockId = schemaId;
-                    _schemaOwners[client] = new Lease(schemaId, client, instant.AddSeconds(timeout),
-                        LockKind.Schema, OwnerSubject: _actor.Subject) { TimeoutSeconds = timeout };
+                    _schemaOwners[client] = new LeaseState(schemaId, client, instant.AddSeconds(timeout),
+                        (int)LockKind.Schema, SchemaId: null, OwnerSubject: _actor.Subject) { TimeoutSeconds = timeout };
                     if (operation == "ConvertToSchemaJoinCoauth")
                     {
                         JoinCoauthor(client, timeout);
@@ -478,50 +470,73 @@ public sealed class FssHttpLockCoordinator
         lock (_gate)
         {
             var instant = now ?? _authoritativeNow ?? DateTime.UtcNow;
-            if (_actor is null || _exclusive is { } owned && owned.ExpiresUtc > instant && owned.OwnerSubject != _actor.Subject)
-                return RejectCellWrite(out result, out errorCode, "FileUnauthorizedAccess");
-            if (_schemaOwners.Values.Any(l => l.ExpiresUtc > instant))
+            var validationError = ValidateCellWrite(_schemaLockId, _schemaOwners.Values.GetEnumerator(),
+                _exclusive, _hostLock, instant, _actor, attrs);
+            // Ownership failures leave the coordinator untouched. Other outcomes still expire stale leases.
+            if (validationError != "FileUnauthorizedAccess") ExpireLocked(instant);
+            if (validationError is not null)
             {
-                var client = ReadClient(attrs);
-                if (!_schemaOwners.Values.Any(l => l.ExpiresUtc > instant && l.OwnerSubject == _actor.Subject &&
-                    (client is null || Same(l.Client, client))))
-                    return RejectCellWrite(out result, out errorCode, "FileUnauthorizedAccess");
+                result = default;
+                errorCode = validationError;
+                return false;
             }
-            ExpireLocked(instant);
-            if (_hostLock is not null) return RejectCellWrite(out result, out errorCode, "FileAlreadyLockedOnServer");
-            if (_exclusive is not null)
-            {
-                if (!HasMatchingLockId(attrs, _exclusive.Id, "ExclusiveLockID"))
-                    return RejectCellWrite(out result, out errorCode,
-                        "FileAlreadyLockedOnServer");
-
-                if (_exclusive.Client is not null &&
-                    TryRead(attrs, "ClientID", out var exclusiveClient) &&
-                    !EquivalentId(_exclusive.Client, exclusiveClient))
-                    return RejectCellWrite(out result, out errorCode,
-                        "InvalidCoauthSession");
-            }
-            else if (_schemaLockId is not null)
-            {
-                if (!HasMatchingLockId(attrs, _schemaLockId, "SchemaLockID"))
-                    return RejectCellWrite(out result, out errorCode,
-                        "FileAlreadyLockedOnServer");
-
-                // Word's binary PutChanges identity may be carried by the
-                // schema ID alone. When ClientID is present, enforce it too.
-                if (TryRead(attrs, "ClientID", out var clientId) &&
-                    !_schemaOwners.Keys.Any(owner => EquivalentId(owner, clientId)))
-                    return RejectCellWrite(out result, out errorCode,
-                        "InvalidCoauthSession");
-            }
-
-            if (_exclusive is null && _schemaLockId is null &&
-                (TryRead(attrs, "ExclusiveLockID", out _) || TryRead(attrs, "SchemaLockID", out _)))
-                return RejectCellWrite(out result, out errorCode, "InvalidCoauthSession");
             result = operation();
             errorCode = null;
             return true;
         }
+    }
+
+    internal static string? ValidateCellWrite(CoordinationState coordination, DateTime instant,
+        SubjectIdentity? actor, IReadOnlyDictionary<string, string> attrs, string? schemaLockIdOverride = null)
+    {
+        // Read the immutable owners through a struct enumerator, without copying or boxing.
+        var owners = new ArraySegment<LeaseState>(ImmutableCollectionsMarshal.AsArray(coordination.SchemaOwners) ?? []);
+        return ValidateCellWrite(coordination.SchemaId, owners.GetEnumerator(), coordination.Exclusive,
+            coordination.HostLock, instant, actor, attrs, schemaLockIdOverride);
+    }
+
+    private static string? ValidateCellWrite<TOwners>(string? schemaId, TOwners schemaOwners,
+        LeaseState? exclusive, HostLease? hostLock, DateTime instant, SubjectIdentity? actor,
+        IReadOnlyDictionary<string, string> attrs, string? schemaLockIdOverride = null)
+        where TOwners : struct, IEnumerator<LeaseState>
+    {
+        if (exclusive is not null && exclusive.ExpiresUtc <= instant) exclusive = null;
+        if (actor is null || exclusive is not null && exclusive.OwnerSubject != actor.Subject)
+            return "FileUnauthorizedAccess";
+
+        var client = TryRead(attrs, "ClientID", out var clientId) ? clientId : null;
+        bool hasActiveSchemaOwner = false;
+        bool ownsSchemaLock = false;
+        while (schemaOwners.MoveNext())
+        {
+            var owner = schemaOwners.Current;
+            if (owner.ExpiresUtc <= instant) continue;
+            hasActiveSchemaOwner = true;
+            // Office can omit ClientID and identify its write by the schema ID alone.
+            if (owner.OwnerSubject == actor.Subject && (client is null || Same(owner.Client, client)))
+            {
+                ownsSchemaLock = true;
+                break;
+            }
+        }
+        if (hasActiveSchemaOwner && !ownsSchemaLock) return "FileUnauthorizedAccess";
+        if (!hasActiveSchemaOwner) schemaId = null;
+
+        if (hostLock is not null && hostLock.ExpiresUtc > instant) return "FileAlreadyLockedOnServer";
+        var exclusiveLockId = TryRead(attrs, "ExclusiveLockID", out var exclusiveId) ? exclusiveId : null;
+        var schemaLockId = schemaLockIdOverride ?? attrs.GetValueOrDefault("SchemaLockID");
+        if (string.IsNullOrWhiteSpace(schemaLockId)) schemaLockId = null;
+        var bypassLockId = TryRead(attrs, "BypassLockID", out var bypass) ? bypass : null;
+        if (exclusive is not null)
+        {
+            if (!HasMatchingLockId(exclusive.Id, exclusiveLockId, bypassLockId)) return "FileAlreadyLockedOnServer";
+            return exclusive.Client is not null && client is not null && !EquivalentId(exclusive.Client, client)
+                ? "InvalidCoauthSession" : null;
+        }
+        if (schemaId is not null)
+            return HasMatchingLockId(schemaId, schemaLockId, bypassLockId) ? null : "FileAlreadyLockedOnServer";
+
+        return exclusiveLockId is not null || schemaLockId is not null ? "InvalidCoauthSession" : null;
     }
 
     private LockOperationResult ConvertSchemaToExclusive(IReadOnlyDictionary<string, string> attrs,
@@ -549,8 +564,8 @@ public sealed class FssHttpLockCoordinator
         _schemaOwners.Clear();
         _schemaLockId = null;
         RemoveCoauthor(client);
-        _exclusive = new Lease(exclusiveId, client,
-            instant.AddSeconds(timeout), LockKind.Exclusive, schemaId, _actor!.Subject);
+        _exclusive = new LeaseState(exclusiveId, client,
+            instant.AddSeconds(timeout), (int)LockKind.Exclusive, schemaId, _actor!.Subject);
         response.SubResponseDataAttributes["LockType"] = "ExclusiveLock";
         return LockOperationResult.Completed;
     }
@@ -588,30 +603,10 @@ public sealed class FssHttpLockCoordinator
     private static bool TryRead(IReadOnlyDictionary<string, string> attrs, string key, out string value) =>
         attrs.TryGetValue(key, out value!) && !string.IsNullOrWhiteSpace(value);
 
-    private static bool RejectCellWrite<T>(out T? result, out string? errorCode, string code)
-    {
-        result = default;
-        errorCode = code;
-        return false;
-    }
-
-    private static bool HasMatchingLockId(
-        IReadOnlyDictionary<string, string> attrs,
-        string activeId,
-        string primaryKey)
-    {
-        bool supplied = false;
-        foreach (var key in new[] { primaryKey, "BypassLockID" })
-        {
-            if (!TryRead(attrs, key, out var value))
-                continue;
-            supplied = true;
-            if (!EquivalentId(activeId, value))
-                return false;
-        }
-
-        return supplied;
-    }
+    private static bool HasMatchingLockId(string activeId, string? primaryId, string? bypassId) =>
+        (primaryId is not null || bypassId is not null) &&
+        (primaryId is null || EquivalentId(activeId, primaryId)) &&
+        (bypassId is null || EquivalentId(activeId, bypassId));
 
     private static bool EquivalentId(string left, string right)
     {
@@ -730,11 +725,6 @@ public sealed class FssHttpLockCoordinator
     private static bool Same(string? left, string? right) =>
         left is not null && right is not null && EquivalentId(left, right);
 
-    private sealed record Lease(string Id, string? Client, DateTime ExpiresUtc, LockKind Kind, string? SchemaId = null, string? OwnerSubject = null)
-    {
-        public int? TimeoutSeconds { get; init; }
-        public bool BrowserRefreshPending { get; init; }
-    }
     private enum LockKind { Schema, Exclusive }
 }
 

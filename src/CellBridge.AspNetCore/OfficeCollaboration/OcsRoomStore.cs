@@ -83,7 +83,8 @@ internal sealed class OcsRoomStore(OcsRoomRegistry registry, OcsAccess access, I
                     await previous.ReleaseAsync();
                     if (requested is not null) retriedManifest = true;
                 }
-                if (reply is not null) return await package.OpenAsync(reply, head, ct);
+                if (reply is not null)
+                    return await package.OpenAsync(reply, head, ct, index => reader.RememberPackageIndex(head, index));
                 // Recheck both the grant and the cursor after cold package I/O.
                 if (requested is not null) await requested.WaitAsync(ct);
             }

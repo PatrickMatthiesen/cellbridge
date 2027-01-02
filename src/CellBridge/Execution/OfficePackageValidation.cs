@@ -58,10 +58,16 @@ internal static class OfficePackageValidation
         bool collectCollaborationIds = false,
         DocumentPackage? parentPackage = null)
     {
-        var result = await ValidateCoreAsync(content, content.ChunkMap, DocumentExtension(documentUrl), maxExpandedBytes,
-            parentIndex, cancellationToken, collectCollaborationIds, parentPackage);
+        var result = await InspectChunkedDocumentAsync(content, documentUrl, maxExpandedBytes, parentIndex,
+            cancellationToken, collectCollaborationIds, parentPackage);
         return result.ToIndex(content.ChunkMap);
     }
+
+    internal static ValueTask<ValidatedDocumentResult> InspectChunkedDocumentAsync(
+        ChunkMapStream content, string documentUrl, long maxExpandedBytes, ValidatedZipIndex? parentIndex,
+        CancellationToken cancellationToken, bool collectCollaborationIds, DocumentPackage? parentPackage) =>
+        ValidateCoreAsync(content, content.ChunkMap, DocumentExtension(documentUrl), maxExpandedBytes,
+            parentIndex, cancellationToken, collectCollaborationIds, parentPackage);
 
     internal static async ValueTask<ValidatedZipIndex> ValidateRecoveryPackageAsync(
         ChunkMapStream content, long maxExpandedBytes, CancellationToken cancellationToken)
@@ -95,6 +101,8 @@ internal static class OfficePackageValidation
         internal IReadOnlyList<ValidatedZipEntry> Entries => entries;
         internal string? MacroRelationshipScope => macroRelationshipScope;
         internal bool CollectsCollaborationIds => collectsCollaborationIds;
+        internal bool? OcsPresentationSupported { get; init; }
+        internal ImmutableArray<ValidatedPresentationAlias>? PresentationAliases { get; init; }
 
         internal ValidatedZipIndex ToIndex(FileChunkMap chunkMap)
         {
@@ -107,7 +115,11 @@ internal static class OfficePackageValidation
             }
             return new ValidatedZipIndex(ValidatedZipIndex.CurrentFormatVersion, chunkMap.PackageDigest,
                 chunkMap.TotalLength, totalExpandedBytes, builder.MoveToImmutable())
-                { MacroPackage = macroPackage, MacroRelationshipScopeSha256 = macroRelationshipScope };
+            {
+                MacroPackage = macroPackage,
+                MacroRelationshipScopeSha256 = macroRelationshipScope,
+                PresentationAliases = PresentationAliases,
+            };
         }
     }
 
@@ -188,6 +200,7 @@ internal static class OfficePackageValidation
         var parent = parentIndex?.Entries.ToDictionary(e => e.FullName, StringComparer.Ordinal);
         long totalExpanded = 0;
         var validated = new List<ValidatedZipEntry>(byLocal.Length);
+        bool collectPresentationAliases = collectCollaborationIds && requiredFormat?.Extension == ".pptx";
         collectCollaborationIds = collectCollaborationIds && (requiredFormat?.Extension is ".xlsx" or ".pptx" or ".docx") &&
             byLocal.Length <= MaxCollaborationEntries && byLocal.All(e => e.FullName.Length <= MaxCollaborationPartName);
         bool reuseCollaborationIds = collectCollaborationIds && parentPackage is not null &&
@@ -300,8 +313,130 @@ internal static class OfficePackageValidation
 
         var (macroPackage, macroScope) = await ValidateOfficeMetadataAsync(content, validated, requiredFormat,
             parent, parentIndex?.MacroRelationshipScopeSha256, maxExpandedBytes, cancellationToken);
+        bool? presentationSupported = collectPresentationAliases ? false : null;
+        ImmutableArray<ValidatedPresentationAlias>? presentationAliases = null;
+        if (collectPresentationAliases && collectCollaborationIds)
+            (presentationSupported, presentationAliases) = await ValidatePresentationAliasesAsync(
+                content, validated, parent, parentIndex, parentPackage, cancellationToken);
         return new ValidatedDocumentResult(totalExpanded, validated,
-            boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage, macroScope, collectCollaborationIds);
+            boundaries?.Finish((int)cdOffset, (int)totalLength) ?? [], macroPackage, macroScope, collectCollaborationIds)
+        {
+            OcsPresentationSupported = presentationSupported,
+            PresentationAliases = presentationAliases,
+        };
+    }
+
+    private static async ValueTask<(bool? Supported, ImmutableArray<ValidatedPresentationAlias>? Aliases)>
+        ValidatePresentationAliasesAsync(
+            Stream content, List<ValidatedZipEntry> entries, Dictionary<string, ValidatedZipEntry>? parent,
+            ValidatedZipIndex? parentIndex, DocumentPackage? parentPackage, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (entries.Any(entry => OcsPresentationNames.IsPresentationMetadata(entry.FullName) &&
+            entry.UncompressedBytes > OcsPresentationNames.PartUncompressedLimit))
+            return (false, null);
+
+        var mappingParts = entries.Where(entry => OcsPresentationNames.IsMappingPart(entry.FullName)).ToArray();
+        if (mappingParts.Sum(entry => entry.CompressedSize) > OcsPresentationNames.MappingCompressedLimit ||
+            mappingParts.Sum(entry => entry.UncompressedBytes) > OcsPresentationNames.MappingExpandedLimit)
+            return (false, null);
+
+        bool unchanged = parent is not null && parent.Count == entries.Count &&
+            entries.All(entry => parent.ContainsKey(entry.FullName)) &&
+            mappingParts.All(HasMatchingDigest);
+        if (unchanged && parentPackage?.OcsPresentationSupported == false &&
+            parent!.Values.All(entry => !OcsPresentationNames.IsPresentationMetadata(entry.FullName) ||
+                entry.UncompressedBytes <= OcsPresentationNames.PartUncompressedLimit) &&
+            parent.Values.Where(entry => OcsPresentationNames.IsMappingPart(entry.FullName))
+                .Sum(entry => entry.CompressedSize) <= OcsPresentationNames.MappingCompressedLimit)
+            return (false, null);
+
+        var verifiedParent = parentIndex is not null && parentPackage is not null &&
+            parentIndex.HasVerifiedPresentationAliases(parentPackage) ? parentIndex : null;
+        if (unchanged && verifiedParent is not null)
+            return (true, verifiedParent.PresentationAliases);
+        if (parent is not null && verifiedParent is null)
+            return (null, null);
+
+        var names = entries.Select(entry => entry.FullName).ToHashSet(StringComparer.Ordinal);
+        var partsToRead = mappingParts;
+        Func<Func<string, Stream>, Dictionary<string, string>> build = open => OcsPresentationNames.Build(names, open, ct);
+        if (parent is not null && verifiedParent is not null)
+        {
+            var parentNames = parent.Keys.ToHashSet(StringComparer.Ordinal);
+            var parentAliases = verifiedParent.ToPresentationAliasDictionary();
+            if (CanUseUnchangedStructureFastPath(parentNames))
+            {
+                partsToRead = mappingParts.Where(entry => OcsPresentationNames.IsSlideOrLayoutPart(entry.FullName) &&
+                    !HasMatchingDigest(entry)).ToArray();
+                var changedPaths = partsToRead.Select(entry => entry.FullName).ToHashSet(StringComparer.Ordinal);
+                build = open => OcsPresentationNames.UpdateForUnchangedStructure(
+                    names, parentNames, parentAliases, changedPaths, open, ct);
+            }
+            else
+            {
+                var verifiedCreationIds = new Dictionary<string, uint>(StringComparer.Ordinal);
+                foreach (var entry in mappingParts)
+                {
+                    if (HasMatchingDigest(entry) &&
+                        OcsPresentationNames.TryParseWireIds(entry.FullName, parentAliases, out _, out uint creationId))
+                        verifiedCreationIds.Add(entry.FullName, creationId);
+                }
+                partsToRead = mappingParts.Where(entry => !verifiedCreationIds.ContainsKey(entry.FullName)).ToArray();
+                build = open => OcsPresentationNames.Build(names, open, ct,
+                    path => verifiedCreationIds.TryGetValue(path, out uint id) ? id : null);
+            }
+        }
+
+        // The alias parser reads XML synchronously. Load only the bounded
+        // mapping payloads asynchronously before giving it in-memory streams.
+        if (partsToRead.Length != 0 && content is ChunkMapStream chunks)
+            chunks.PlanBatchReads(partsToRead.Select(entry => (PayloadOffset(entry), entry.CompressedSize)).ToArray());
+        var parts = new Dictionary<string, (byte[] Bytes, ushort Method)>(partsToRead.Length, StringComparer.Ordinal);
+        foreach (var entry in partsToRead)
+        {
+            ct.ThrowIfCancellationRequested();
+            var bytes = new byte[(int)entry.CompressedSize];
+            await ReadExactAtAsync(content, PayloadOffset(entry), bytes, ct);
+            parts.Add(entry.FullName, (bytes, entry.CompressionMethod));
+        }
+
+        try
+        {
+            var aliases = build(Open);
+            if (aliases.Any(alias => alias.Key.Length > MaxCollaborationPartName ||
+                alias.Value.Length > MaxCollaborationPartName))
+                return (false, null);
+            return (true, aliases.OrderBy(alias => alias.Key, StringComparer.Ordinal)
+                .Select(alias => new ValidatedPresentationAlias(alias.Key, alias.Value)).ToImmutableArray());
+        }
+        catch (InvalidDataException)
+        {
+            // A valid Office file can lack the creation IDs needed for OCS.
+            return (false, null);
+        }
+
+        bool HasMatchingDigest(ValidatedZipEntry entry) =>
+            parent is not null && parent.TryGetValue(entry.FullName, out var previous) &&
+            previous.UncompressedSha256 == entry.UncompressedSha256;
+
+        bool CanUseUnchangedStructureFastPath(IReadOnlySet<string> parentNames) =>
+            mappingParts.All(entry => !OcsPresentationNames.IsStructuralMappingPart(entry.FullName) ||
+                HasMatchingDigest(entry)) &&
+            parentNames.All(name => !(OcsPresentationNames.IsStructuralMappingPart(name) ||
+                OcsPresentationNames.IsNamingPart(name)) || names.Contains(name)) &&
+            names.All(name => (!OcsPresentationNames.IsNamingPart(name) || parentNames.Contains(name)) &&
+                (!OcsPresentationNames.TryGetSource(name, out string source) ||
+                    !OcsPresentationNames.IsNamingPart(source) || names.Contains(source)));
+
+        Stream Open(string name)
+        {
+            if (!parts.TryGetValue(name, out var part))
+                throw new InvalidDataException($"Missing or unsupported PowerPoint metadata '{name}'.");
+            return ExpandZipPayload(new MemoryStream(part.Bytes, writable: false), part.Method);
+        }
+
+        static long PayloadOffset(ValidatedZipEntry entry) => entry.LocalHeaderOffset + entry.LocalHeaderLength;
     }
 
     internal static async ValueTask<(long CdOffset, long CdSize, int EntryCount, bool Zip64)> ReadCentralDirectoryBoundsAsync(
@@ -789,9 +924,7 @@ internal static class OfficePackageValidation
                 throw new InvalidDataException($"The Office package is missing '{name}'.");
 
             Stream source = new BoundedSubStream(content, match.LocalHeaderOffset + match.LocalHeaderLength, match.CompressedSize);
-            Stream stream = match.CompressionMethod == 8
-                ? new DeflateStream(source, CompressionMode.Decompress, leaveOpen: false)
-                : source;
+            Stream stream = ExpandZipPayload(source, match.CompressionMethod);
             return XmlReader.Create(stream, new XmlReaderSettings
             {
                 Async = true,
@@ -802,6 +935,9 @@ internal static class OfficePackageValidation
             });
         }
     }
+
+    private static Stream ExpandZipPayload(Stream source, ushort compressionMethod) =>
+        compressionMethod == 8 ? new DeflateStream(source, CompressionMode.Decompress) : source;
 
     internal static int FindEnd(ReadOnlySpan<byte> tail)
     {

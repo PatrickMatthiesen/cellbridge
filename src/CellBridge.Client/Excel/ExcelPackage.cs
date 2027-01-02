@@ -526,6 +526,95 @@ internal sealed partial class ExcelPackage : IDisposable
 
     internal void MarkSheetChanged(uint sheetId) => MarkChanged(_sheets[sheetId].Path);
 
+    internal bool SheetPartMayContainFormulas(uint sheetId)
+    {
+        if (_worksheets.TryGetValue(sheetId, out var loaded))
+            return loaded.HasFormulaCells;
+
+        var path = SheetPath(sheetId);
+        using var stream = _zip.OpenPart(path);
+        using var reader = XmlReader.Create(stream, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            MaxCharactersInDocument = _zip.PartLength(path),
+        });
+        if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != "worksheet" ||
+            reader.NamespaceURI != S.NamespaceName)
+            throw new InvalidDataException($"'{path}' is not an OOXML worksheet part.");
+
+        const int sheetDataDepth = 1;
+        const int rowDepth = sheetDataDepth + 1;
+        const int cellDepth = rowDepth + 1;
+        var hasSheetData = false;
+        var inSheetData = false;
+        var inRow = false;
+        var rowIndex = 0;
+        var column = 0;
+        while (reader.Read())
+        {
+            if (reader.Depth > _limits.MaxXmlDepth)
+                throw new InvalidDataException("The package XML exceeds the nesting limit.");
+            if (reader.NodeType == XmlNodeType.EndElement)
+            {
+                if (reader.Depth == rowDepth)
+                    inRow = false;
+                else if (reader.Depth == sheetDataDepth)
+                    inSheetData = false;
+            }
+            if (reader.NodeType != XmlNodeType.Element)
+                continue;
+
+            bool isMain = reader.NamespaceURI == S.NamespaceName;
+            if (inSheetData && reader.Depth == rowDepth && (!isMain || reader.LocalName != "row"))
+                throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
+            if (inRow && reader.Depth == cellDepth && (!isMain || reader.LocalName is not ("c" or "extLst")))
+                throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
+            if (!isMain)
+                continue;
+
+            switch (reader.LocalName)
+            {
+                case "f":
+                    return true;
+                case "sheetData" when reader.Depth == sheetDataDepth:
+                    if (hasSheetData)
+                        throw new InvalidDataException("Open this workbook in Excel to work with its worksheet structure.");
+                    hasSheetData = true;
+                    inSheetData = !reader.IsEmptyElement;
+                    break;
+                case "row" when reader.Depth == rowDepth && inSheetData:
+                    var index = rowIndex + 1;
+                    if (reader.GetAttribute("r") is { } rowReference &&
+                        !int.TryParse(rowReference, NumberStyles.Integer, CultureInfo.InvariantCulture, out index))
+                        throw new InvalidDataException($"'{rowReference}' is not a valid worksheet row index.");
+                    if (index <= rowIndex || index > CellAddress.LastRow)
+                        throw new InvalidDataException("Worksheet rows are out of order or out of range.");
+                    rowIndex = index;
+                    column = 0;
+                    inRow = !reader.IsEmptyElement;
+                    break;
+                case "c" when reader.Depth == cellDepth && inRow:
+                    CellAddress address;
+                    try
+                    {
+                        address = reader.GetAttribute("r") is { } reference
+                            ? CellAddress.Parse(reference) : new CellAddress(rowIndex, column + 1);
+                    }
+                    catch (ArgumentException exception)
+                    {
+                        throw new InvalidDataException("The worksheet has an invalid cell reference.", exception);
+                    }
+                    if (address.Row != rowIndex || address.Column <= column || address.Column > CellAddress.LastColumn)
+                        throw new InvalidDataException("Worksheet cells are out of order or out of range.");
+                    column = address.Column;
+                    break;
+            }
+        }
+        if (!hasSheetData)
+            throw new InvalidDataException("The worksheet has no sheetData.");
+        return false;
+    }
+
     internal void RequestRecalculation()
     {
         var workbook = Root(_workbookPart, S + "workbook");

@@ -12,16 +12,14 @@ internal static partial class BrowserSlides
     {
         private HashSet<uint>? _slidesWithSharedNotes;
 
-        private PowerPointPackage? OpenNotesPackage()
+        private PowerPointPackage? OpenNotesPackage(bool forEdit = false)
         {
             if (P.NamespaceName != Transitional + "presentationml/2006/main")
                 return null;
             try
             {
-                var package = new PowerPointPackage(_zip, _budget, Limits.MaxXmlDepth);
-                if (string.Equals(package.PresentationPart, _presentationPath, StringComparison.OrdinalIgnoreCase))
-                    return package;
-                package.Dispose();
+                return PowerPointPackage.OpenForEditorNotes(_zip, _budget, Limits.MaxXmlDepth, _presentationPath,
+                    PresentationDocumentForNotes(forEdit), _slides.ConvertAll(slide => (slide.Id, slide.Path)));
             }
             catch (Exception error) when (UnsupportedNotes(error))
             {
@@ -65,7 +63,7 @@ internal static partial class BrowserSlides
             if ((uint)edit.Slide >= (uint)_slides.Count || _slides[edit.Slide].Id != slideId)
                 throw new InvalidDataException("The selected slide does not match the speaker notes edit.");
 
-            using var package = OpenNotesPackage();
+            using var package = OpenNotesPackage(forEdit: true);
             if (package is null || ReadSpeakerNotes(package, slideId) is not { ReadOnly: false })
                 throw new InvalidDataException("Open this slide in PowerPoint to edit its speaker notes.");
             try

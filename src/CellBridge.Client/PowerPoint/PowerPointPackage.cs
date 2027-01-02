@@ -33,7 +33,18 @@ internal sealed partial class PowerPointPackage : IDisposable
     private readonly XElement _presentation;
     private readonly string _presentationRelationships;
 
-    private sealed record Slide(uint Id, int Position, string Part, XElement Entry);
+    private sealed record Slide(uint Id, int Position, string Part, XElement? PresentationEntry = null)
+    {
+        internal XElement Entry => PresentationEntry
+            ?? throw new InvalidOperationException("Slide structure cannot be edited through the notes package.");
+    }
+
+    private sealed record RelationshipIndex(XElement[] All, Dictionary<string, XElement> ById,
+        Dictionary<string, XElement?> ByType)
+    {
+        internal static readonly RelationshipIndex Empty = new([], new(StringComparer.Ordinal), new(StringComparer.Ordinal));
+    }
+
     private sealed record Shape(uint Id, XElement Element, XElement Properties);
     internal sealed record TextTarget(string SlideIdentity, string? Identity, string? Text, string? Markup);
 
@@ -67,11 +78,12 @@ internal sealed partial class PowerPointPackage : IDisposable
                 ?? throw new InvalidDataException("The package has no presentation relationship.");
             _presentationRelationships = RelationshipsPath(PresentationPart);
             _presentation = Root(PresentationPart, P + "presentation");
+            var presentationRelationships = ReadRelationshipIndex(PresentationPart);
             var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in _presentation.Elements(P + "sldIdLst").SingleOrDefault()?.Elements(P + "sldId") ?? [])
             {
                 var id = ReadId(entry, "id");
-                var part = FindReferencedPart(PresentationPart, entry, "slide");
+                var part = FindReferencedPart(PresentationPart, presentationRelationships, entry, "slide");
                 if (id is < 256 or >= 2147483648 || !paths.Add(part) ||
                     !_slides.TryAdd(id, new Slide(id, _slides.Count, part, entry)))
                     throw new InvalidDataException("The presentation contains a duplicate or invalid slide ID or part.");
@@ -83,6 +95,26 @@ internal sealed partial class PowerPointPackage : IDisposable
             throw;
         }
     }
+
+    private PowerPointPackage(RawOfficeZip zip, PackageMemoryBudget budget, int maxXmlDepth, string presentationPath,
+        XDocument presentationDocument, IReadOnlyList<(uint Id, string Part)> slides)
+    {
+        _zip = zip;
+        _budget = budget;
+        _maxXmlDepth = maxXmlDepth;
+        PresentationPart = presentationPath;
+        _presentationRelationships = RelationshipsPath(presentationPath);
+        _loaded.Add(presentationPath, presentationDocument);
+        _presentation = Root(presentationPath, P + "presentation");
+        _slides.EnsureCapacity(slides.Count);
+        foreach (var (id, part) in slides)
+            _slides.Add(id, new Slide(id, _slides.Count, part));
+    }
+
+    // The editor has already validated the slide references. Pass a private document when editing notes.
+    internal static PowerPointPackage OpenForEditorNotes(RawOfficeZip zip, PackageMemoryBudget budget, int maxXmlDepth,
+        string presentationPath, XDocument presentationDocument, IReadOnlyList<(uint Id, string Part)> slides) =>
+        new(zip, budget, maxXmlDepth, presentationPath, presentationDocument, slides);
 
     private static RawOfficeZip OpenZip(RawOfficeZip.Snapshot snapshot, PackageMemoryBudget budget)
     {
@@ -357,41 +389,57 @@ internal sealed partial class PowerPointPackage : IDisposable
         return source[..(separator + 1)] + "_rels/" + source[(separator + 1)..] + ".rels";
     }
 
-    private IEnumerable<XElement> Relationships(string part)
+    private XElement[] Relationships(string part) => ReadRelationshipIndex(part).All;
+
+    private RelationshipIndex ReadRelationshipIndex(string source)
     {
-        var path = RelationshipsPath(part);
-        if (!_zip.Contains(path) && !_loaded.ContainsKey(path))
-            return [];
+        var path = RelationshipsPath(source);
+        if (_removed.Contains(path) || (!_loaded.ContainsKey(path) && !_zip.Contains(path)))
+            return RelationshipIndex.Empty;
         var relationships = Root(path, Rel + "Relationships").Elements(Rel + "Relationship").ToArray();
-        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var byId = new Dictionary<string, XElement>(relationships.Length, StringComparer.Ordinal);
+        var byType = new Dictionary<string, XElement?>(StringComparer.Ordinal);
         foreach (var relationship in relationships)
-            if (!ids.Add(Required(relationship, "Id")))
+        {
+            if (!byId.TryAdd(Required(relationship, "Id"), relationship))
                 throw new InvalidDataException($"'{path}' contains duplicate relationship IDs.");
-        return relationships;
+            // A null value marks a type that cannot be resolved to a single relationship.
+            if ((string?)relationship.Attribute("Type") is { } type && !byType.TryAdd(type, relationship))
+                byType[type] = null;
+        }
+        return new RelationshipIndex(relationships, byId, byType);
     }
 
     private string? FindRelatedPart(string source, string type)
     {
-        var matches = Relationships(source).Where(relationship => HasType(relationship, type)).ToArray();
-        if (matches.Length > 1)
-            throw new InvalidOperationException($"'{source}' has more than one '{type}' relationship.");
-        return matches.Length == 1 ? ExistingTarget(source, matches[0]) : null;
+        if (!ReadRelationshipIndex(source).ByType.TryGetValue(R.NamespaceName + "/" + type, out var relationship))
+            return null;
+        return relationship is not null ? ExistingTarget(source, relationship)
+            : throw new InvalidOperationException($"'{source}' has more than one '{type}' relationship.");
     }
 
-    private string FindReferencedPart(string source, XElement reference, string type)
+    private string FindReferencedPart(string source, XElement reference, string type) =>
+        FindReferencedPart(source, ReadRelationshipIndex(source), reference, type);
+
+    private string FindReferencedPart(string source, RelationshipIndex index, XElement reference, string type)
     {
         var id = Required(reference, R + "id");
-        var relationship = Relationships(source).SingleOrDefault(relationship =>
-            Required(relationship, "Id") == id && HasType(relationship, type))
-            ?? throw new InvalidDataException($"The '{type}' relationship '{id}' is missing.");
-        return ExistingTarget(source, relationship);
+        if (index.ById.TryGetValue(id, out var relationship) && HasType(relationship, type))
+            return ExistingTarget(source, relationship);
+        throw new InvalidDataException($"The '{type}' relationship '{id}' is missing.");
     }
 
     private string ExistingTarget(string source, XElement relationship)
     {
         var target = ResolveTarget(source, relationship);
-        return _zip.FindPartPath(target)
-            ?? throw new InvalidDataException($"The presentation is missing '{target}'.");
+        if (!_removed.Contains(target))
+        {
+            if (_zip.FindPartPath(target) is { } original)
+                return original;
+            if (_changed.ContainsKey(target))
+                return target;
+        }
+        throw new InvalidDataException($"The presentation is missing '{target}'.");
     }
 
     private static string ResolveTarget(string source, XElement relationship)

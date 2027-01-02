@@ -158,6 +158,11 @@ public sealed partial class CellBridgeDocumentService
             var graph = new WholeFileGraph(before.Head.Package.Root.Cell);
             var preparation = await provider.Documents.PrepareSaveAsync(resourceId,
                 new(0, identity, graph.MappingKeys) { IncludeBindings = true }, cancellationToken) ?? throw TargetChangedOrMissing();
+            if (preparation.Receipt is not null)
+            {
+                if (await ReplayAsync(cancellationToken) is { } acceptedRetry) return acceptedRetry;
+                throw new WholeFileSaveConflictException("The accepted whole-file save changed during response preparation.");
+            }
             if (preparation.Control.Head.StateVersion != before.Head.StateVersion ||
                 expected is { } selectedVersion && (preparation.Control.Head.LifecycleGeneration != selectedVersion.Lifecycle ||
                     preparation.Control.Head.LatestRevisionNumber != selectedVersion.Revision))

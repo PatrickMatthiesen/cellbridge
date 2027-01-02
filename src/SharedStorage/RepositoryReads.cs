@@ -357,17 +357,25 @@ internal sealed partial class RelationalDocumentRepository<TContext>(IRepository
             var selected = control.Partitions.SingleOrDefault(partition => partition.Kind == request.PartitionKind);
             if (selected is null) return null;
             var position = rows.Single(row => row.Partition == request.PartitionKind);
+            var receipt = await ReceiptAsync(db, id, request.Operation, cancellationToken);
+            if (receipt is not null)
+                return new SavePreparationRead(control, new PartitionRead(head, selected, [], []), receipt)
+                {
+                    ReplayPosition = new(position.CheckpointSequence, position.ReplayChanges, position.ReplayBytes),
+                    Graph = null,
+                    PreparedMappingKeys = ImmutableArray<IndexedMappingKey>.Empty,
+                    CurrentZipIndex = null,
+                };
             var requestedMappings = request.AffectedMappings.IsDefaultOrEmpty
                 ? ImmutableArray<IndexedMappingKey>.Empty : request.AffectedMappings.Distinct().ToImmutableArray();
             var partition = (await ProjectPartitionAsync(db, head, selected, new(request.PartitionKind)
                 { IncludeCatalog = request.IncludeCatalog, IncludeBindings = request.IncludeBindings }, cancellationToken, position.Sequence))!;
             var mappings = await CurrentMappingsAsync(db, Scope(head, selected.Kind), selected, requestedMappings, cancellationToken);
             partition = partition with { Mappings = requestedMappings.Select(key => mappings[key]).OfType<IndexedStorageMapping>().ToImmutableArray() };
-            var receipt = await ReceiptAsync(db, id, request.Operation, cancellationToken);
-            var graph = request.Graph is not null && receipt is null
+            var graph = request.Graph is not null
                 ? await ReadSaveGraphAsync(db, Scope(head, selected.Kind), partition.Bindings, partition.Mappings, request.Graph, cancellationToken)
                 : null;
-            var currentZipIndex = request.PartitionKind == 0 && receipt is null
+            var currentZipIndex = request.PartitionKind == 0
                 ? await PackageIndexAsync(db, head.ResourceId, head.LifecycleGeneration, head.Package.PackageDigest, cancellationToken)
                 : null;
             return new SavePreparationRead(control, partition, receipt)

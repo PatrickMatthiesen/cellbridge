@@ -11,28 +11,62 @@ public sealed partial class OcsEndpointTests
     public sealed class OcsEligibilityCacheTests
     {
         [Fact]
-        public async Task PowerPoint_reuses_a_permanent_rejection_for_the_same_index()
+        public async Task PowerPoint_answers_eligibility_from_the_package_without_content_reads()
         {
             var backing = TestStorage.Memory();
-            var legacy = OfficeDocumentTemplates.CreatePowerPointPresentation();
-            var first = await CreateAsync(backing, 1, ".pptx", legacy);
-            var second = await CreateAsync(backing, 2, ".pptx", legacy);
-            var supported = await CreateAsync(backing, 3, ".pptx", CreateOcsPresentation());
-            Assert.Equal(first.Package.ZipIndexSha256, second.Package.ZipIndexSha256);
-            Assert.NotEqual(first.Package.ZipIndexSha256, supported.Package.ZipIndexSha256);
+            var unsupported = await CreateAsync(backing, 1, ".pptx", OfficeDocumentTemplates.CreatePowerPointPresentation(),
+                enableOfficeCollaboration: true);
+            var supported = await CreateAsync(backing, 2, ".pptx", CreateOcsPresentation(), enableOfficeCollaboration: true);
+            Assert.Equal(false, unsupported.Package.OcsPresentationSupported);
+            Assert.Equal(true, supported.Package.OcsPresentationSupported);
             var (storage, content) = TrackReads(backing);
             var budget = new OcsBlobBudget();
             using var package = new OcsPackage(storage, budget);
 
-            Assert.False(await package.CanOpenAsync(first, CancellationToken.None));
+            Assert.False(await package.CanOpenAsync(unsupported, CancellationToken.None));
+            Assert.True(await package.CanOpenAsync(supported, CancellationToken.None));
+            await Assert.ThrowsAsync<OcsUnsupportedException>(() => package.ReadManifestAsync(unsupported, default).AsTask());
+            Assert.Equal(0, content.Reads);
+            Assert.Equal(0, budget.ReservedBytes);
+        }
+
+        [Fact]
+        public async Task Legacy_PowerPoint_caches_rejection_for_a_deck_without_creation_ids()
+        {
+            var backing = TestStorage.Memory();
+            var head = await CreateAsync(backing, 1, ".pptx", OfficeDocumentTemplates.CreatePowerPointPresentation(),
+                enableOfficeCollaboration: false);
+            Assert.Null(head.Package.OcsPresentationSupported);
+            var (storage, content) = TrackReads(backing);
+            using var package = new OcsPackage(storage, new());
+
+            Assert.False(await package.CanOpenAsync(head, default));
             int reads = content.Reads;
             Assert.True(reads > 0);
-            Assert.False(await package.CanOpenAsync(first, CancellationToken.None));
-            Assert.False(await package.CanOpenAsync(second, CancellationToken.None));
+            Assert.False(await package.CanOpenAsync(head, default));
             Assert.Equal(reads, content.Reads);
-            Assert.True(await package.CanOpenAsync(supported, CancellationToken.None));
-            Assert.True(content.Reads > reads);
-            Assert.Equal(0, budget.ReservedBytes);
+        }
+
+        [Fact]
+        public async Task Legacy_PowerPoint_manifest_reuses_discovered_aliases()
+        {
+            var backing = TestStorage.Memory();
+            var head = await CreateAsync(backing, 1, ".pptx", CreateOcsPresentation(), enableOfficeCollaboration: false);
+            Assert.Null(head.Package.OcsPresentationSupported);
+            var scratch = new OcsBlobBudget(capacity: 64 * 1024);
+            using var package = new OcsPackage(backing, new(), scratch);
+            Assert.True(await package.CanOpenAsync(head, default));
+            Assert.Equal(0, scratch.ReservedBytes);
+
+            // A second read of the mapping parts for alias discovery would need scratch pages.
+            var reserved = scratch.Rent(64 * 1024);
+            try
+            {
+                using var manifest = await package.ReadManifestAsync(head, default);
+                Assert.Contains(WireSlide, manifest.Entries.Keys);
+                Assert.DoesNotContain(PresentationSlide, manifest.Entries.Keys);
+            }
+            finally { scratch.Return(reserved); }
         }
 
         [Theory]
@@ -42,20 +76,25 @@ public sealed partial class OcsEndpointTests
         {
             var backing = TestStorage.Memory();
             var head = word ? await CreateAsync(backing, 1, ".docx", MinimalDocx.Create()) :
-                await CreateAsync(backing, 1, ".pptx", CreateOcsPresentation());
+                await CreateAsync(backing, 1, ".pptx", CreateOcsPresentation(), enableOfficeCollaboration: false);
+            if (!word) Assert.Null(head.Package.OcsPresentationSupported);
             var (storage, content) = TrackReads(backing);
             var budget = new OcsBlobBudget();
-            using var package = new OcsPackage(storage, budget);
+            var scratch = new OcsBlobBudget();
+            using var package = new OcsPackage(storage, budget, scratch);
 
             content.OnNextRead = _ => throw new OcsCapacityException();
             Assert.False(await package.CanOpenAsync(head, CancellationToken.None));
             Assert.Equal(0, budget.ReservedBytes);
+            Assert.Equal(0, scratch.ReservedBytes);
             content.OnNextRead = _ => throw new InvalidDataException("Transient package read failure.");
             Assert.False(await package.CanOpenAsync(head, CancellationToken.None));
             Assert.Equal(0, budget.ReservedBytes);
+            Assert.Equal(0, scratch.ReservedBytes);
             content.OnNextRead = _ => throw new StorageUnavailableException("Storage is unavailable.");
             await Assert.ThrowsAsync<StorageUnavailableException>(() => package.CanOpenAsync(head, CancellationToken.None).AsTask());
             Assert.Equal(0, budget.ReservedBytes);
+            Assert.Equal(0, scratch.ReservedBytes);
             using var canceled = new CancellationTokenSource();
             content.OnNextRead = ct =>
             {
@@ -65,7 +104,15 @@ public sealed partial class OcsEndpointTests
             };
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => package.CanOpenAsync(head, canceled.Token).AsTask());
             Assert.Equal(0, budget.ReservedBytes);
+            Assert.Equal(0, scratch.ReservedBytes);
             Assert.True(await package.CanOpenAsync(head, CancellationToken.None));
+            if (!word)
+            {
+                int reads = content.Reads;
+                Assert.True(await package.CanOpenAsync(head, CancellationToken.None));
+                Assert.Equal(reads, content.Reads);
+            }
+            Assert.Equal(0, scratch.ReservedBytes);
             package.Dispose();
             Assert.Equal(0, budget.ReservedBytes);
         }
@@ -290,9 +337,16 @@ public sealed partial class OcsEndpointTests
             return stream.ToArray();
         }
 
-        private static async Task<DocumentHead> CreateAsync(StorageProvider provider, int id, string extension, byte[] bytes) =>
-            Assert.IsType<DocumentHead>(await new CellBridgeDocumentService(provider).CreateAsync(
+        private static async Task<DocumentHead> CreateAsync(StorageProvider provider, int id, string extension, byte[] bytes,
+            bool enableOfficeCollaboration = false)
+        {
+            var documents = new CellBridgeDocumentService(provider)
+            {
+                OfficeCollaborationOptions = new() { EnableOfficeCollaboration = enableOfficeCollaboration },
+            };
+            return Assert.IsType<DocumentHead>(await documents.CreateAsync(
                 new Guid(id, 0, 0, new byte[8]), $"/shared/{id}{extension}", bytes, TestActor.Value));
+        }
 
         private static uint ReadDocumentId(OcsManifest manifest)
         {

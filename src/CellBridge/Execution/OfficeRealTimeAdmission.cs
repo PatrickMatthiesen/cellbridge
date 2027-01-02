@@ -45,14 +45,16 @@ public sealed partial class CellBridgeDocumentService
             }
             catch (Exception) { return denied; }
 
-            // The Redis observation falls between two fresh document reads, outside
-            // repository guards. A state or authority change retries both stores.
+            var current = observed;
             if (beforeConfirmation is not null)
+            {
+                // Observe Redis between fresh document reads. A state or authority change retries both stores.
                 await beforeConfirmation(cancellationToken).ConfigureAwait(false);
-
-            var current = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
-            if (current is null || current.Head.IsDeleted || current.Head.LifecycleGeneration != generation) return denied;
-            if (!SameAuthorizationState(observed.Head, current.Head)) continue;
+                var confirmed = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
+                if (confirmed is null || confirmed.Head.IsDeleted || confirmed.Head.LifecycleGeneration != generation) return denied;
+                if (!SameAuthorizationState(observed.Head, confirmed.Head)) continue;
+                current = confirmed;
+            }
             var active = DocumentControlReducer.ExpireForPublication(current).Current;
             for (int i = 0; i < checks.Count; i++)
             {
@@ -85,14 +87,20 @@ public sealed partial class CellBridgeDocumentService
                 expectedLifecycleGeneration is { } generation && observed.Head.LifecycleGeneration != generation)
                 return null;
 
-            var authorized = await AuthorizeActorAsync(actor, observed.Head, requiredAccess, cancellationToken,
-                fresh: true).ConfigureAwait(false);
+            var authorized = actor;
+            var current = observed;
+            if (_externalAuthorization is not null)
+            {
+                authorized = await AuthorizeActorAsync(actor, observed.Head, requiredAccess, cancellationToken,
+                    fresh: true).ConfigureAwait(false);
 
-            var current = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
-            if (current is null || current.Head.IsDeleted ||
-                expectedLifecycleGeneration is { } expected && current.Head.LifecycleGeneration != expected)
-                return null;
-            if (!SameAuthorizationState(observed.Head, current.Head)) continue;
+                var confirmed = await provider.Documents.ReadControlAsync(resourceId, cancellationToken).ConfigureAwait(false);
+                if (confirmed is null || confirmed.Head.IsDeleted ||
+                    expectedLifecycleGeneration is { } expected && confirmed.Head.LifecycleGeneration != expected)
+                    return null;
+                if (!SameAuthorizationState(observed.Head, confirmed.Head)) continue;
+                current = confirmed;
+            }
 
             if (!Access(authorized, current.Head).HasFlag(requiredAccess)) return null;
 
